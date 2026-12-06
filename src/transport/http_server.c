@@ -1,0 +1,1234 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Built-in HTTP/1.1 server around the Streamable HTTP adapter.
+ *
+ * One event-loop thread (the caller of mcp_http_server_run()) owns every
+ * socket: it accepts, reads, parses request heads, writes responses and
+ * enforces timeouts. Complete requests go to a pool of worker threads, which
+ * call mcp_http_handle(). Responder callbacks (from workers or from deferred
+ * handlers on any thread) only append to the connection's output buffer under
+ * its mutex and wake the loop.
+ *
+ * Lock order: exchange mutex (in http.c) -> connection mutex. The loop never
+ * calls into the adapter while holding a connection mutex.
+ */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#  define _DARWIN_C_SOURCE
+#endif
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#endif
+
+#include "mcp/http.h"
+
+#include "atomic.h"
+#include "http_parser.h"
+#include "internal.h"
+#include "server_internal.h"
+#include "sys.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <time.h>
+
+#if defined(_WIN32)
+typedef SOCKET mcp__sock;
+typedef int mcp__socklen;
+#  define MCP__BAD_SOCK INVALID_SOCKET
+#  define mcp__poll WSAPoll
+typedef WSAPOLLFD mcp__pollfd;
+#else
+#  include <fcntl.h>
+#  include <netdb.h>
+#  include <netinet/in.h>
+#  include <netinet/tcp.h>
+#  include <poll.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+typedef int mcp__sock;
+typedef socklen_t mcp__socklen;
+#  define MCP__BAD_SOCK (-1)
+#  define mcp__poll poll
+typedef struct pollfd mcp__pollfd;
+#endif
+
+#if defined(MSG_NOSIGNAL)
+#  define MCP__SEND_FLAGS MSG_NOSIGNAL
+#else
+#  define MCP__SEND_FLAGS 0
+#endif
+
+#define MCP__HS_READ_CHUNK 16384u
+#define MCP__HS_MAX_OUT ((size_t)32 * 1024 * 1024) /* per connection, beyond: drop the client */
+
+/* ------------------------------------------------------------------------- */
+/* Sockets                                                                   */
+/* ------------------------------------------------------------------------- */
+
+static void sock_close(mcp__sock s)
+{
+    if (s == MCP__BAD_SOCK) {
+        return;
+    }
+#if defined(_WIN32)
+    closesocket(s);
+#else
+    close(s);
+#endif
+}
+
+static bool sock_nonblocking(mcp__sock s)
+{
+#if defined(_WIN32)
+    u_long on = 1;
+    return ioctlsocket(s, FIONBIO, &on) == 0;
+#else
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) != 0) {
+        return false;
+    }
+    (void)fcntl(s, F_SETFD, FD_CLOEXEC);
+#  if defined(SO_NOSIGPIPE)
+    int one = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#  endif
+    return true;
+#endif
+}
+
+static bool sock_would_block(void)
+{
+#if defined(_WIN32)
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINTR;
+#else
+#  if EAGAIN != EWOULDBLOCK
+    if (errno == EWOULDBLOCK) {
+        return true;
+    }
+#  endif
+    return errno == EAGAIN || errno == EINTR;
+#endif
+}
+
+static long sock_recv(mcp__sock s, void *buf, size_t len)
+{
+#if defined(_WIN32)
+    return recv(s, buf, len > INT_MAX ? INT_MAX : (int)len, 0);
+#else
+    return (long)recv(s, buf, len, 0);
+#endif
+}
+
+static long sock_send(mcp__sock s, const void *buf, size_t len)
+{
+#if defined(_WIN32)
+    return send(s, buf, len > INT_MAX ? INT_MAX : (int)len, 0);
+#else
+    return (long)send(s, buf, len, MCP__SEND_FLAGS);
+#endif
+}
+
+/* A connected pair for waking the loop (pipe on POSIX, loopback TCP on Windows). */
+static bool wake_pair(mcp__sock *r, mcp__sock *w)
+{
+#if defined(_WIN32)
+    *r = *w = MCP__BAD_SOCK;
+    mcp__sock l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (l == MCP__BAD_SOCK) {
+        return false;
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int alen = (int)sizeof a;
+    bool ok = bind(l, (struct sockaddr *)&a, alen) == 0 && listen(l, 1) == 0 &&
+              getsockname(l, (struct sockaddr *)&a, &alen) == 0;
+    if (ok) {
+        *w = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ok = *w != MCP__BAD_SOCK && connect(*w, (struct sockaddr *)&a, alen) == 0;
+    }
+    if (ok) {
+        *r = accept(l, NULL, NULL);
+        ok = *r != MCP__BAD_SOCK;
+    }
+    sock_close(l);
+    if (ok && sock_nonblocking(*r) && sock_nonblocking(*w)) {
+        return true;
+    }
+    sock_close(*r);
+    sock_close(*w);
+    *r = *w = MCP__BAD_SOCK;
+    return false;
+#else
+    int fds[2];
+    if (pipe(fds) != 0) {
+        return false;
+    }
+    *r = fds[0];
+    *w = fds[1];
+    if (!sock_nonblocking(*r) || !sock_nonblocking(*w)) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    return true;
+#endif
+}
+
+/* ------------------------------------------------------------------------- */
+/* State                                                                     */
+/* ------------------------------------------------------------------------- */
+
+enum phase {
+    PH_READ,   /* waiting for (more of) a request */
+    PH_BUSY,   /* a request is being handled and answered */
+    PH_CLOSING /* flush what is buffered, then close */
+};
+
+typedef struct hconn hconn;
+
+typedef struct job {
+    struct job *next;
+    hconn *c;
+    char *data; /* request head and body */
+    size_t len;
+} job;
+
+struct hconn {
+    mcp_http_server *hs;
+    mcp__sock fd;
+    /* Loop thread only. */
+    char *in;
+    size_t in_len;
+    size_t in_cap;
+    enum phase phase;
+    uint64_t deadline; /* ms; 0: none */
+    bool head_seen;    /* the current request's head was parsed */
+    size_t need;       /* head_seen: bytes of head + body */
+    bool keep_alive;   /* after the current request */
+    int minor;
+    bool sent_continue;
+    bool read_closed; /* the peer closed or reset */
+    bool close_timer; /* PH_CLOSING: deadline set */
+    /* Shared, under mu. */
+    mcp__mutex mu;
+    char *out;
+    size_t out_len;
+    size_t out_off;
+    size_t out_cap;
+    bool started;
+    bool chunked;
+    bool res_ended;
+    bool worker_done;
+    bool peer_gone;
+    bool overflow;
+    mcp_http_exchange *x;
+};
+
+struct mcp_http_server {
+    mcp_server *srv;
+    const mcp_allocator *alloc; /* the server's */
+    mcp_http_endpoint *ep;
+    mcp__sock lfd;
+    uint16_t port;
+    mcp__sock wake_r;
+    mcp__sock wake_w;
+    mcp__atomic stop;
+    mcp__atomic running;
+    char *path;
+    unsigned nworkers;
+    size_t max_conns;
+    size_t max_header;
+    size_t max_body;
+    uint32_t header_timeout;
+    uint32_t idle_timeout;
+    uint32_t sse_keepalive;
+    uint32_t drain_timeout;
+    bool healthz;
+    hconn **conns;
+    size_t nconns;
+    /* Worker queue. */
+    mcp__mutex qmu;
+    mcp__cond qcond;
+    job *qhead;
+    job *qtail;
+    bool qstop;
+    mcp__thread *threads;
+    unsigned nthreads;
+#if defined(_WIN32)
+    bool wsa;
+#endif
+};
+
+static void wake(mcp_http_server *hs)
+{
+    char b = 1;
+#if defined(_WIN32)
+    (void)send(hs->wake_w, &b, 1, 0);
+#else
+    ssize_t r = write(hs->wake_w, &b, 1); /* async-signal-safe; full pipe: already woken */
+    (void)r;
+#endif
+}
+
+/* ------------------------------------------------------------------------- */
+/* Output (any thread, under c->mu)                                          */
+/* ------------------------------------------------------------------------- */
+
+static bool out_reserve(hconn *c, size_t extra)
+{
+    if (c->out_off != 0 && c->out_off == c->out_len) {
+        c->out_off = c->out_len = 0;
+    }
+    if (extra > MCP__HS_MAX_OUT - c->out_len + c->out_off) {
+        c->overflow = true; /* the client does not read: drop it */
+        return false;
+    }
+    if (c->out_len + extra <= c->out_cap) {
+        return true;
+    }
+    if (c->out_off != 0) {
+        memmove(c->out, c->out + c->out_off, c->out_len - c->out_off);
+        c->out_len -= c->out_off;
+        c->out_off = 0;
+        if (c->out_len + extra <= c->out_cap) {
+            return true;
+        }
+    }
+    size_t cap = c->out_cap != 0 ? c->out_cap : 1024;
+    while (cap < c->out_len + extra) {
+        cap *= 2;
+    }
+    char *p = mcp__realloc(c->hs->alloc, c->out, c->out_cap, cap);
+    if (p == NULL) {
+        c->overflow = true;
+        return false;
+    }
+    c->out = p;
+    c->out_cap = cap;
+    return true;
+}
+
+static bool out_put(hconn *c, const void *data, size_t len)
+{
+    if (len == 0) {
+        return true;
+    }
+    if (!out_reserve(c, len)) {
+        return false;
+    }
+    memcpy(c->out + c->out_len, data, len);
+    c->out_len += len;
+    return true;
+}
+
+static bool out_str(hconn *c, const char *s)
+{
+    return out_put(c, s, strlen(s));
+}
+
+static void http_date(char out[40])
+{
+    static const char days[7][4] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char mons[12][4] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    time_t now = time(NULL);
+    struct tm tm;
+#if defined(_WIN32)
+    if (gmtime_s(&tm, &now) != 0) {
+#else
+    if (gmtime_r(&now, &tm) == NULL) {
+#endif
+        out[0] = '\0';
+        return;
+    }
+    (void)snprintf(out, 40, "%s, %02d %s %04d %02d:%02d:%02d GMT", days[tm.tm_wday % 7], tm.tm_mday,
+                   mons[tm.tm_mon % 12], tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
+/* Writes a status line and headers; body_len SIZE_MAX streams. */
+static bool out_head(hconn *c, int status, const mcp_header *headers, size_t n, size_t body_len,
+                     bool keep_alive)
+{
+    char line[128];
+    (void)snprintf(line, sizeof line, "HTTP/1.1 %d %s\r\n", status, mcp__http_reason(status));
+    bool ok = out_str(c, line);
+    char date[40];
+    http_date(date);
+    if (date[0] != '\0') {
+        ok = ok && out_str(c, "Date: ") && out_str(c, date) && out_str(c, "\r\n");
+    }
+    for (size_t i = 0; i < n && ok; i++) {
+        ok = out_put(c, headers[i].name.ptr, headers[i].name.len) && out_str(c, ": ") &&
+             out_put(c, headers[i].value.ptr, headers[i].value.len) && out_str(c, "\r\n");
+    }
+    if (body_len == MCP_HTTP_STREAM) {
+        if (c->minor == 1) {
+            c->chunked = true;
+            ok = ok && out_str(c, "Transfer-Encoding: chunked\r\n");
+        } else {
+            c->keep_alive = false; /* HTTP/1.0: the end of the stream is the close */
+            keep_alive = false;
+        }
+    } else {
+        (void)snprintf(line, sizeof line, "Content-Length: %zu\r\n", body_len);
+        ok = ok && out_str(c, line);
+    }
+    if (!keep_alive) {
+        ok = ok && out_str(c, "Connection: close\r\n");
+    }
+    return ok && out_str(c, "\r\n");
+}
+
+static mcp_status res_start(void *ctx, int status, const mcp_header *headers, size_t n,
+                            size_t body_len)
+{
+    hconn *c = ctx;
+    mcp__mutex_lock(&c->mu);
+    bool ok = !c->peer_gone && !c->started;
+    if (ok) {
+        c->started = true;
+        ok = out_head(c, status, headers, n, body_len, c->keep_alive);
+    }
+    mcp__mutex_unlock(&c->mu);
+    wake(c->hs);
+    return ok ? MCP_OK : MCP_ERR_IO;
+}
+
+static mcp_status res_write(void *ctx, const void *data, size_t len)
+{
+    hconn *c = ctx;
+    if (len == 0) {
+        return MCP_OK;
+    }
+    mcp__mutex_lock(&c->mu);
+    bool ok = !c->peer_gone && c->started && !c->res_ended;
+    if (ok && c->chunked) {
+        char hex[24];
+        (void)snprintf(hex, sizeof hex, "%zx\r\n", len);
+        ok = out_str(c, hex) && out_put(c, data, len) && out_str(c, "\r\n");
+    } else if (ok) {
+        ok = out_put(c, data, len);
+    }
+    mcp__mutex_unlock(&c->mu);
+    wake(c->hs);
+    return ok ? MCP_OK : MCP_ERR_IO;
+}
+
+static void res_end(void *ctx)
+{
+    hconn *c = ctx;
+    mcp__mutex_lock(&c->mu);
+    if (!c->res_ended && c->chunked && !c->peer_gone) {
+        (void)out_str(c, "0\r\n\r\n");
+    }
+    c->res_ended = true;
+    mcp__mutex_unlock(&c->mu);
+    wake(c->hs);
+}
+
+/* A complete small response from the loop thread. */
+static void respond_now(hconn *c, int status, const char *ctype, const char *body, bool keep_alive)
+{
+    size_t len = body != NULL ? strlen(body) : 0;
+    mcp_header h = {MCP_STR_INIT("Content-Type"), {ctype, ctype != NULL ? strlen(ctype) : 0}};
+    mcp__mutex_lock(&c->mu);
+    c->started = true;
+    c->keep_alive = keep_alive;
+    (void)out_head(c, status, &h, ctype != NULL ? 1u : 0u, len, keep_alive);
+    (void)out_put(c, body, len);
+    c->res_ended = true;
+    c->worker_done = true;
+    mcp__mutex_unlock(&c->mu);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Workers                                                                   */
+/* ------------------------------------------------------------------------- */
+
+static void run_job(mcp_http_server *hs, job *j)
+{
+    hconn *c = j->c;
+    mcp__http_limits lim = {j->len, MCP__HTTP_MAX_HEADERS, j->len};
+    mcp__http_request_head *head = mcp__malloc(hs->alloc, sizeof *head);
+    mcp_http_exchange *x = NULL;
+    mcp_status st = MCP_ERR_NO_MEMORY;
+    if (head != NULL && mcp__http_parse_head(j->data, j->len, &lim, head) == MCP__HTTP_DONE) {
+        mcp_http_request req = MCP_HTTP_REQUEST_INIT;
+        req.method = head->method;
+        req.headers = head->headers;
+        req.header_count = head->header_count;
+        req.body = (mcp_str){j->data + head->head_len, j->len - head->head_len};
+        mcp_http_responder res = {res_start, res_write, res_end, c};
+        st = mcp_http_handle(hs->ep, &req, &res, &x);
+    }
+    mcp__free(hs->alloc, head);
+    if (st != MCP_OK && st != MCP_PENDING) {
+        /* Not handled at all: answer here. */
+        mcp__mutex_lock(&c->mu);
+        if (!c->started) {
+            c->started = true;
+            c->keep_alive = false;
+            (void)out_head(c, 500, NULL, 0, 0, false);
+        }
+        c->res_ended = true;
+        mcp__mutex_unlock(&c->mu);
+    }
+    mcp__mutex_lock(&c->mu);
+    bool gone = c->peer_gone;
+    if (!gone) {
+        c->x = x;
+    }
+    mcp__mutex_unlock(&c->mu);
+    if (gone && x != NULL) {
+        mcp_http_exchange_close(x); /* cancels; the responder is not called again */
+    }
+    mcp__mutex_lock(&c->mu);
+    c->worker_done = true;
+    mcp__mutex_unlock(&c->mu);
+    wake(hs);
+    mcp__free(hs->alloc, j->data);
+    mcp__free(hs->alloc, j);
+}
+
+static void worker_main(void *arg)
+{
+    mcp_http_server *hs = arg;
+    for (;;) {
+        mcp__mutex_lock(&hs->qmu);
+        while (hs->qhead == NULL && !hs->qstop) {
+            mcp__cond_wait(&hs->qcond, &hs->qmu);
+        }
+        job *j = hs->qhead;
+        if (j == NULL) {
+            mcp__mutex_unlock(&hs->qmu);
+            return;
+        }
+        hs->qhead = j->next;
+        if (hs->qhead == NULL) {
+            hs->qtail = NULL;
+        }
+        mcp__mutex_unlock(&hs->qmu);
+        run_job(hs, j);
+    }
+}
+
+static bool enqueue(mcp_http_server *hs, hconn *c, size_t len)
+{
+    job *j = mcp__calloc(hs->alloc, 1, sizeof *j);
+    char *data = mcp__malloc(hs->alloc, len);
+    if (j == NULL || data == NULL) {
+        mcp__free(hs->alloc, j);
+        mcp__free(hs->alloc, data);
+        return false;
+    }
+    memcpy(data, c->in, len);
+    j->c = c;
+    j->data = data;
+    j->len = len;
+    mcp__mutex_lock(&hs->qmu);
+    if (hs->qtail != NULL) {
+        hs->qtail->next = j;
+    } else {
+        hs->qhead = j;
+    }
+    hs->qtail = j;
+    mcp__cond_signal(&hs->qcond);
+    mcp__mutex_unlock(&hs->qmu);
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Connections (loop thread)                                                 */
+/* ------------------------------------------------------------------------- */
+
+static void conn_reset_request(hconn *c)
+{
+    c->head_seen = false;
+    c->need = 0;
+    c->sent_continue = false;
+    c->started = false;
+    c->chunked = false;
+    c->res_ended = false;
+    c->worker_done = false;
+    c->x = NULL;
+}
+
+static hconn *conn_new(mcp_http_server *hs, mcp__sock fd, uint64_t now)
+{
+    hconn *c = mcp__calloc(hs->alloc, 1, sizeof *c);
+    if (c == NULL) {
+        return NULL;
+    }
+    c->hs = hs;
+    c->fd = fd;
+    c->phase = PH_READ;
+    c->deadline = now + hs->idle_timeout;
+    mcp__mutex_init(&c->mu);
+    return c;
+}
+
+static void conn_free(hconn *c)
+{
+#if defined(_WIN32)
+    (void)shutdown(c->fd, SD_SEND);
+#else
+    (void)shutdown(c->fd, SHUT_WR);
+#endif
+    sock_close(c->fd);
+    mcp__mutex_dispose(&c->mu);
+    mcp__free(c->hs->alloc, c->in);
+    mcp__free(c->hs->alloc, c->out);
+    mcp__free(c->hs->alloc, c);
+}
+
+/* Consumes `n` bytes from the front of the input buffer. */
+static void in_consume(hconn *c, size_t n)
+{
+    memmove(c->in, c->in + n, c->in_len - n);
+    c->in_len -= n;
+}
+
+/* Tries to start the next request from buffered input. */
+static void conn_parse(mcp_http_server *hs, hconn *c, uint64_t now)
+{
+    if (c->phase != PH_READ || c->in_len == 0) {
+        return;
+    }
+    if (!c->head_seen) {
+        mcp__http_limits lim = {hs->max_header, MCP__HTTP_MAX_HEADERS, hs->max_header};
+        mcp__http_request_head *head = mcp__malloc(hs->alloc, sizeof *head);
+        if (head == NULL) {
+            respond_now(c, 503, NULL, NULL, false);
+            c->phase = PH_CLOSING;
+            return;
+        }
+        mcp__http_parse r = mcp__http_parse_head(c->in, c->in_len, &lim, head);
+        if (r == MCP__HTTP_NEED_MORE) {
+            mcp__free(hs->alloc, head);
+            if (c->deadline == 0 || c->deadline > now + hs->header_timeout) {
+                c->deadline = now + hs->header_timeout; /* a request has begun */
+            }
+            return;
+        }
+        if (r == MCP__HTTP_ERROR) {
+            respond_now(c, head->status, "text/plain", head->reason, false);
+            mcp__free(hs->alloc, head);
+            c->phase = PH_CLOSING;
+            return;
+        }
+        c->keep_alive = head->keep_alive && !mcp__atomic_load(&hs->stop);
+        c->minor = head->minor;
+        bool is_mcp = mcp_str_eq(head->path, mcp_str_from_cstr(hs->path));
+        bool is_health = hs->healthz && mcp_str_eq(head->path, MCP_STR("/healthz"));
+        uint64_t body = head->has_content_length ? head->content_length : 0;
+        bool get = mcp_str_eq(head->method, MCP_STR("GET"));
+        bool expect = head->expect_continue;
+        size_t head_len = head->head_len;
+        mcp__free(hs->alloc, head);
+
+        if (!is_mcp) {
+            if (is_health && get && body == 0) {
+                respond_now(c, 200, "text/plain", "ok\n", c->keep_alive);
+            } else {
+                respond_now(c, 404, "text/plain", "not found\n", c->keep_alive && body == 0);
+            }
+            c->phase = PH_BUSY;
+            in_consume(c, head_len);
+            if (body != 0) {
+                c->phase = PH_CLOSING; /* do not read an unwanted body */
+            }
+            return;
+        }
+        if (body > hs->max_body) {
+            respond_now(c, 413, "text/plain", "request body too large\n", false);
+            c->phase = PH_CLOSING;
+            return;
+        }
+        c->head_seen = true;
+        c->need = head_len + (size_t)body;
+        if (expect && c->in_len < c->need) {
+            mcp__mutex_lock(&c->mu);
+            (void)out_str(c, "HTTP/1.1 100 Continue\r\n\r\n");
+            mcp__mutex_unlock(&c->mu);
+            c->sent_continue = true;
+        }
+    }
+    if (c->in_len < c->need) {
+        if (c->deadline == 0 || c->deadline > now + hs->header_timeout) {
+            c->deadline = now + hs->header_timeout;
+        }
+        return;
+    }
+    size_t need = c->need;
+    if (!enqueue(hs, c, need)) {
+        respond_now(c, 503, NULL, NULL, false);
+        c->phase = PH_CLOSING;
+        return;
+    }
+    in_consume(c, need);
+    c->phase = PH_BUSY;
+    c->deadline = 0;
+}
+
+/* Reads what is available. Returns false on EOF or error. */
+static bool conn_read(mcp_http_server *hs, hconn *c)
+{
+    size_t limit = hs->max_header + hs->max_body;
+    for (;;) {
+        if (c->in_len == c->in_cap) {
+            if (c->in_cap >= limit) {
+                return true; /* full: stop reading until consumed */
+            }
+            size_t cap = c->in_cap != 0 ? c->in_cap * 2 : MCP__HS_READ_CHUNK;
+            if (cap > limit) {
+                cap = limit;
+            }
+            char *p = mcp__realloc(c->hs->alloc, c->in, c->in_cap, cap);
+            if (p == NULL) {
+                return false;
+            }
+            c->in = p;
+            c->in_cap = cap;
+        }
+        long n = sock_recv(c->fd, c->in + c->in_len, c->in_cap - c->in_len);
+        if (n > 0) {
+            c->in_len += (size_t)n;
+            continue;
+        }
+        if (n == 0) {
+            return false;
+        }
+        return sock_would_block();
+    }
+}
+
+/* Sends buffered output. Returns false on error. */
+static bool conn_flush(hconn *c)
+{
+    mcp__mutex_lock(&c->mu);
+    bool ok = true;
+    while (c->out_off < c->out_len) {
+        long n = sock_send(c->fd, c->out + c->out_off, c->out_len - c->out_off);
+        if (n > 0) {
+            c->out_off += (size_t)n;
+            continue;
+        }
+        ok = n < 0 && sock_would_block();
+        break;
+    }
+    if (c->out_off == c->out_len) {
+        c->out_off = c->out_len = 0;
+    }
+    mcp__mutex_unlock(&c->mu);
+    return ok;
+}
+
+static bool conn_has_output(hconn *c)
+{
+    mcp__mutex_lock(&c->mu);
+    bool has = c->out_off < c->out_len;
+    mcp__mutex_unlock(&c->mu);
+    return has;
+}
+
+/*
+ * The peer is gone (or must be dropped). Returns true if the connection can be
+ * freed now; otherwise the worker still runs and the loop retries later.
+ */
+static bool conn_abort(hconn *c)
+{
+    mcp__mutex_lock(&c->mu);
+    c->peer_gone = true;
+    bool busy = c->phase == PH_BUSY && !c->worker_done;
+    mcp_http_exchange *x = busy ? NULL : c->x;
+    c->x = busy ? c->x : NULL;
+    mcp__mutex_unlock(&c->mu);
+    if (x != NULL) {
+        mcp_http_exchange_close(x);
+    }
+    return !busy;
+}
+
+/*
+ * Advances a connection after I/O or a wake-up. Returns false if it must be
+ * removed (conn_abort() first).
+ */
+static bool conn_progress(mcp_http_server *hs, hconn *c, uint64_t now)
+{
+    mcp__mutex_lock(&c->mu);
+    bool gone = c->peer_gone;
+    mcp__mutex_unlock(&c->mu);
+    if (gone) {
+        return false; /* reclaimed once its worker is done */
+    }
+    if (c->phase == PH_BUSY) {
+        mcp__mutex_lock(&c->mu);
+        bool finished = c->res_ended && c->worker_done && c->out_off == c->out_len;
+        bool overflow = c->overflow;
+        mcp_http_exchange *x = finished ? c->x : NULL;
+        if (finished) {
+            c->x = NULL;
+        }
+        mcp__mutex_unlock(&c->mu);
+        if (overflow) {
+            return false;
+        }
+        if (!finished) {
+            return true;
+        }
+        if (x != NULL) {
+            mcp_http_exchange_close(x); /* ended: just releases */
+        }
+        if (!c->keep_alive || mcp__atomic_load(&hs->stop)) {
+            c->phase = PH_CLOSING;
+        } else {
+            mcp__mutex_lock(&c->mu);
+            conn_reset_request(c);
+            mcp__mutex_unlock(&c->mu);
+            c->phase = PH_READ;
+            c->deadline = now + hs->idle_timeout;
+            conn_parse(hs, c, now);
+            if (c->phase == PH_BUSY) {
+                return conn_progress(hs, c, now); /* answered at once (404, healthz) */
+            }
+        }
+    }
+    if (c->phase == PH_CLOSING) {
+        if (!c->close_timer) {
+            c->close_timer = true;
+            c->deadline = now + 5000; /* a client that does not read is dropped */
+        }
+        return conn_has_output(c); /* close once flushed */
+    }
+    if (c->phase == PH_READ && c->read_closed) {
+        return false;
+    }
+    if (c->phase == PH_READ && mcp__atomic_load(&hs->stop) && c->in_len == 0) {
+        return false; /* idle keep-alive connection during shutdown */
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Server                                                                    */
+/* ------------------------------------------------------------------------- */
+
+mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options *options,
+                                  mcp_http_server **out)
+{
+    if (out == NULL) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    *out = NULL;
+    if (srv == NULL || (options != NULL && !MCP__OPTS_VALID(options, mcp_http_server_options))) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+    if (options != NULL) {
+        memcpy(&o, options, options->struct_size < sizeof o ? options->struct_size : sizeof o);
+    }
+    const char *path = o.path != NULL ? o.path : "/mcp";
+    if (path[0] != '/') {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    const mcp_allocator *alloc = mcp__server_alloc(srv);
+    mcp_http_server *hs = mcp__calloc(alloc, 1, sizeof *hs);
+    if (hs == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    hs->srv = srv;
+    hs->alloc = alloc;
+    hs->lfd = hs->wake_r = hs->wake_w = MCP__BAD_SOCK;
+    hs->nworkers = o.workers != 0 ? o.workers : 4;
+    hs->max_conns = o.max_connections != 0 ? o.max_connections : 256;
+    hs->max_header = o.max_header_bytes != 0 ? o.max_header_bytes : (size_t)16 * 1024;
+    hs->max_body = o.http.max_body_bytes != 0 ? o.http.max_body_bytes : (size_t)4 * 1024 * 1024;
+    hs->header_timeout = o.header_timeout_ms != 0 ? o.header_timeout_ms : 10000;
+    hs->idle_timeout = o.idle_timeout_ms != 0 ? o.idle_timeout_ms : 60000;
+    hs->sse_keepalive = o.sse_keepalive_ms != 0 ? o.sse_keepalive_ms : 15000;
+    hs->drain_timeout = o.drain_timeout_ms != 0 ? o.drain_timeout_ms : 10000;
+    hs->healthz = o.healthz;
+    mcp__mutex_init(&hs->qmu);
+    mcp__cond_init(&hs->qcond);
+
+    mcp_status st = MCP_OK;
+    size_t plen = strlen(path);
+    hs->path = mcp__malloc(hs->alloc, plen + 1);
+    if (hs->path == NULL) {
+        st = MCP_ERR_NO_MEMORY;
+    } else {
+        memcpy(hs->path, path, plen + 1);
+    }
+    hs->conns =
+        st == MCP_OK ? (hconn **)mcp__calloc(hs->alloc, hs->max_conns, sizeof *hs->conns) : NULL;
+    if (st == MCP_OK && hs->conns == NULL) {
+        st = MCP_ERR_NO_MEMORY;
+    }
+    if (st == MCP_OK) {
+        st = mcp_http_endpoint_create(srv, &o.http, &hs->ep);
+    }
+#if defined(_WIN32)
+    if (st == MCP_OK) {
+        WSADATA wsa;
+        hs->wsa = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+        st = hs->wsa ? MCP_OK : MCP_ERR_IO;
+    }
+#endif
+    if (st == MCP_OK && !wake_pair(&hs->wake_r, &hs->wake_w)) {
+        st = MCP_ERR_IO;
+    }
+    if (st == MCP_OK) {
+        char port[8];
+        (void)snprintf(port, sizeof port, "%u", (unsigned)o.port);
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
+        struct addrinfo *res = NULL;
+        if (getaddrinfo(o.host != NULL ? o.host : "127.0.0.1", port, &hints, &res) != 0) {
+            st = MCP_ERR_IO;
+        }
+        for (struct addrinfo *ai = res; st == MCP_OK && ai != NULL; ai = ai->ai_next) {
+            mcp__sock s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (s == MCP__BAD_SOCK) {
+                continue;
+            }
+            int one = 1;
+#if defined(_WIN32)
+            (void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
+#else
+            (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#endif
+            if (bind(s, ai->ai_addr, (mcp__socklen)ai->ai_addrlen) == 0 && listen(s, 128) == 0 &&
+                sock_nonblocking(s)) {
+                hs->lfd = s;
+                break;
+            }
+            sock_close(s);
+        }
+        if (res != NULL) {
+            freeaddrinfo(res);
+        }
+        if (st == MCP_OK && hs->lfd == MCP__BAD_SOCK) {
+            st = MCP_ERR_IO;
+        }
+    }
+    if (st == MCP_OK) {
+        struct sockaddr_storage ss;
+        socklen_t sl = (socklen_t)sizeof ss;
+        if (getsockname(hs->lfd, (struct sockaddr *)&ss, &sl) == 0) {
+            if (ss.ss_family == AF_INET) {
+                hs->port = ntohs(((struct sockaddr_in *)&ss)->sin_port);
+            } else if (ss.ss_family == AF_INET6) {
+                hs->port = ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+            }
+        }
+    }
+    if (st != MCP_OK) {
+        mcp_http_server_destroy(hs);
+        return st;
+    }
+    *out = hs;
+    return MCP_OK;
+}
+
+uint16_t mcp_http_server_port(const mcp_http_server *hs)
+{
+    return hs != NULL ? hs->port : 0;
+}
+
+void mcp_http_server_stop(mcp_http_server *hs)
+{
+    if (hs != NULL) {
+        mcp__atomic_store(&hs->stop, 1);
+        wake(hs);
+    }
+}
+
+void mcp_http_server_destroy(mcp_http_server *hs)
+{
+    if (hs == NULL) {
+        return;
+    }
+    MCP__ASSERT(mcp__atomic_load(&hs->running) == 0 && "mcp_http_server_destroy while running");
+    sock_close(hs->lfd);
+    sock_close(hs->wake_r);
+    sock_close(hs->wake_w);
+    mcp_http_endpoint_destroy(hs->ep);
+#if defined(_WIN32)
+    if (hs->wsa) {
+        WSACleanup();
+    }
+#endif
+    mcp__cond_dispose(&hs->qcond);
+    mcp__mutex_dispose(&hs->qmu);
+    const mcp_allocator *alloc = hs->alloc;
+    mcp__free(alloc, (void *)hs->conns);
+    mcp__free(alloc, hs->path);
+    mcp__free(alloc, hs);
+}
+
+static void accept_all(mcp_http_server *hs, uint64_t now)
+{
+    while (hs->nconns < hs->max_conns) {
+        mcp__sock s = accept(hs->lfd, NULL, NULL);
+        if (s == MCP__BAD_SOCK) {
+            return; /* would block, or a transient error (ECONNABORTED, EMFILE) */
+        }
+        int one = 1;
+        (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+        hconn *c = sock_nonblocking(s) ? conn_new(hs, s, now) : NULL;
+        if (c == NULL) {
+            sock_close(s);
+            continue;
+        }
+        hs->conns[hs->nconns++] = c;
+    }
+}
+
+static void drain_wake(mcp_http_server *hs)
+{
+    char buf[64];
+    while (sock_recv(hs->wake_r, buf, sizeof buf) > 0) {
+    }
+}
+
+static void remove_conn(mcp_http_server *hs, size_t i)
+{
+    conn_free(hs->conns[i]);
+    hs->conns[i] = hs->conns[--hs->nconns];
+}
+
+static bool start_workers(mcp_http_server *hs)
+{
+    hs->threads = mcp__calloc(hs->alloc, hs->nworkers, sizeof *hs->threads);
+    if (hs->threads == NULL) {
+        return false;
+    }
+    hs->qstop = false;
+    for (hs->nthreads = 0; hs->nthreads < hs->nworkers; hs->nthreads++) {
+        if (mcp__thread_create(&hs->threads[hs->nthreads], worker_main, hs) != MCP_OK) {
+            break;
+        }
+    }
+    return hs->nthreads != 0;
+}
+
+static void stop_workers(mcp_http_server *hs)
+{
+    mcp__mutex_lock(&hs->qmu);
+    hs->qstop = true;
+    mcp__cond_broadcast(&hs->qcond);
+    mcp__mutex_unlock(&hs->qmu);
+    for (unsigned i = 0; i < hs->nthreads; i++) {
+        mcp__thread_join(&hs->threads[i]);
+    }
+    mcp__free(hs->alloc, hs->threads);
+    hs->threads = NULL;
+    hs->nthreads = 0;
+}
+
+mcp_status mcp_http_server_run(mcp_http_server *hs)
+{
+    if (hs == NULL || !mcp__atomic_cas(&hs->running, 0, 1)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    mcp__pollfd *pfds = mcp__calloc(hs->alloc, hs->max_conns + 2, sizeof *pfds);
+    if (pfds == NULL || !start_workers(hs)) {
+        mcp__free(hs->alloc, pfds);
+        stop_workers(hs);
+        mcp__atomic_store(&hs->running, 0);
+        return MCP_ERR_NO_MEMORY;
+    }
+    uint64_t now = mcp__mono_ms();
+    uint64_t next_keepalive = now + hs->sse_keepalive;
+    uint64_t drain_deadline = 0;
+    bool stopping = false;
+
+    for (;;) {
+        now = mcp__mono_ms();
+        if (!stopping && mcp__atomic_load(&hs->stop)) {
+            stopping = true;
+            drain_deadline = now + hs->drain_timeout;
+            sock_close(hs->lfd);
+            hs->lfd = MCP__BAD_SOCK;
+        }
+        if (stopping) {
+            mcp_http_endpoint_end_subscriptions(hs->ep); /* also those opened since */
+        }
+        if (now >= next_keepalive) {
+            mcp_http_endpoint_keepalive(hs->ep);
+            next_keepalive = now + hs->sse_keepalive;
+        }
+
+        /* Advance connections; drop finished, expired or dead ones. */
+        for (size_t i = 0; i < hs->nconns;) {
+            hconn *c = hs->conns[i];
+            bool keep = conn_progress(hs, c, now);
+            if (keep && c->deadline != 0 && now >= c->deadline && c->phase == PH_READ) {
+                if (c->in_len != 0) {
+                    respond_now(c, 408, "text/plain", "request timeout\n", false);
+                    c->phase = PH_CLOSING;
+                    c->deadline = now + 1000; /* to flush */
+                } else {
+                    keep = false;
+                }
+            } else if (keep && c->phase == PH_CLOSING && c->deadline != 0 && now >= c->deadline) {
+                keep = false;
+            }
+            if (keep && stopping && now >= drain_deadline) {
+                keep = false; /* drain timed out: cancel */
+            }
+            if (!keep && conn_abort(c)) {
+                remove_conn(hs, i);
+                continue;
+            }
+            i++;
+        }
+        if (stopping && hs->nconns == 0) {
+            break;
+        }
+
+        /* Poll set. */
+        size_t n = 0;
+        pfds[n].fd = hs->wake_r;
+        pfds[n].events = POLLIN;
+        pfds[n++].revents = 0;
+        size_t lidx = SIZE_MAX;
+        if (hs->lfd != MCP__BAD_SOCK && hs->nconns < hs->max_conns) {
+            lidx = n;
+            pfds[n].fd = hs->lfd;
+            pfds[n].events = POLLIN;
+            pfds[n++].revents = 0;
+        }
+        size_t first = n;
+        uint64_t wait_until = next_keepalive;
+        if (stopping && drain_deadline < wait_until) {
+            wait_until = drain_deadline;
+        }
+        for (size_t i = 0; i < hs->nconns; i++) {
+            hconn *c = hs->conns[i];
+            short ev = 0;
+            if (!c->read_closed && !c->peer_gone && c->phase != PH_CLOSING &&
+                c->in_len < hs->max_header + hs->max_body) {
+                ev |= POLLIN;
+            }
+            if (conn_has_output(c)) {
+                ev |= POLLOUT;
+            }
+            pfds[n].fd = c->fd;
+            pfds[n].events = ev;
+            pfds[n++].revents = 0;
+            if (c->deadline != 0 && c->deadline < wait_until) {
+                wait_until = c->deadline;
+            }
+        }
+        int timeout =
+            wait_until > now ? (int)(wait_until - now < 60000 ? wait_until - now : 60000) : 0;
+#if defined(_WIN32)
+        int r = mcp__poll(pfds, (ULONG)n, timeout);
+#else
+        int r = mcp__poll(pfds, (nfds_t)n, timeout);
+#endif
+        if (r < 0 && !sock_would_block()) {
+            break;
+        }
+        now = mcp__mono_ms();
+        if (r <= 0) {
+            continue;
+        }
+        if (pfds[0].revents != 0) {
+            drain_wake(hs);
+        }
+        for (size_t k = first; k < n; k++) {
+            hconn *c = hs->conns[k - first];
+            short rev = pfds[k].revents;
+            if (rev == 0) {
+                continue;
+            }
+            if (rev & (POLLERR | POLLNVAL)) {
+                c->read_closed = true;
+                c->phase = c->phase == PH_BUSY ? PH_BUSY : PH_CLOSING;
+                mcp__mutex_lock(&c->mu);
+                c->out_off = c->out_len = 0; /* nothing more can be sent */
+                mcp__mutex_unlock(&c->mu);
+                (void)conn_abort(c);
+                continue;
+            }
+            if (rev & POLLOUT) {
+                if (!conn_flush(c)) {
+                    c->read_closed = true;
+                    (void)conn_abort(c);
+                    mcp__mutex_lock(&c->mu);
+                    c->out_off = c->out_len = 0;
+                    mcp__mutex_unlock(&c->mu);
+                    c->phase = c->phase == PH_BUSY ? PH_BUSY : PH_CLOSING;
+                    continue;
+                }
+            }
+            if (rev & (POLLIN | POLLHUP)) {
+                if (!conn_read(hs, c)) {
+                    c->read_closed = true;
+                    if (c->phase == PH_BUSY) {
+                        (void)conn_abort(c); /* closing the stream cancels the request */
+                    }
+                }
+                conn_parse(hs, c, now);
+            }
+        }
+        if (lidx != SIZE_MAX && pfds[lidx].revents != 0) {
+            accept_all(hs, now);
+        }
+        /* Flush eagerly what is ready. */
+        for (size_t i = 0; i < hs->nconns; i++) {
+            if (!hs->conns[i]->peer_gone && conn_has_output(hs->conns[i])) {
+                if (!conn_flush(hs->conns[i])) {
+                    hs->conns[i]->read_closed = true;
+                    (void)conn_abort(hs->conns[i]);
+                }
+            }
+        }
+    }
+
+    /* Drained (or failed): cancel what is left and stop the workers. */
+    for (size_t i = 0; i < hs->nconns; i++) {
+        (void)conn_abort(hs->conns[i]);
+    }
+    stop_workers(hs);
+    for (size_t i = 0; i < hs->nconns; i++) {
+        (void)conn_abort(hs->conns[i]); /* workers done: close their exchanges */
+    }
+    while (hs->nconns != 0) {
+        remove_conn(hs, hs->nconns - 1);
+    }
+    mcp__free(hs->alloc, pfds);
+    mcp__atomic_store(&hs->running, 0);
+    mcp__atomic_store(&hs->stop, 0);
+    return MCP_OK;
+}
+
+mcp_status mcp_http_serve(mcp_server *srv, const mcp_http_server_options *options)
+{
+    mcp_http_server *hs = NULL;
+    mcp_status st = mcp_http_server_create(srv, options, &hs);
+    if (st != MCP_OK) {
+        return st;
+    }
+    st = mcp_http_server_run(hs);
+    mcp_http_server_destroy(hs);
+    return st;
+}

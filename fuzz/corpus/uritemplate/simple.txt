@@ -1,0 +1,2 @@
+greeting://{name}
+greeting://Ada%20L

@@ -1,0 +1,10 @@
+POST /mcp HTTP/1.1
+Host: localhost:3001
+Content-Type: application/json
+Accept: application/json, text/event-stream
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/list
+Origin: http://localhost:5173
+Content-Length: 170
+
+{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}

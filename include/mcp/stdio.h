@@ -1,0 +1,83 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/**
+ * @file stdio.h
+ * @brief stdio transport for servers: newline-delimited JSON-RPC on
+ *        standard input and output.
+ *
+ * Only protocol messages are written to the output stream; log to stderr.
+ * The server keeps reading until end of input, then cancels requests still in
+ * flight, waits for them to complete and returns.
+ *
+ * On POSIX systems a client that closes its end of the output pipe raises
+ * SIGPIPE; ignore it (`signal(SIGPIPE, SIG_IGN)`) to get #MCP_ERR_IO instead.
+ */
+#ifndef MCP_STDIO_H
+#define MCP_STDIO_H
+
+#include "mcp/client.h"
+#include "mcp/server.h"
+
+MCP_BEGIN_DECLS
+
+typedef struct mcp_stdio_options {
+    uint32_t struct_size;
+    /**
+     * Reads up to @p cap bytes into @p buf and stores the count in @p got
+     * (0 at end of input). NULL: standard input.
+     */
+    mcp_status (*read_fn)(void *user, void *buf, size_t cap, size_t *got);
+    /** Writes all @p len bytes. NULL: standard output. Called under a lock. */
+    mcp_status (*write_fn)(void *user, const void *buf, size_t len);
+    void *io_user;
+    /** Longest accepted line. 0: 4 MiB. Longer lines are answered with -32600. */
+    size_t max_line_bytes;
+} mcp_stdio_options;
+
+#define MCP_STDIO_OPTIONS_INIT {.struct_size = (uint32_t)sizeof(mcp_stdio_options)}
+
+/**
+ * Serves @p srv (already started) until end of input. @p options may be NULL.
+ * Returns #MCP_OK at end of input, #MCP_ERR_IO if reading or writing failed.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_stdio_serve(mcp_server *srv, const mcp_stdio_options *options);
+
+/* ------------------------------------------------------------------------- */
+/* Client side: launch a server process                                      */
+/* ------------------------------------------------------------------------- */
+
+typedef struct mcp_stdio_client_options {
+    uint32_t struct_size;
+    /**
+     * The server command: a NULL-terminated argument vector. argv[0] is
+     * looked up in PATH. NULL: use @ref read_fd and @ref write_fd instead.
+     */
+    const char *const *argv;
+    const char *const *envp; /**< NULL-terminated environment. NULL: inherit. */
+    const char *cwd;         /**< Working directory. NULL: inherit. */
+    bool discard_stderr;     /**< Default: the server inherits the client's stderr. */
+    /**
+     * On destroy: time to wait for the server to exit after its stdin is
+     * closed, then again after SIGTERM, before SIGKILL. 0: 2000 ms.
+     */
+    uint32_t shutdown_timeout_ms;
+    size_t max_line_bytes; /**< Longest accepted line. 0: 4 MiB; longer lines are dropped. */
+    /** With argv NULL: descriptors connected to a server (POSIX). The transport closes them. */
+    int read_fd;
+    int write_fd;
+} mcp_stdio_client_options;
+
+#define MCP_STDIO_CLIENT_OPTIONS_INIT                                                              \
+    {.struct_size = (uint32_t)sizeof(mcp_stdio_client_options), .read_fd = -1, .write_fd = -1}
+
+/**
+ * Launches the server and returns a transport for mcp_client_create(). The
+ * client sends newline-delimited messages on the server's stdin and reads
+ * its stdout. Destroying the client closes stdin, waits, then terminates the
+ * server. POSIX only for now: #MCP_ERR_UNSUPPORTED on Windows.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_stdio_client_transport_create(
+    const mcp_stdio_client_options *options, mcp_client_transport *out);
+
+MCP_END_DECLS
+
+#endif /* MCP_STDIO_H */

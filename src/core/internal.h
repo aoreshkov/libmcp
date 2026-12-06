@@ -1,0 +1,143 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Internal helpers shared by libmcp sources. Not installed. Every symbol here
+ * uses the mcp__ prefix and has hidden visibility.
+ *
+ * This header must stay freestanding-clean: no OS or stdio headers.
+ */
+#ifndef MCP_INTERNAL_H
+#define MCP_INTERNAL_H
+
+#include <stdalign.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "mcp/core.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define MCP__HIDDEN __attribute__((visibility("hidden")))
+#  define MCP__LIKELY(x) __builtin_expect(!!(x), 1)
+#  define MCP__UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#  define MCP__HIDDEN
+#  define MCP__LIKELY(x) (x)
+#  define MCP__UNLIKELY(x) (x)
+#endif
+
+#define MCP__ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+
+/* Internal invariant check. Traps in debug builds; compiled out with NDEBUG. */
+#ifdef NDEBUG
+#  define MCP__ASSERT(cond) ((void)0)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define MCP__ASSERT(cond) ((cond) ? (void)0 : __builtin_trap())
+#elif defined(_MSC_VER)
+#  define MCP__ASSERT(cond) ((cond) ? (void)0 : __debugbreak())
+#else
+#  define MCP__ASSERT(cond) ((void)0)
+#endif
+
+/* Propagates a non-OK status. */
+#define MCP__TRY(expr)                                                                             \
+    do {                                                                                           \
+        mcp_status mcp__try_status_ = (expr);                                                      \
+        if (mcp__try_status_ != MCP_OK) {                                                          \
+            return mcp__try_status_;                                                               \
+        }                                                                                          \
+    } while (0)
+
+/* ---- Checked size arithmetic. Each returns true on overflow. ---- */
+
+#if defined(__has_include)
+#  if __has_include(<stdckdint.h>) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#    include <stdckdint.h>
+#    define MCP__HAVE_STDCKDINT 1
+#  endif
+#endif
+
+static inline bool mcp__add_overflow(size_t a, size_t b, size_t *r)
+{
+#if defined(MCP__HAVE_STDCKDINT)
+    return ckd_add(r, a, b);
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_add_overflow(a, b, r);
+#else
+    *r = a + b;
+    return *r < a;
+#endif
+}
+
+static inline bool mcp__mul_overflow(size_t a, size_t b, size_t *r)
+{
+#if defined(MCP__HAVE_STDCKDINT)
+    return ckd_mul(r, a, b);
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_mul_overflow(a, b, r);
+#else
+    if (a != 0 && b > SIZE_MAX / a) {
+        return true;
+    }
+    *r = a * b;
+    return false;
+#endif
+}
+
+/* ---- Allocation through an mcp_allocator (NULL means the default). ---- */
+
+static inline const mcp_allocator *mcp__alloc_or_default(const mcp_allocator *a)
+{
+    return a != NULL ? a : mcp_allocator_default();
+}
+
+/* Returns NULL for size 0, like a failed allocation, so callers handle one case. */
+static inline void *mcp__malloc(const mcp_allocator *a, size_t size)
+{
+    if (size == 0) {
+        return NULL;
+    }
+    a = mcp__alloc_or_default(a);
+    return a->alloc_fn(a->ctx, size);
+}
+
+static inline void *mcp__calloc(const mcp_allocator *a, size_t count, size_t size)
+{
+    size_t total;
+    if (mcp__mul_overflow(count, size, &total)) {
+        return NULL;
+    }
+    void *p = mcp__malloc(a, total);
+    if (p != NULL) {
+        memset(p, 0, total);
+    }
+    return p;
+}
+
+static inline void *mcp__realloc(const mcp_allocator *a, void *ptr, size_t old_size,
+                                 size_t new_size)
+{
+    if (ptr == NULL) {
+        return mcp__malloc(a, new_size);
+    }
+    if (new_size == 0) {
+        return NULL;
+    }
+    a = mcp__alloc_or_default(a);
+    return a->realloc_fn(a->ctx, ptr, old_size, new_size);
+}
+
+static inline void mcp__free(const mcp_allocator *a, void *ptr)
+{
+    if (ptr == NULL) {
+        return;
+    }
+    a = mcp__alloc_or_default(a);
+    a->free_fn(a->ctx, ptr);
+}
+
+/* Validates the struct_size header of a public option struct. */
+#define MCP__OPTS_VALID(p, type)                                                                   \
+    ((p) != NULL && (p)->struct_size >= offsetof(type, struct_size) + sizeof(uint32_t) &&          \
+     (p)->struct_size <= sizeof(type))
+
+#endif /* MCP_INTERNAL_H */

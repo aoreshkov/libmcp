@@ -1,0 +1,32 @@
+libmcp: a C implementation of the Model Context Protocol
+Copyright the libmcp contributors.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Documentation (excluding the specification files under spec/ and
+CODE_OF_CONDUCT.md) is licensed under the Creative Commons Attribution 4.0
+International License (CC-BY-4.0; see LICENSES/CC-BY-4.0.txt).
+
+CODE_OF_CONDUCT.md is adapted from the Contributor Covenant, version 3.0,
+stewarded by the Organization for Ethical Source and licensed under the
+Creative Commons Attribution-ShareAlike 4.0 International License
+(CC-BY-SA-4.0; https://creativecommons.org/licenses/by-sa/4.0/).
+
+This product bundles the following third-party components:
+
+  yyjson 0.13.0 (third_party/yyjson)
+    Copyright (c) 2020 YaoYuan. MIT License (third_party/yyjson/LICENSE).
+
+  Monocypher 4.0.3 (third_party/monocypher)
+    Copyright (c) 2017-2023, Loup Vaillant
+    Copyright (c) 2017-2019, Michael Savage
+    Copyright (c) 2017-2023, Fabio Scotoni
+    Used under the 2-clause BSD License (third_party/monocypher/LICENCE.md).
+
+  utest.h (third_party/utest; test-only, not part of the library)
+    Released into the public domain (Unlicense; third_party/utest/LICENSE).
+
+  Model Context Protocol schema files and examples (spec/)
+    Copyright (c) 2024-2025 Model Context Protocol a Series of LF Projects, LLC.
+    From https://github.com/modelcontextprotocol/modelcontextprotocol at the
+    commit recorded in spec/VERSIONS. Apache License 2.0, with contributions not
+    yet relicensed remaining under the MIT License (spec/LICENSE).

@@ -1,0 +1,601 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/**
+ * @file server.h
+ * @brief MCP server engine (protocol revision 2026-07-28, with sessions of the
+ *        2025-03-26 to 2025-11-25 revisions).
+ *
+ * The engine is sans-I/O: it never reads sockets, spawns threads or sleeps.
+ * A transport hands it one inbound message at a time with
+ * mcp_server_dispatch() and receives the outbound messages through an
+ * ::mcp_sink. Built-in transports: stdio (mcp/stdio.h) and Streamable HTTP
+ * (mcp/http.h).
+ *
+ * Lifecycle:
+ *  1. mcp_server_create() with ::mcp_server_options.
+ *  2. Register tools, resources, resource templates, prompts and an optional
+ *     completion handler.
+ *  3. mcp_server_start().
+ *  4. mcp_server_dispatch() from any number of threads at once. Tools,
+ *     resources, templates and prompts may still be added or removed; each
+ *     change publishes a new snapshot of the lists, which requests already
+ *     running keep seeing, and notifies `subscriptions/listen` streams.
+ *  5. mcp_server_destroy() after every in-flight request has completed and
+ *     every subscription has ended.
+ *
+ * Two eras share one set of handlers. A request of the stateless revision
+ * (2026-07-28) carries everything in its `_meta` and is answered on its own.
+ * A client of an earlier revision starts a ::mcp_session with `initialize`;
+ * the engine then answers that session's requests with the capabilities it
+ * negotiated, and turns #MCP_INPUT_REQUIRED into real `elicitation/create`,
+ * `sampling/createMessage` and `roots/list` requests to the client, calling
+ * the handler again with the responses.
+ *
+ * Handlers receive an ::mcp_call. Everything they read through it is borrowed
+ * for the duration of the call; everything they build goes into the call's
+ * JSON builder, so handlers never free anything.
+ */
+#ifndef MCP_SERVER_H
+#define MCP_SERVER_H
+
+#include "mcp/core.h"
+#include "mcp/json.h"
+#include "mcp/protocol.h"
+
+MCP_BEGIN_DECLS
+
+typedef struct mcp_server mcp_server;
+typedef struct mcp_conn mcp_conn;
+typedef struct mcp_session mcp_session;
+typedef struct mcp_call mcp_call;
+
+/* ------------------------------------------------------------------------- */
+/* Options                                                                   */
+/* ------------------------------------------------------------------------- */
+
+/** One key of the `requestState` key ring. */
+typedef struct mcp_state_key {
+    uint8_t id;      /**< Identifies the key inside sealed state; unique within the ring. */
+    uint8_t key[32]; /**< XChaCha20-Poly1305 key. Keep secret; share across replicas. */
+} mcp_state_key;
+
+typedef struct mcp_server_options {
+    uint32_t struct_size;           /**< sizeof(mcp_server_options); set by the INIT macro. */
+    const mcp_allocator *allocator; /**< NULL: the C library. Must be thread-safe. */
+    mcp_implementation info;        /**< Required: `name` and `version`. */
+    mcp_str instructions;           /**< Optional guidance returned by `server/discover`. */
+    /**
+     * Supported protocol versions, preferred first (see
+     * mcp_protocol_version_era()). The stateless ones answer `server/discover`;
+     * the session-based ones are negotiated by `initialize`. An empty list of
+     * either era turns that era off.
+     */
+    const mcp_str *versions;
+    size_t version_count;            /**< 0: 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26. */
+    mcp_json_limits limits;          /**< Limits applied to every inbound message. */
+    size_t page_size;                /**< Items per list page. Default 100. */
+    mcp_cache_hint discover_cache;   /**< `ttlMs`/`cacheScope` of `server/discover`. */
+    mcp_cache_hint list_cache;       /**< Default hint of list results and resource reads. */
+    bool logging;                    /**< Declare the `logging` capability. */
+    bool omit_server_info;           /**< Do not add `serverInfo` to result `_meta`. */
+    const mcp_state_key *state_keys; /**< Key ring; [0] seals. NULL: a random per-process key. */
+    size_t state_key_count;          /**< Number of entries in @ref state_keys. */
+    uint32_t state_ttl_ms;           /**< Lifetime of sealed `requestState`. Default 10 min. */
+    uint32_t max_input_rounds;       /**< Multi round-trip retries per request. Default 8. */
+    uint32_t max_input_requests;     /**< `inputRequests` per result. Default 16. */
+    size_t max_state_bytes;          /**< Handler state per request. Default 16 KiB. */
+    /** Fills @p buf with cryptographically secure random bytes. NULL: the OS CSPRNG. */
+    mcp_status (*random_fn)(void *user, void *buf, size_t len);
+    /** Wall-clock milliseconds since the Unix epoch. NULL: the OS clock. */
+    uint64_t (*now_ms_fn)(void *user);
+    void *platform_user; /**< Passed to @ref random_fn and @ref now_ms_fn. */
+    /**
+     * Lists whose changes are announced (::mcp_list bits): declares
+     * `listChanged` for them, keeps their capability even while empty, and
+     * enables `subscriptions/listen`.
+     */
+    unsigned list_changed;
+    /** Declares `resources.subscribe`: clients may watch resources for updates. */
+    bool resource_updates;
+} mcp_server_options;
+
+#define MCP_SERVER_OPTIONS_INIT                                                                    \
+    {(uint32_t)sizeof(mcp_server_options),                                                         \
+     NULL,                                                                                         \
+     {{NULL, 0}, {NULL, 0}, {NULL, 0}, {NULL, 0}},                                                 \
+     {NULL, 0},                                                                                    \
+     NULL,                                                                                         \
+     0,                                                                                            \
+     MCP_JSON_LIMITS_INIT,                                                                         \
+     100,                                                                                          \
+     {0, MCP_CACHE_PRIVATE},                                                                       \
+     {0, MCP_CACHE_PRIVATE},                                                                       \
+     false,                                                                                        \
+     false,                                                                                        \
+     NULL,                                                                                         \
+     0,                                                                                            \
+     600000u,                                                                                      \
+     8u,                                                                                           \
+     16u,                                                                                          \
+     (size_t)16 * 1024,                                                                            \
+     NULL,                                                                                         \
+     NULL,                                                                                         \
+     NULL,                                                                                         \
+     0u,                                                                                           \
+     false}
+
+MCP_NODISCARD MCP_API mcp_status mcp_server_create(const mcp_server_options *options,
+                                                   mcp_server **out);
+
+/** Destroys the server. Every dispatched request must have completed. NULL is a no-op. */
+MCP_API void mcp_server_destroy(mcp_server *srv);
+
+/** Starts serving. Required before mcp_server_dispatch(). */
+MCP_NODISCARD MCP_API mcp_status mcp_server_start(mcp_server *srv);
+
+/* ------------------------------------------------------------------------- */
+/* Registry                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * A request handler. Return:
+ *  - #MCP_OK: the result built through @p call is sent;
+ *  - #MCP_INPUT_REQUIRED: an `InputRequiredResult` is sent with the input
+ *    requests and state recorded through @p call (tools, resources, prompts).
+ *    In a session the engine sends the input requests to the client instead
+ *    and calls the handler again with the responses and the state;
+ *  - #MCP_PENDING: the handler took ownership of @p call and will finish it
+ *    with mcp_call_complete(), possibly from another thread;
+ *  - anything else: an error is sent. It is the error recorded with
+ *    mcp_call_fail() if any, a `-32021` error if a capability check failed,
+ *    else `-32603` (Internal error).
+ */
+typedef mcp_status (*mcp_handler_fn)(mcp_call *call, void *user);
+
+/** Tri-state hint; zero-initialised means "not set". */
+typedef enum mcp_hint { MCP_HINT_UNSET = 0, MCP_HINT_FALSE = 1, MCP_HINT_TRUE = 2 } mcp_hint;
+
+typedef struct mcp_tool_annotations {
+    mcp_str title;
+    mcp_hint read_only;
+    mcp_hint destructive;
+    mcp_hint idempotent;
+    mcp_hint open_world;
+} mcp_tool_annotations;
+
+/**
+ * A tool. JSON-valued fields are JSON text, validated and copied when the
+ * tool is added. Names: 1-128 characters of `A-Z a-z 0-9 _ - .`, unique.
+ */
+typedef struct mcp_tool_def {
+    uint32_t struct_size;
+    mcp_str name;          /**< Required. */
+    mcp_str title;         /**< Optional. */
+    mcp_str description;   /**< Optional. */
+    mcp_str input_schema;  /**< JSON Schema object with `"type":"object"`. Empty: no arguments. */
+    mcp_str output_schema; /**< Optional JSON Schema object for `structuredContent`. */
+    mcp_tool_annotations annotations;
+    mcp_str icons; /**< Optional JSON array of `Icon`. */
+    mcp_str meta;  /**< Optional JSON object, sent as `_meta`. */
+    mcp_handler_fn fn;
+    void *user;
+} mcp_tool_def;
+
+#define MCP_TOOL_DEF_INIT {.struct_size = (uint32_t)sizeof(mcp_tool_def)}
+
+/** A static resource. */
+typedef struct mcp_resource_def {
+    uint32_t struct_size;
+    mcp_str uri;  /**< Required, unique. */
+    mcp_str name; /**< Required. */
+    mcp_str title;
+    mcp_str description;
+    mcp_str mime_type;
+    int64_t size;         /**< Size in bytes, or -1 if unknown. */
+    mcp_str annotations;  /**< Optional JSON object (`Annotations`). */
+    mcp_str icons;        /**< Optional JSON array of `Icon`. */
+    mcp_str meta;         /**< Optional JSON object. */
+    mcp_cache_hint cache; /**< Hint for reads, if @ref has_cache. */
+    bool has_cache;       /**< false: the server's `list_cache`. */
+    mcp_handler_fn fn;
+    void *user;
+} mcp_resource_def;
+
+#define MCP_RESOURCE_DEF_INIT {.struct_size = (uint32_t)sizeof(mcp_resource_def), .size = -1}
+
+/** A resource template (RFC 6570). Reads of matching URIs go to its handler. */
+typedef struct mcp_resource_template_def {
+    uint32_t struct_size;
+    mcp_str uri_template; /**< Required, unique. The explode modifier is not supported. */
+    mcp_str name;         /**< Required. */
+    mcp_str title;
+    mcp_str description;
+    mcp_str mime_type;
+    mcp_str annotations;
+    mcp_str icons;
+    mcp_str meta;
+    mcp_cache_hint cache;
+    bool has_cache;
+    mcp_handler_fn fn;
+    void *user;
+} mcp_resource_template_def;
+
+#define MCP_RESOURCE_TEMPLATE_DEF_INIT {.struct_size = (uint32_t)sizeof(mcp_resource_template_def)}
+
+typedef struct mcp_prompt_arg {
+    mcp_str name; /**< Required. */
+    mcp_str title;
+    mcp_str description;
+    bool required; /**< The engine rejects a `prompts/get` that omits it (-32602). */
+} mcp_prompt_arg;
+
+typedef struct mcp_prompt_def {
+    uint32_t struct_size;
+    mcp_str name; /**< Required, unique. */
+    mcp_str title;
+    mcp_str description;
+    const mcp_prompt_arg *args;
+    size_t arg_count;
+    mcp_str icons;
+    mcp_str meta;
+    mcp_handler_fn fn;
+    void *user;
+} mcp_prompt_def;
+
+#define MCP_PROMPT_DEF_INIT {.struct_size = (uint32_t)sizeof(mcp_prompt_def)}
+
+MCP_NODISCARD MCP_API mcp_status mcp_server_add_tool(mcp_server *srv, const mcp_tool_def *def);
+MCP_NODISCARD MCP_API mcp_status mcp_server_add_resource(mcp_server *srv,
+                                                         const mcp_resource_def *def);
+MCP_NODISCARD MCP_API mcp_status
+mcp_server_add_resource_template(mcp_server *srv, const mcp_resource_template_def *def);
+MCP_NODISCARD MCP_API mcp_status mcp_server_add_prompt(mcp_server *srv, const mcp_prompt_def *def);
+/** Handles `completion/complete` and declares the `completions` capability. */
+MCP_NODISCARD MCP_API mcp_status mcp_server_set_completion(mcp_server *srv, mcp_handler_fn fn,
+                                                           void *user);
+
+/**
+ * Remove a tool, resource, resource template or prompt by its key (name, URI
+ * or URI template). #MCP_ERR_NOT_FOUND if there is none. Like the add
+ * functions, they may be called before or after mcp_server_start(), from any
+ * thread; requests already running finish with the entry they started with.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_server_remove_tool(mcp_server *srv, mcp_str name);
+MCP_NODISCARD MCP_API mcp_status mcp_server_remove_resource(mcp_server *srv, mcp_str uri);
+MCP_NODISCARD MCP_API mcp_status mcp_server_remove_resource_template(mcp_server *srv,
+                                                                     mcp_str uri_template);
+MCP_NODISCARD MCP_API mcp_status mcp_server_remove_prompt(mcp_server *srv, mcp_str name);
+
+/* ------------------------------------------------------------------------- */
+/* Dispatch                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/** Set on the message that ends an exchange: the response to a request. */
+#define MCP_SINK_FINAL 1u
+/**
+ * Set with #MCP_SINK_FINAL on an error response that rejects the request as
+ * malformed or unsupported (`-32700`, `-32600`, `-32020`, `-32021`, `-32022`,
+ * or `-32602` for invalid request metadata). HTTP transports answer
+ * `400 Bad Request`.
+ */
+#define MCP_SINK_REJECTED 2u
+/** Set with #MCP_SINK_FINAL on a `-32601` (Method not found) error. HTTP: `404 Not Found`. */
+#define MCP_SINK_NOT_FOUND 4u
+
+/**
+ * Where the engine sends the messages of one exchange (one inbound message).
+ * Copied by value at dispatch; @ref ctx must stay valid until @ref done runs.
+ * For a request, zero or more notifications (progress, log) precede exactly
+ * one response flagged #MCP_SINK_FINAL, unless the request was cancelled, in
+ * which case nothing more is sent. Notifications and responses from the
+ * client produce no messages. Deferred requests send from the thread that
+ * calls mcp_call_complete(), so a sink shared across exchanges must be
+ * thread-safe.
+ */
+typedef struct mcp_sink {
+    /** One serialized JSON-RPC message, without a trailing newline. */
+    mcp_status (*send)(void *ctx, mcp_str message, unsigned flags);
+    /** The exchange is over; no further calls for it. Optional. */
+    void (*done)(void *ctx);
+    void *ctx;
+} mcp_sink;
+
+/** One inbound message and the facts the transport knows about it. */
+typedef struct mcp_inbound {
+    uint32_t struct_size;
+    mcp_str message;   /**< One complete JSON-RPC message. */
+    mcp_str principal; /**< Authenticated caller id, bound into `requestState`. Empty: none. */
+    /**
+     * Scope of request ids for `notifications/cancelled`, and of
+     * subscriptions: destroying it cancels both. NULL: none.
+     */
+    mcp_conn *conn;
+    /**
+     * True if the message arrived as a Streamable HTTP POST. The engine then
+     * enforces the request metadata rules on @ref headers: `MCP-Protocol-Version`,
+     * `Mcp-Method`, `Mcp-Name` and the `Mcp-Param-*` headers of a tool's
+     * `x-mcp-header` parameters must be present and match the body, else
+     * `-32020` (HeaderMismatch).
+     */
+    bool http;
+    const mcp_header *headers; /**< The request's header fields. */
+    size_t header_count;
+    /**
+     * The session of a session-based revision the message belongs to, or one
+     * that `initialize` may activate. NULL: the transport has no sessions, and
+     * `initialize` is answered with -32601. Messages on a session that is not
+     * active are handled as stateless requests.
+     */
+    mcp_session *session;
+} mcp_inbound;
+
+#define MCP_INBOUND_INIT {.struct_size = (uint32_t)sizeof(mcp_inbound)}
+
+/**
+ * Processes one inbound message. Returns #MCP_OK if the exchange finished
+ * (`done` has run), #MCP_PENDING if a handler deferred (`done` runs later),
+ * or an error (nothing sent, `done` not called): #MCP_ERR_INVALID_ARGUMENT,
+ * or #MCP_ERR_NO_MEMORY if not even an error response could be allocated.
+ * Protocol violations by the peer are answered on the wire, not returned.
+ * Thread-safe after mcp_server_start().
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_server_dispatch(mcp_server *srv, const mcp_inbound *in,
+                                                     const mcp_sink *sink);
+
+/**
+ * A connection: the scope of request ids for `notifications/cancelled`.
+ * Create one per stdio session or socket. Destroying it cancels its in-flight
+ * requests; its memory is released when the last of them completes.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_conn_create(mcp_server *srv, mcp_conn **out);
+MCP_API void mcp_conn_destroy(mcp_conn *conn);
+/** Cancels every in-flight request of the connection and ends its subscriptions. */
+MCP_API void mcp_conn_cancel_all(mcp_conn *conn);
+/** Ends the connection's subscriptions with their final response (graceful shutdown). */
+MCP_API void mcp_conn_end_subscriptions(mcp_conn *conn);
+/** Number of requests dispatched on the connection that have not completed. */
+MCP_API size_t mcp_conn_inflight(const mcp_conn *conn);
+
+/* ------------------------------------------------------------------------- */
+/* Sessions of session-based revisions (2025-11-25 and earlier)              */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * A transport creates one session per stdio connection, or per HTTP session
+ * (`Mcp-Session-Id`), and passes it with every inbound message. `initialize`
+ * activates it: from then on its requests use the negotiated version and
+ * capabilities, `ping`, `logging/setLevel` and `resources/subscribe` work, and
+ * server-to-client requests of its calls are sent on the calls' sinks.
+ * Responses from the client must be dispatched on the same session.
+ */
+
+/** Creates an inactive session. */
+MCP_NODISCARD MCP_API mcp_status mcp_session_create(mcp_server *srv, mcp_session **out);
+/**
+ * Ends the session: cancels its calls (those waiting for client responses end
+ * at once) and drops its subscriptions. Its memory is released when the last
+ * of its calls completes. NULL is a no-op.
+ */
+MCP_API void mcp_session_destroy(mcp_session *session);
+/**
+ * Sets the channel for messages that belong to no request: list_changed and
+ * `resources/updated` notifications (stdio output, an HTTP GET stream). Only
+ * `send` is used, with flags 0, possibly from any thread. NULL clears it; once
+ * this returns, the previous sink is not called again.
+ */
+MCP_API void mcp_session_set_sink(mcp_session *session, const mcp_sink *sink);
+/** True once `initialize` has activated the session. */
+MCP_API bool mcp_session_is_active(const mcp_session *session);
+/**
+ * Random identifier (32 hex digits, chosen at creation): the HTTP
+ * `Mcp-Session-Id`. Empty until the session is active.
+ */
+MCP_API mcp_str mcp_session_id(const mcp_session *session);
+/** The negotiated protocol version; empty until active. */
+MCP_API mcp_str mcp_session_protocol_version(const mcp_session *session);
+
+/* ------------------------------------------------------------------------- */
+/* Subscriptions (`subscriptions/listen`)                                    */
+/* ------------------------------------------------------------------------- */
+
+/** Lists, as bits of mcp_server_options.list_changed. */
+typedef enum mcp_list {
+    MCP_LIST_TOOLS = 1u << 0,
+    MCP_LIST_PROMPTS = 1u << 1,
+    MCP_LIST_RESOURCES = 1u << 2 /**< Resources and resource templates. */
+} mcp_list;
+
+/*
+ * A `subscriptions/listen` request is an exchange that stays open: its sink
+ * receives the acknowledgement, then the notifications its filter selects,
+ * until the subscription ends. It ends when its connection is destroyed or
+ * cancels it (no further message), or when mcp_server_end_subscriptions()
+ * closes it gracefully (a final response). Either way `done` runs last.
+ * Notifications are sent synchronously from the thread that calls the
+ * functions below, so the sink must be thread-safe and should not block.
+ */
+
+/**
+ * Sends `notifications/{tools,prompts,resources}/list_changed` for the
+ * ::mcp_list bits in @p lists to every subscription that asked for them, and
+ * to every session with a sink if the list's `listChanged` is declared.
+ * Adding or removing entries after mcp_server_start() calls this itself.
+ */
+MCP_API mcp_status mcp_server_notify_list_changed(mcp_server *srv, unsigned lists);
+/**
+ * Sends `notifications/resources/updated` to every subscription watching
+ * @p uri, and to every session that subscribed to it with `resources/subscribe`.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_server_notify_resource_updated(mcp_server *srv, mcp_str uri);
+/** Ends every subscription with its final response (for shutdown). */
+MCP_API void mcp_server_end_subscriptions(mcp_server *srv);
+/** Number of open subscriptions. */
+MCP_API size_t mcp_server_subscription_count(mcp_server *srv);
+
+/* ------------------------------------------------------------------------- */
+/* Calls: reading the request                                                */
+/* ------------------------------------------------------------------------- */
+
+typedef enum mcp_call_kind {
+    MCP_CALL_NONE = 0,      /**< Not a call (a NULL argument). */
+    MCP_CALL_TOOL = 1,      /**< `tools/call` */
+    MCP_CALL_RESOURCE = 2,  /**< `resources/read` */
+    MCP_CALL_PROMPT = 3,    /**< `prompts/get` */
+    MCP_CALL_COMPLETION = 4 /**< `completion/complete` */
+} mcp_call_kind;
+
+MCP_API mcp_call_kind mcp_call_get_kind(const mcp_call *call);
+/**
+ * Tool or prompt name; resource URI. For a completion, the referenced prompt
+ * name or resource template URI.
+ */
+MCP_API mcp_str mcp_call_name(const mcp_call *call);
+/**
+ * Tool `arguments`, prompt `arguments` (strings), or a completion's
+ * `context.arguments`. NULL when absent.
+ */
+MCP_API const mcp_json *mcp_call_arguments(const mcp_call *call);
+/** The raw request `params`. */
+MCP_API const mcp_json *mcp_call_params(const mcp_call *call);
+MCP_API mcp_str mcp_call_protocol_version(const mcp_call *call);
+MCP_API const mcp_json *mcp_call_client_capabilities(const mcp_call *call);
+/** `clientInfo` as sent (self-reported; never use it for security). NULL if absent. */
+MCP_API const mcp_json *mcp_call_client_info(const mcp_call *call);
+/** True if the client declared every capability in @p caps (::mcp_client_cap bits). */
+MCP_API bool mcp_call_client_has(const mcp_call *call, unsigned caps);
+MCP_API mcp_str mcp_call_principal(const mcp_call *call);
+/**
+ * Percent-decoded value of a URI template variable of a resource read.
+ * #MCP_ERR_NOT_FOUND if the variable is unknown or was not in the URI.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_call_uri_var(mcp_call *call, mcp_str name, mcp_str *out);
+/** For completions: true if the reference is a prompt, false for a resource template. */
+MCP_API bool mcp_call_completion_is_prompt(const mcp_call *call);
+/** For completions: the argument being completed. */
+MCP_API void mcp_call_completion_argument(const mcp_call *call, mcp_str *name, mcp_str *value);
+/** True once the client cancelled the request. Stop work; the response is dropped. */
+MCP_API bool mcp_call_is_cancelled(const mcp_call *call);
+/** The builder for values passed to the mcp_call_* functions. */
+MCP_API mcp_json_builder *mcp_call_builder(mcp_call *call);
+
+/* ------------------------------------------------------------------------- */
+/* Calls: notifications during the request                                    */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Sends `notifications/progress` if the request carried a progress token
+ * (otherwise does nothing). @p progress must increase on every call.
+ * @p total < 0 means unknown. @p message may be empty.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_call_progress(mcp_call *call, double progress, double total,
+                                                   mcp_str message);
+
+/** True if a message at @p level would be sent (logging on, level requested). */
+MCP_API bool mcp_call_log_enabled(const mcp_call *call, mcp_log_level level);
+/** Sends `notifications/message` if enabled. @p logger may be empty. */
+MCP_NODISCARD MCP_API mcp_status mcp_call_log(mcp_call *call, mcp_log_level level, mcp_str logger,
+                                              mcp_json_mut *data);
+MCP_NODISCARD MCP_API mcp_status mcp_call_log_text(mcp_call *call, mcp_log_level level,
+                                                   mcp_str logger, mcp_str text);
+
+/* ------------------------------------------------------------------------- */
+/* Calls: building the result                                                 */
+/* ------------------------------------------------------------------------- */
+
+/* Tools (`CallToolResult`). */
+MCP_NODISCARD MCP_API mcp_status mcp_call_add_content(mcp_call *call, mcp_json_mut *block);
+MCP_NODISCARD MCP_API mcp_status mcp_call_add_text(mcp_call *call, mcp_str text);
+/**
+ * Sets `structuredContent`. If the result has no content blocks, the engine
+ * adds its serialization as a text block, as the specification recommends.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_call_set_structured(mcp_call *call, mcp_json_mut *value);
+/** Marks a tool execution error (`isError: true`), reported to the model. */
+MCP_NODISCARD MCP_API mcp_status mcp_call_set_tool_error(mcp_call *call, bool is_error);
+
+/* Resources (`ReadResourceResult`). */
+MCP_NODISCARD MCP_API mcp_status mcp_call_add_resource_text(mcp_call *call, mcp_str uri,
+                                                            mcp_str mime_type, mcp_str text);
+MCP_NODISCARD MCP_API mcp_status mcp_call_add_resource_blob(mcp_call *call, mcp_str uri,
+                                                            mcp_str mime_type, const void *data,
+                                                            size_t len);
+/** Overrides the cache hint of this read. */
+MCP_NODISCARD MCP_API mcp_status mcp_call_set_cache(mcp_call *call, mcp_cache_hint hint);
+
+/* Prompts (`GetPromptResult`). */
+MCP_NODISCARD MCP_API mcp_status mcp_call_set_description(mcp_call *call, mcp_str description);
+MCP_NODISCARD MCP_API mcp_status mcp_call_add_message(mcp_call *call, mcp_role role,
+                                                      mcp_json_mut *content_block);
+MCP_NODISCARD MCP_API mcp_status mcp_call_add_message_text(mcp_call *call, mcp_role role,
+                                                           mcp_str text);
+
+/* Completions (`CompleteResult`). At most 100 values are sent; more set `hasMore`. */
+MCP_NODISCARD MCP_API mcp_status mcp_call_add_completion(mcp_call *call, mcp_str value);
+/** @p total < 0 omits `total`. */
+MCP_NODISCARD MCP_API mcp_status mcp_call_set_completion_total(mcp_call *call, int64_t total,
+                                                               bool has_more);
+
+/**
+ * Sets an extra member of the result object (for fields without a dedicated
+ * setter). `resultType` and members the engine owns are refused. A `_meta`
+ * object is merged with the engine's `serverInfo`.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_call_set_result_field(mcp_call *call, mcp_str key,
+                                                           mcp_json_mut *value);
+
+/**
+ * Records a protocol error to send instead of a result. Returns
+ * #MCP_ERR_PROTOCOL so a handler can `return mcp_call_fail(...)`.
+ * Use tool errors (mcp_call_set_tool_error()) for failures the model can fix.
+ */
+MCP_API mcp_status mcp_call_fail(mcp_call *call, int64_t code, mcp_str message, mcp_json_mut *data);
+
+/**
+ * Checks that the client declared every capability in @p caps. If not,
+ * records them for a `-32021` error and returns #MCP_ERR_UNSUPPORTED.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_call_require(mcp_call *call, unsigned caps);
+
+/* ------------------------------------------------------------------------- */
+/* Calls: multi round-trip requests                                           */
+/* ------------------------------------------------------------------------- */
+
+/** The client's response to input request @p key on this retry, or NULL. */
+MCP_API const mcp_json *mcp_call_input_response(const mcp_call *call, mcp_str key);
+
+/**
+ * Adds an input request (`elicitation/create`, `sampling/createMessage` or
+ * `roots/list`) under @p key. Fails with #MCP_ERR_UNSUPPORTED, and records
+ * the capability for a `-32021` error, if the client did not declare it.
+ * Return #MCP_INPUT_REQUIRED from the handler to send the requests.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_call_request_input(mcp_call *call, mcp_str key, mcp_str method,
+                                                        mcp_json_mut *params);
+/** Form-mode elicitation: @p requested_schema is a flat object schema. */
+MCP_NODISCARD MCP_API mcp_status mcp_call_request_elicitation(mcp_call *call, mcp_str key,
+                                                              mcp_str message,
+                                                              mcp_json_mut *requested_schema);
+
+/**
+ * Stores opaque bytes the handler gets back on the client's retry. The engine
+ * seals them (XChaCha20-Poly1305) bound to the method, the request parameters,
+ * the principal and an expiry; the client cannot read or alter them.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_call_set_state(mcp_call *call, const void *data, size_t len);
+/** The verified state from the previous round. False on the first round or if none was set. */
+MCP_API bool mcp_call_state(const mcp_call *call, const void **data, size_t *len);
+/** 0 for the first attempt, then 1, 2, ... for each retry that carried sealed state. */
+MCP_API uint32_t mcp_call_round(const mcp_call *call);
+
+/* ------------------------------------------------------------------------- */
+/* Calls: asynchronous completion                                             */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Finishes a call whose handler returned #MCP_PENDING, from any thread, with
+ * the status the handler would have returned. The call is invalid afterwards.
+ */
+MCP_API void mcp_call_complete(mcp_call *call, mcp_status status);
+
+MCP_END_DECLS
+
+#endif /* MCP_SERVER_H */

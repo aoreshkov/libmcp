@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/), and this project
+follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as described in
+[docs/VERSIONING.md](docs/VERSIONING.md). Before 1.0, any minor release may break the API or ABI.
+
+## [Unreleased]
+
+Nothing has been released yet. The first release will be 0.1.0.
+
+### Added
+
+- Core library (`mcp/core.h`, `mcp/json.h`): status codes, string slices, strict UTF-8 validation,
+  injectable allocators, arenas, and a strict RFC 8259 / I-JSON facade over vendored yyjson with
+  input limits.
+- Server engine (`mcp/server.h`) for protocol revision 2026-07-28: `server/discover`, tools,
+  resources, resource templates, prompts, completion, pagination, caching hints, progress,
+  logging, cancellation, multi round-trip requests with a sealed `requestState`,
+  `subscriptions/listen`, and runtime list changes.
+- stdio transport (`mcp/stdio.h`) for servers and clients (process spawn).
+- Streamable HTTP (`mcp/http.h`): a framework-neutral adapter and a built-in HTTP/1.1 server with
+  a hardened request parser.
+- Client engine (`mcp/client.h`): `_meta` injection, version negotiation, multi round-trip input
+  callbacks, list caching, `x-mcp-header`, subscriptions, cancellation, blocking wrappers, and an
+  in-memory transport.
+- Optional Streamable HTTP client on libcurl (`mcp/http_client.h`).
+- Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
+  GET stream), input requests sent as server-to-client requests, a client era probe with
+  `initialize` fallback, and SSE resumption.
+- Examples: `hello_stdio_server`, `everything_server`, `everything_client`.
+- Server and client conformance runs for both protocol revisions in CI, fuzz targets for every
+  parser of untrusted input, and `docs/DEPLOYMENT.md` for running behind a reverse proxy.
+
+[Unreleased]: https://github.com/aoreshkov/libmcp/commits/main

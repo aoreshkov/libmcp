@@ -1,0 +1,11 @@
+name: Question
+description: Ask how to use libmcp.
+labels: [question]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: Include what you have tried, and the relevant code if any.
+    validations:
+      required: true

@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose new API or behaviour.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and why is it hard with libmcp today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or behaviour
+      description: A header sketch helps. Note any effect on ABI stability (see docs/VERSIONING.md).
+    validations:
+      required: true
+  - type: input
+    id: spec
+    attributes:
+      label: Related MCP specification section or SEP
+      placeholder: https://modelcontextprotocol.io/specification/...

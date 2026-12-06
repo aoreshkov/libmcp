@@ -1,0 +1,1480 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Client engine: a scripted transport checks the wire behaviour (per-request
+ * _meta, headers, version retry, multi round-trip rules, cancellation, cache,
+ * x-mcp-header filtering); the in-memory transport runs the client against
+ * the server engine end to end.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "mcp/client.h"
+#include "mcp/server.h"
+#include "test_alloc.h"
+#include "utest.h"
+
+/* ------------------------------------------------------------------------- */
+/* Scripted transport                                                        */
+/* ------------------------------------------------------------------------- */
+
+enum { MAX_SENT = 16, MAX_HDRS = 24 };
+
+typedef struct sent {
+    uint64_t exchange;
+    char *body;
+    char *hname[MAX_HDRS];
+    char *hvalue[MAX_HDRS];
+    size_t hcount;
+} sent;
+
+typedef struct script {
+    mcp_client *client;
+    sent msgs[MAX_SENT];
+    size_t count;
+    uint64_t cancelled[MAX_SENT];
+    size_t cancel_count;
+    bool destroyed;
+    mcp_status fail_send;
+} script;
+
+static char *dupz(mcp_str s)
+{
+    char *p = malloc(s.len + 1);
+    if (p != NULL) {
+        memcpy(p, s.ptr, s.len);
+        p[s.len] = '\0';
+    }
+    return p;
+}
+
+static void s_attach(void *ctx, mcp_client *client)
+{
+    ((script *)ctx)->client = client;
+}
+
+static mcp_status s_send(void *ctx, const mcp_client_message *m)
+{
+    script *s = ctx;
+    if (s->fail_send != MCP_OK) {
+        return s->fail_send;
+    }
+    if (s->count == MAX_SENT) {
+        return MCP_ERR_LIMIT_EXCEEDED;
+    }
+    sent *x = &s->msgs[s->count++];
+    x->exchange = m->exchange;
+    x->body = dupz(m->body);
+    for (size_t i = 0; i < m->header_count && i < MAX_HDRS; i++) {
+        x->hname[i] = dupz(m->headers[i].name);
+        x->hvalue[i] = dupz(m->headers[i].value);
+        x->hcount++;
+    }
+    return MCP_OK;
+}
+
+static void s_cancel(void *ctx, uint64_t exchange)
+{
+    script *s = ctx;
+    s->cancelled[s->cancel_count++] = exchange;
+}
+
+static mcp_status s_poll(void *ctx, int timeout_ms)
+{
+    (void)ctx;
+    (void)timeout_ms;
+    return MCP_OK;
+}
+
+static void s_destroy(void *ctx)
+{
+    ((script *)ctx)->destroyed = true;
+}
+
+static void script_free(script *s)
+{
+    for (size_t i = 0; i < s->count; i++) {
+        free(s->msgs[i].body);
+        for (size_t k = 0; k < s->msgs[i].hcount; k++) {
+            free(s->msgs[i].hname[k]);
+            free(s->msgs[i].hvalue[k]);
+        }
+    }
+    memset(s, 0, sizeof *s);
+}
+
+static const char *hdr_of(const sent *x, const char *name)
+{
+    for (size_t i = 0; i < x->hcount; i++) {
+        if (strcmp(x->hname[i], name) == 0) {
+            return x->hvalue[i];
+        }
+    }
+    return NULL;
+}
+
+static bool has(const char *hay, const char *needle)
+{
+    return hay != NULL && strstr(hay, needle) != NULL;
+}
+
+static uint64_t g_now = 1000;
+
+static uint64_t fake_now(void *user)
+{
+    (void)user;
+    return g_now;
+}
+
+static mcp_status g_input_status;
+static char g_last_input[512];
+static int g_inputs;
+static mcp_client_input *g_held;
+
+static mcp_status on_elicit(mcp_client_input *in, void *user)
+{
+    (void)user;
+    g_inputs++;
+    mcp_str k = mcp_client_input_key(in);
+    snprintf(g_last_input, sizeof g_last_input, "%.*s", (int)k.len, k.ptr);
+    if (g_input_status == MCP_PENDING) {
+        g_held = in;
+        return MCP_PENDING;
+    }
+    if (g_input_status != MCP_OK) {
+        return g_input_status;
+    }
+    return mcp_client_input_respond(in,
+                                    MCP_STR("{\"action\":\"accept\",\"content\":{\"ok\":true}}"));
+}
+
+static char g_session[64];
+static int g_session_calls;
+
+static void s_session(void *ctx, mcp_str version)
+{
+    (void)ctx;
+    g_session_calls++;
+    snprintf(g_session, sizeof g_session, "%.*s", (int)version.len, version.ptr);
+}
+
+/* The wire tests speak the modern era only (no probe); the era tests set their own. */
+static const mcp_str modern_only[] = {{MCP_PROTOCOL_LATEST, sizeof MCP_PROTOCOL_LATEST - 1}};
+static const mcp_str *g_versions = modern_only;
+static size_t g_version_count = 1;
+
+static mcp_client *make_client(script *s, unsigned flags, bool elicit)
+{
+    memset(s, 0, sizeof *s);
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.attach = s_attach;
+    tr.send = s_send;
+    tr.cancel = s_cancel;
+    tr.poll = s_poll;
+    tr.destroy = s_destroy;
+    tr.session = s_session;
+    tr.ctx = s;
+    tr.flags = flags;
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("test-client");
+    o.info.version = MCP_STR("1.0");
+    o.now_ms_fn = fake_now;
+    o.versions = g_versions;
+    o.version_count = g_version_count;
+    if (elicit) {
+        o.on_elicit = on_elicit;
+    }
+    mcp_client *c = NULL;
+    if (mcp_client_create(&o, &tr, &c) != MCP_OK) {
+        return NULL;
+    }
+    g_input_status = MCP_OK;
+    g_inputs = 0;
+    g_held = NULL;
+    return c;
+}
+
+static mcp_status reply(script *s, size_t i, const char *payload)
+{
+    /* payload: the members after "id": e.g. "\"result\":{...}" */
+    char buf[2048];
+    const char *body = s->msgs[i].body;
+    const char *id = strstr(body, "\"id\":");
+    long n = id != NULL ? strtol(id + 5, NULL, 10) : 0;
+    snprintf(buf, sizeof buf, "{\"jsonrpc\":\"2.0\",\"id\":%ld,%s}", n, payload);
+    return mcp_client_deliver(s->client, s->msgs[i].exchange, mcp_str_from_cstr(buf));
+}
+
+static long id_of(const sent *x)
+{
+    const char *id = strstr(x->body, "\"id\":");
+    return id != NULL ? strtol(id + 5, NULL, 10) : -1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Wire behaviour                                                            */
+/* ------------------------------------------------------------------------- */
+
+UTEST(client, meta_and_http_headers)
+{
+    script s;
+    mcp_client *c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, true);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.log = true;
+    o.log_level = MCP_LOG_WARNING;
+    ASSERT_EQ(MCP_OK, mcp_client_read_resource(c, MCP_STR("file:///a b.txt"), &o, &rq));
+    ASSERT_EQ(1u, s.count);
+    const sent *x = &s.msgs[0];
+    EXPECT_TRUE(has(x->body, "\"method\":\"resources/read\""));
+    EXPECT_TRUE(has(x->body, "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\""));
+    EXPECT_TRUE(has(x->body, "\"io.modelcontextprotocol/clientCapabilities\":{\"elicitation\":"
+                             "{\"form\":{}}}"));
+    EXPECT_TRUE(has(x->body, "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"test-client\""));
+    EXPECT_TRUE(has(x->body, "\"io.modelcontextprotocol/logLevel\":\"warning\""));
+    EXPECT_STREQ("2026-07-28", hdr_of(x, "MCP-Protocol-Version"));
+    EXPECT_STREQ("resources/read", hdr_of(x, "Mcp-Method"));
+    EXPECT_STREQ("file:///a b.txt", hdr_of(x, "Mcp-Name"));
+    EXPECT_FALSE(mcp_client_request_done(rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 0, "\"result\":{\"resultType\":\"complete\",\"contents\":[]}"));
+    EXPECT_TRUE(mcp_client_request_done(rq));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+    EXPECT_TRUE(mcp_client_request_result(rq) != NULL);
+    mcp_client_request_free(rq);
+
+    /* A name that is not plain ASCII is base64-encoded. */
+    ASSERT_EQ(MCP_OK, mcp_client_get_prompt(c, MCP_STR("caf\xc3\xa9"), MCP_STR(""), NULL, &rq));
+    EXPECT_STREQ("=?base64?Y2Fmw6k=?=", hdr_of(&s.msgs[1], "Mcp-Name"));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    EXPECT_TRUE(s.destroyed);
+    script_free(&s);
+}
+
+UTEST(client, stdio_sends_no_headers_and_cancels_by_notification)
+{
+    script s;
+    mcp_client *c = make_client(&s, 0, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("slow"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(0u, s.msgs[0].hcount);
+    EXPECT_TRUE(has(s.msgs[0].body, "\"arguments\":{}"));
+    mcp_client_request_cancel(rq);
+    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_request_status(rq));
+    ASSERT_EQ(2u, s.count);
+    EXPECT_TRUE(has(s.msgs[1].body, "\"method\":\"notifications/cancelled\""));
+    EXPECT_TRUE(has(s.msgs[1].body, "\"requestId\":1"));
+    EXPECT_EQ(0u, s.msgs[1].exchange);
+    EXPECT_EQ(0u, s.cancel_count);
+    /* A late response is ignored. */
+    EXPECT_EQ(MCP_OK, reply(&s, 0, "\"result\":{\"content\":[]}"));
+    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, http_cancel_closes_the_exchange)
+{
+    script s;
+    mcp_client *c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("slow"), MCP_STR(""), NULL, &rq));
+    mcp_client_request_free(rq); /* free while in flight cancels */
+    EXPECT_EQ(1u, s.count);
+    ASSERT_EQ(1u, s.cancel_count);
+    EXPECT_EQ(s.msgs[0].exchange, s.cancelled[0]);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, version_retry_once)
+{
+    script s;
+    mcp_client *c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK,
+              reply(&s, 0,
+                    "\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\","
+                    "\"data\":{\"supported\":[\"2026-07-28\"],\"requested\":\"x\"}}"));
+    ASSERT_EQ(2u, s.count);
+    EXPECT_NE(id_of(&s.msgs[0]), id_of(&s.msgs[1]));
+    EXPECT_NE(s.msgs[0].exchange, s.msgs[1].exchange);
+    EXPECT_STREQ("2026-07-28", hdr_of(&s.msgs[1], "MCP-Protocol-Version"));
+    /* A second rejection is surfaced. */
+    EXPECT_EQ(MCP_OK, reply(&s, 1,
+                            "\"error\":{\"code\":-32022,\"message\":\"no\","
+                            "\"data\":{\"supported\":[\"2026-07-28\"],\"requested\":\"x\"}}"));
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_request_status(rq));
+    EXPECT_EQ(-32022, mcp_client_request_error_code(rq));
+    mcp_client_request_free(rq);
+    /* No common version: surfaced immediately. */
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 2,
+                            "\"error\":{\"code\":-32022,\"message\":\"no\","
+                            "\"data\":{\"supported\":[\"2030-01-01\"],\"requested\":\"x\"}}"));
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_request_status(rq));
+    EXPECT_EQ(3u, s.count);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, input_required_rounds)
+{
+    script s;
+    mcp_client *c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, true);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR("{\"x\":1}"), NULL, &rq));
+    EXPECT_EQ(MCP_OK,
+              reply(&s, 0,
+                    "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{\"confirm\":"
+                    "{\"method\":\"elicitation/create\",\"params\":{\"message\":\"ok?\"}}},"
+                    "\"requestState\":\"opaque-\\\"state\\\"\"}"));
+    EXPECT_EQ(1, g_inputs);
+    EXPECT_STREQ("confirm", g_last_input);
+    ASSERT_EQ(2u, s.count);
+    const char *retry = s.msgs[1].body;
+    EXPECT_NE(id_of(&s.msgs[0]), id_of(&s.msgs[1]));
+    EXPECT_TRUE(has(retry, "\"inputResponses\":{\"confirm\":{\"action\":\"accept\""));
+    EXPECT_TRUE(has(retry, "\"requestState\":\"opaque-\\\"state\\\"\""));
+    EXPECT_TRUE(has(retry, "\"arguments\":{\"x\":1}"));
+    /* Next round without requestState: the retry omits it. */
+    EXPECT_EQ(MCP_OK,
+              reply(&s, 1,
+                    "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{\"again\":"
+                    "{\"method\":\"elicitation/create\",\"params\":{\"message\":\"sure?\"}}}}"));
+    ASSERT_EQ(3u, s.count);
+    EXPECT_FALSE(has(s.msgs[2].body, "requestState"));
+    EXPECT_TRUE(has(s.msgs[2].body, "\"inputResponses\":{\"again\":"));
+    EXPECT_FALSE(has(s.msgs[2].body, "\"confirm\""));
+    /* State only: retried at once, without inputResponses. */
+    EXPECT_EQ(
+        MCP_OK,
+        reply(&s, 2, "\"result\":{\"resultType\":\"input_required\",\"requestState\":\"s2\"}"));
+    ASSERT_EQ(4u, s.count);
+    EXPECT_FALSE(has(s.msgs[3].body, "inputResponses"));
+    EXPECT_TRUE(has(s.msgs[3].body, "\"requestState\":\"s2\""));
+    EXPECT_EQ(MCP_OK, reply(&s, 3, "\"result\":{\"content\":[]}"));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+
+    /* An unrelated request carries none of it. */
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("u"), MCP_STR(""), NULL, &rq));
+    EXPECT_FALSE(has(s.msgs[4].body, "inputResponses"));
+    EXPECT_FALSE(has(s.msgs[4].body, "requestState"));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, input_required_failures)
+{
+    script s;
+    mcp_client *c = make_client(&s, 0, true);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    /* An input request the client has no callback for. */
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK,
+              reply(&s, 0,
+                    "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{\"r\":"
+                    "{\"method\":\"roots/list\"}}}"));
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    /* A callback error fails the request. */
+    g_input_status = MCP_ERR_IO;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK,
+              reply(&s, 1,
+                    "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{\"e\":"
+                    "{\"method\":\"elicitation/create\",\"params\":{}}}}"));
+    EXPECT_EQ(MCP_ERR_IO, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    /* Neither inputRequests nor requestState. */
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 2, "\"result\":{\"resultType\":\"input_required\"}"));
+    EXPECT_EQ(MCP_ERR_PROTOCOL, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    /* Too many rounds. */
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    size_t first = s.count - 1;
+    for (size_t i = 0; i < 9 && !mcp_client_request_done(rq); i++) {
+        EXPECT_EQ(MCP_OK, reply(&s, first + i,
+                                "\"result\":{\"resultType\":\"input_required\",\"requestState\":"
+                                "\"again\"}"));
+    }
+    EXPECT_EQ(MCP_ERR_LIMIT_EXCEEDED, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    /* Unknown result type. */
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, s.count - 1, "\"result\":{\"resultType\":\"task\"}"));
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, asynchronous_input_response)
+{
+    script s;
+    mcp_client *c = make_client(&s, 0, true);
+    ASSERT_TRUE(c != NULL);
+    g_input_status = MCP_PENDING;
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK,
+              reply(&s, 0,
+                    "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{\"e\":"
+                    "{\"method\":\"elicitation/create\",\"params\":{}}}}"));
+    EXPECT_EQ(1u, s.count);
+    ASSERT_TRUE(g_held != NULL);
+    EXPECT_EQ(rq, mcp_client_input_request(g_held));
+    EXPECT_TRUE(mcp_client_input_params(g_held) != NULL);
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_input_respond(g_held, MCP_STR("[1]")));
+    EXPECT_EQ(MCP_OK, mcp_client_input_respond(g_held, MCP_STR("{\"action\":\"decline\"}")));
+    ASSERT_EQ(2u, s.count);
+    EXPECT_TRUE(has(s.msgs[1].body, "\"inputResponses\":{\"e\":{\"action\":\"decline\"}}"));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+static int g_done_calls;
+
+static void on_done_free(mcp_client_request *rq, void *user)
+{
+    (void)user;
+    g_done_calls++;
+    mcp_client_request_free(rq);
+}
+
+UTEST(client, exchange_end_timeout_and_free_in_callback)
+{
+    script s;
+    mcp_client *c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_prompts(c, MCP_STR(""), NULL, &rq));
+    mcp_client_exchange_end(c, s.msgs[0].exchange, MCP_OK, 502);
+    EXPECT_EQ(MCP_ERR_IO, mcp_client_request_status(rq));
+    EXPECT_EQ(502, mcp_client_request_http_status(rq));
+    mcp_client_request_free(rq);
+
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.timeout_ms = 50;
+    ASSERT_EQ(MCP_OK, mcp_client_list_prompts(c, MCP_STR(""), &o, &rq));
+    g_now += 49;
+    EXPECT_EQ(MCP_OK, mcp_client_poll(c, 0));
+    EXPECT_FALSE(mcp_client_request_done(rq));
+    g_now += 1;
+    EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_client_wait(rq));
+    EXPECT_EQ(1u, s.cancel_count);
+    mcp_client_request_free(rq);
+
+    g_done_calls = 0;
+    o.timeout_ms = 0;
+    o.on_done = on_done_free;
+    ASSERT_EQ(MCP_OK, mcp_client_list_prompts(c, MCP_STR(""), &o, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, s.count - 1, "\"result\":{\"prompts\":[]}"));
+    EXPECT_EQ(1, g_done_calls);
+    mcp_client_transport_closed(c, MCP_ERR_IO); /* nothing left in flight */
+
+    /* A failing send completes the request at once. */
+    s.fail_send = MCP_ERR_IO;
+    ASSERT_EQ(MCP_OK, mcp_client_list_prompts(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_ERR_IO, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+static char g_note[256];
+static double g_progress[2];
+
+static void on_note(mcp_client *c, mcp_client_request *rq, mcp_str method, const mcp_json *params,
+                    void *user)
+{
+    (void)c;
+    (void)params;
+    (void)user;
+    snprintf(g_note, sizeof g_note, "%s:%.*s", rq != NULL ? "rq" : "client", (int)method.len,
+             method.ptr);
+}
+
+static void on_progress(mcp_client_request *rq, double progress, double total, mcp_str message,
+                        void *user)
+{
+    (void)rq;
+    (void)message;
+    (void)user;
+    g_progress[0] = progress;
+    g_progress[1] = total;
+}
+
+UTEST(client, notifications_progress_and_subscriptions)
+{
+    script s;
+    mcp_client *c = make_client(&s, 0, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.on_progress = on_progress;
+    o.on_notification = on_note;
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), &o, &rq));
+    EXPECT_TRUE(has(s.msgs[0].body, "\"progressToken\":1"));
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/"
+                                                 "progress\",\"params\":{\"progressToken\":1,"
+                                                 "\"progress\":2,\"total\":4}}")));
+    EXPECT_EQ(2.0, g_progress[0]);
+    EXPECT_EQ(4.0, g_progress[1]);
+    mcp_client_request_free(rq);
+
+    mcp_listen_filter f = {0};
+    f.tools_list_changed = true;
+    static const mcp_str uris[] = {MCP_STR_INIT("file:///x")};
+    f.resource_uris = uris;
+    f.resource_uri_count = 1;
+    ASSERT_EQ(MCP_OK, mcp_client_listen(c, &f, &o, &rq));
+    const sent *lx = &s.msgs[s.count - 1]; /* after the cancellation of the call */
+    EXPECT_TRUE(has(lx->body, "\"notifications\":{\"toolsListChanged\":true,"
+                              "\"resourceSubscriptions\":[\"file:///x\"]}"));
+    char note[256];
+    snprintf(note, sizeof note,
+             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{"
+             "\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":%ld}}}",
+             id_of(lx));
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0, mcp_str_from_cstr(note)));
+    EXPECT_STREQ("rq:notifications/tools/list_changed", g_note);
+    mcp_client_request_free(rq);
+
+    /* Not correlated: goes to the client callback (none set: dropped). */
+    g_note[0] = '\0';
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0, MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":\"x\"}")));
+    EXPECT_STREQ("", g_note);
+    /* Garbage and server requests are dropped. */
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0, MCP_STR("{nope")));
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(
+                          c, 0, MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")));
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, cache_ttl_scope_and_invalidation)
+{
+    script s;
+    mcp_client *c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 0,
+                            "\"result\":{\"resultType\":\"complete\",\"ttlMs\":100,"
+                            "\"cacheScope\":\"private\",\"tools\":[]}"));
+    mcp_client_request_free(rq);
+    /* Fresh: served from the cache. */
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_TRUE(mcp_client_request_done(rq));
+    EXPECT_TRUE(mcp_client_request_cached(rq));
+    EXPECT_EQ(1u, s.count);
+    mcp_client_request_free(rq);
+    /* Different params: not served. */
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR("page2"), NULL, &rq));
+    EXPECT_EQ(2u, s.count);
+    mcp_client_request_free(rq);
+    /* Another authorization context: private entries are not shared. */
+    ASSERT_EQ(MCP_OK, mcp_client_set_auth_context(c, MCP_STR("other")));
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(3u, s.count);
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_set_auth_context(c, MCP_STR("")));
+    /* A list_changed notification invalidates. */
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":"
+                                                 "\"notifications/tools/list_changed\"}")));
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_FALSE(mcp_client_request_cached(rq));
+    EXPECT_EQ(MCP_OK,
+              reply(&s, 3, "\"result\":{\"ttlMs\":100,\"cacheScope\":\"public\",\"tools\":[]}"));
+    mcp_client_request_free(rq);
+    /* Expiry. */
+    g_now += 100;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_FALSE(mcp_client_request_cached(rq));
+    mcp_client_request_free(rq);
+    /* ttlMs 0 and bypass. */
+    ASSERT_EQ(MCP_OK, mcp_client_read_resource(c, MCP_STR("file:///r"), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, s.count - 1, "\"result\":{\"ttlMs\":0,\"contents\":[]}"));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_read_resource(c, MCP_STR("file:///r"), NULL, &rq));
+    EXPECT_FALSE(mcp_client_request_cached(rq));
+    EXPECT_EQ(MCP_OK, reply(&s, s.count - 1, "\"result\":{\"ttlMs\":1000,\"contents\":[]}"));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_read_resource(c, MCP_STR("file:///r"), NULL, &rq));
+    EXPECT_TRUE(mcp_client_request_cached(rq));
+    mcp_client_request_free(rq);
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(
+                          c, 0,
+                          MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/"
+                                  "updated\",\"params\":{\"uri\":\"file:///r\"}}")));
+    ASSERT_EQ(MCP_OK, mcp_client_read_resource(c, MCP_STR("file:///r"), NULL, &rq));
+    EXPECT_FALSE(mcp_client_request_cached(rq));
+    mcp_client_request_free(rq);
+    mcp_client_cache_clear(c);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+static char g_warning[512];
+
+static void on_warning(void *user, mcp_str message)
+{
+    (void)user;
+    snprintf(g_warning, sizeof g_warning, "%.*s", (int)message.len, message.ptr);
+}
+
+UTEST(client, invalid_tool_headers_are_excluded)
+{
+    script s;
+    memset(&s, 0, sizeof s);
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.attach = s_attach;
+    tr.send = s_send;
+    tr.ctx = &s;
+    tr.flags = MCP_CLIENT_TRANSPORT_HTTP;
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("c");
+    o.info.version = MCP_STR("1");
+    o.on_warning = on_warning;
+    o.versions = modern_only;
+    o.version_count = 1;
+    mcp_client *c = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_create(&o, &tr, &c));
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK,
+              reply(&s, 0,
+                    "\"result\":{\"ttlMs\":0,\"tools\":["
+                    "{\"name\":\"ok\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                    "\"r\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"},"
+                    "\"n\":{\"type\":\"integer\",\"x-mcp-header\":\"N\"},"
+                    "\"o\":{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"boolean\","
+                    "\"x-mcp-header\":\"B\"}}}}}},"
+                    "{\"name\":\"num\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                    "\"s\":{\"type\":\"number\",\"x-mcp-header\":\"S\"}}}},"
+                    "{\"name\":\"dup\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                    "\"a\":{\"type\":\"string\",\"x-mcp-header\":\"X\"},"
+                    "\"b\":{\"type\":\"string\",\"x-mcp-header\":\"x\"}}}},"
+                    "{\"name\":\"plain\",\"inputSchema\":{\"type\":\"object\"}}]}"));
+    ASSERT_EQ(MCP_OK, mcp_client_request_status(rq));
+    const mcp_json *tools = mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("tools"));
+    ASSERT_EQ(2u, mcp_json_size(tools));
+    mcp_str n0;
+    mcp_str n1;
+    ASSERT_EQ(MCP_OK, mcp_json_get_string(
+                          mcp_json_obj_get(mcp_json_arr_get(tools, 0), MCP_STR("name")), &n0));
+    ASSERT_EQ(MCP_OK, mcp_json_get_string(
+                          mcp_json_obj_get(mcp_json_arr_get(tools, 1), MCP_STR("name")), &n1));
+    EXPECT_TRUE(mcp_str_eq(n0, MCP_STR("ok")));
+    EXPECT_TRUE(mcp_str_eq(n1, MCP_STR("plain")));
+    EXPECT_TRUE(has(g_warning, "dup"));
+    mcp_client_request_free(rq);
+
+    /* Header parameters of a known tool are mirrored and encoded. */
+    ASSERT_EQ(MCP_OK,
+              mcp_client_call_tool(c, MCP_STR("ok"),
+                                   MCP_STR("{\"r\":\" padded\",\"n\":-7,\"o\":{\"b\":false},"
+                                           "\"q\":\"x\"}"),
+                                   NULL, &rq));
+    const sent *x = &s.msgs[1];
+    EXPECT_STREQ("=?base64?IHBhZGRlZA==?=", hdr_of(x, "Mcp-Param-Region"));
+    EXPECT_STREQ("-7", hdr_of(x, "Mcp-Param-N"));
+    EXPECT_STREQ("false", hdr_of(x, "Mcp-Param-B"));
+    EXPECT_STREQ("ok", hdr_of(x, "Mcp-Name"));
+    EXPECT_EQ(3u + 3u, x->hcount);
+    mcp_client_request_free(rq);
+    /* Null and missing values are omitted; sentinel look-alikes are encoded. */
+    ASSERT_EQ(MCP_OK,
+              mcp_client_call_tool(c, MCP_STR("ok"), MCP_STR("{\"r\":\"=?base64?x?=\",\"n\":null}"),
+                                   NULL, &rq));
+    x = &s.msgs[2];
+    EXPECT_STREQ("=?base64?PT9iYXNlNjQ/eD89?=", hdr_of(x, "Mcp-Param-Region"));
+    EXPECT_TRUE(hdr_of(x, "Mcp-Param-N") == NULL);
+    EXPECT_TRUE(hdr_of(x, "Mcp-Param-B") == NULL);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, argument_validation)
+{
+    script s;
+    mcp_client *c = make_client(&s, 0, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+              mcp_client_request_start(c, MCP_STR("x"), MCP_STR("[]"), NULL, &rq));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+              mcp_client_request_start(c, MCP_STR(""), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+              mcp_client_call_tool(c, MCP_STR("t"), MCP_STR("\"s\""), NULL, &rq));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+              mcp_client_call_tool(c, MCP_STR(""), MCP_STR(""), NULL, &rq));
+    EXPECT_TRUE(rq == NULL);
+    EXPECT_EQ(0u, s.count);
+    ASSERT_EQ(MCP_OK,
+              mcp_client_request_start(c, MCP_STR("custom/x"),
+                                       MCP_STR("{\"_meta\":{\"k\":1},\"a\":2}"), NULL, &rq));
+    EXPECT_TRUE(has(s.msgs[0].body, "\"_meta\":{\"k\":1,\"io.modelcontextprotocol/"));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.send = s_send;
+    tr.destroy = s_destroy;
+    tr.ctx = &s;
+    mcp_client *bad = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_create(&o, &tr, &bad)); /* no info */
+    EXPECT_TRUE(s.destroyed);
+    EXPECT_TRUE(bad == NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* End to end with the server engine                                         */
+/* ------------------------------------------------------------------------- */
+
+static mcp_status h_echo(mcp_call *call, void *user)
+{
+    (void)user;
+    mcp_status st = mcp_call_progress(call, 1, 2, MCP_STR("half"));
+    if (st != MCP_OK) {
+        return st;
+    }
+    const mcp_json *r = mcp_json_obj_get(mcp_call_arguments(call), MCP_STR("region"));
+    mcp_str v = {NULL, 0};
+    if (mcp_json_get_string(r, &v) != MCP_OK) {
+        v = MCP_STR("none");
+    }
+    return mcp_call_add_text(call, v);
+}
+
+static mcp_status h_confirm(mcp_call *call, void *user)
+{
+    (void)user;
+    const mcp_json *resp = mcp_call_input_response(call, MCP_STR("confirm"));
+    const void *state = NULL;
+    size_t len = 0;
+    if (resp == NULL || !mcp_call_state(call, &state, &len)) {
+        mcp_json_builder *b = mcp_call_builder(call);
+        mcp_json_mut *schema = mcp_json_mut_parse(
+            b, MCP_STR("{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}"));
+        mcp_status st =
+            mcp_call_request_elicitation(call, MCP_STR("confirm"), MCP_STR("Sure?"), schema);
+        if (st == MCP_OK) {
+            st = mcp_call_set_state(call, "s1", 2);
+        }
+        return st == MCP_OK ? MCP_INPUT_REQUIRED : st;
+    }
+    return mcp_call_add_text(call, len == 2 && memcmp(state, "s1", 2) == 0 ? MCP_STR("confirmed")
+                                                                           : MCP_STR("bad state"));
+}
+
+static mcp_server *e2e_server(void)
+{
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.info.name = MCP_STR("srv");
+    o.info.version = MCP_STR("1");
+    o.list_changed = MCP_LIST_TOOLS;
+    o.logging = true;
+    mcp_server *srv = NULL;
+    if (mcp_server_create(&o, &srv) != MCP_OK) {
+        return NULL;
+    }
+    mcp_tool_def t = MCP_TOOL_DEF_INIT;
+    t.name = MCP_STR("echo");
+    t.input_schema = MCP_STR("{\"type\":\"object\",\"properties\":{\"region\":{\"type\":"
+                             "\"string\",\"x-mcp-header\":\"Region\"},\"n\":{\"type\":"
+                             "\"integer\",\"x-mcp-header\":\"N\"}}}");
+    t.fn = h_echo;
+    mcp_status st = mcp_server_add_tool(srv, &t);
+    mcp_tool_def t2 = MCP_TOOL_DEF_INIT;
+    t2.name = MCP_STR("confirm");
+    t2.fn = h_confirm;
+    if (st == MCP_OK) {
+        st = mcp_server_add_tool(srv, &t2);
+    }
+    if (st == MCP_OK) {
+        st = mcp_server_start(srv);
+    }
+    if (st != MCP_OK) {
+        mcp_server_destroy(srv);
+        return NULL;
+    }
+    return srv;
+}
+
+static mcp_client *e2e_client(mcp_server *srv, bool http, const mcp_allocator *alloc)
+{
+    mcp_client_transport tr;
+    if (mcp_memory_transport_create(srv, http, &tr) != MCP_OK) {
+        return NULL;
+    }
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.allocator = alloc;
+    o.info.name = MCP_STR("e2e");
+    o.info.version = MCP_STR("1");
+    o.on_elicit = on_elicit;
+    mcp_client *c = NULL;
+    return mcp_client_create(&o, &tr, &c) == MCP_OK ? c : NULL;
+}
+
+static bool text_is(const mcp_client_request *rq, const char *want)
+{
+    const mcp_json *content = mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("content"));
+    mcp_str t;
+    return mcp_json_get_string(mcp_json_obj_get(mcp_json_arr_get(content, 0), MCP_STR("text")),
+                               &t) == MCP_OK &&
+           mcp_str_eq(t, mcp_str_from_cstr(want));
+}
+
+static void e2e_run(int *utest_result, bool http)
+{
+    mcp_server *srv = e2e_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_client *c = e2e_client(srv, http, NULL);
+    ASSERT_TRUE(c != NULL);
+    g_input_status = MCP_OK;
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_EQ(2u, mcp_json_size(mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("tools"))));
+    mcp_client_request_free(rq);
+    /* The server validates Mcp-Param-* against the body (over HTTP). */
+    g_progress[0] = 0;
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.on_progress = on_progress;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("echo"),
+                                           MCP_STR("{\"region\":\"\xe4\xb8\x96\xe7\x95\x8c\","
+                                                   "\"n\":42}"),
+                                           &o, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_TRUE(text_is(rq, "\xe4\xb8\x96\xe7\x95\x8c"));
+    EXPECT_EQ(1.0, g_progress[0]);
+    mcp_client_request_free(rq);
+    /* Multi round-trip with sealed state. */
+    g_inputs = 0;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("confirm"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_TRUE(text_is(rq, "confirmed"));
+    EXPECT_EQ(1, g_inputs);
+    mcp_client_request_free(rq);
+    /* Unknown tool: a JSON-RPC error. */
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("nope"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_wait(rq));
+    EXPECT_EQ(-32602, mcp_client_request_error_code(rq));
+    mcp_client_request_free(rq);
+    /* A subscription: acknowledgement, a notification, then cancellation. */
+    g_note[0] = '\0';
+    mcp_listen_filter f = {0};
+    f.tools_list_changed = true;
+    o.on_progress = NULL;
+    o.on_notification = on_note;
+    ASSERT_EQ(MCP_OK, mcp_client_listen(c, &f, &o, &rq));
+    for (int i = 0; i < 100 && !has(g_note, "acknowledged"); i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 10));
+    }
+    EXPECT_STREQ("rq:notifications/subscriptions/acknowledged", g_note);
+    ASSERT_EQ(MCP_OK, mcp_server_remove_tool(srv, MCP_STR("confirm")));
+    for (int i = 0; i < 100 && !has(g_note, "list_changed"); i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 10));
+    }
+    EXPECT_STREQ("rq:notifications/tools/list_changed", g_note);
+    mcp_client_request_cancel(rq);
+    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    mcp_server_destroy(srv);
+}
+
+UTEST(client_e2e, http)
+{
+    e2e_run(utest_result, true);
+}
+
+UTEST(client_e2e, stdio)
+{
+    e2e_run(utest_result, false);
+}
+
+UTEST(client_e2e, oom_sweep)
+{
+    mcp_server *srv = e2e_server();
+    ASSERT_TRUE(srv != NULL);
+    test_alloc ta;
+    test_alloc_init(&ta, -1);
+    bool completed = false;
+    for (long k = 0; k < 2000 && !completed; k++) {
+        ta.fail_at = ta.calls + k;
+        long failures = ta.failures;
+        mcp_client *c = e2e_client(srv, true, &ta.base);
+        if (c != NULL) {
+            g_input_status = MCP_OK;
+            mcp_client_request *rq = NULL;
+            if (mcp_client_list_tools(c, MCP_STR(""), NULL, &rq) == MCP_OK) {
+                (void)mcp_client_wait(rq);
+                mcp_client_request_free(rq);
+            }
+            if (mcp_client_call_tool(c, MCP_STR("confirm"), MCP_STR(""), NULL, &rq) == MCP_OK) {
+                mcp_status st = mcp_client_wait(rq);
+                if (ta.failures == failures) {
+                    EXPECT_EQ(MCP_OK, st);
+                    completed = true;
+                }
+                mcp_client_request_free(rq);
+            }
+            mcp_client_destroy(c);
+        }
+        EXPECT_EQ(0, ta.live);
+    }
+    EXPECT_TRUE(completed);
+    mcp_server_destroy(srv);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Eras: the probe, the initialize handshake and the legacy session           */
+/* ------------------------------------------------------------------------- */
+
+static const mcp_str dual[] = {{MCP_PROTOCOL_LATEST, sizeof MCP_PROTOCOL_LATEST - 1},
+                               {MCP_PROTOCOL_2025_11_25, sizeof MCP_PROTOCOL_2025_11_25 - 1}};
+static const mcp_str legacy_only[] = {
+    {MCP_PROTOCOL_2025_11_25, sizeof MCP_PROTOCOL_2025_11_25 - 1}};
+
+static mcp_client *make_era_client(script *s, unsigned flags, const mcp_str *versions, size_t n)
+{
+    g_versions = versions;
+    g_version_count = n;
+    mcp_client *c = make_client(s, flags, true);
+    g_versions = modern_only;
+    g_version_count = 1;
+    g_session[0] = '\0';
+    g_session_calls = 0;
+    return c;
+}
+
+static const char init_ok[] =
+    "\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},"
+    "\"serverInfo\":{\"name\":\"old\",\"version\":\"9\"},\"instructions\":\"hi\"}";
+
+UTEST(client_era, http_4xx_falls_back_to_initialize)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, MCP_CLIENT_TRANSPORT_HTTP, dual, 2);
+    ASSERT_TRUE(c != NULL);
+    /* The probe, not tools/list, goes first. */
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    ASSERT_EQ(1u, s.count);
+    EXPECT_TRUE(has(s.msgs[0].body, "\"method\":\"server/discover\""));
+    EXPECT_STREQ("2026-07-28", hdr_of(&s.msgs[0], "MCP-Protocol-Version"));
+    EXPECT_FALSE(mcp_client_request_done(rq));
+    /* A 400 without a modern error body: legacy. */
+    mcp_client_exchange_end(c, s.msgs[0].exchange, MCP_ERR_IO, 400);
+    ASSERT_EQ(2u, s.count);
+    EXPECT_TRUE(has(s.msgs[1].body, "\"method\":\"initialize\""));
+    EXPECT_TRUE(has(s.msgs[1].body, "\"protocolVersion\":\"2025-11-25\""));
+    EXPECT_TRUE(has(s.msgs[1].body, "\"clientInfo\":{\"name\":\"test-client\""));
+    EXPECT_TRUE(has(s.msgs[1].body, "\"capabilities\":{\"elicitation\":{\"form\":{}}}"));
+    EXPECT_FALSE(has(s.msgs[1].body, "_meta"));
+    EXPECT_EQ(0u, s.msgs[1].hcount);
+    ASSERT_EQ(MCP_OK, reply(&s, 1, init_ok));
+    /* initialized, then the queued request in the legacy shape. */
+    ASSERT_EQ(4u, s.count);
+    EXPECT_STREQ("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", s.msgs[2].body);
+    EXPECT_EQ(0u, s.msgs[2].exchange);
+    EXPECT_STREQ("2025-11-25", hdr_of(&s.msgs[2], "MCP-Protocol-Version"));
+    EXPECT_TRUE(has(s.msgs[3].body, "\"method\":\"tools/list\",\"params\":{}"));
+    EXPECT_EQ(1u, s.msgs[3].hcount);
+    EXPECT_STREQ("2025-11-25", hdr_of(&s.msgs[3], "MCP-Protocol-Version"));
+    EXPECT_STREQ("2025-11-25", g_session);
+    EXPECT_STREQ("2025-11-25", mcp_client_protocol_version(c).ptr);
+    mcp_str instr = mcp_client_server_instructions(c);
+    EXPECT_TRUE(mcp_str_eq(instr, MCP_STR("hi")));
+    EXPECT_TRUE(mcp_json_obj_get(mcp_client_server_capabilities(c), MCP_STR("tools")) != NULL);
+    /* A legacy result has no resultType: complete, and never cached. */
+    ASSERT_EQ(MCP_OK, reply(&s, 3, "\"result\":{\"tools\":[]}"));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    /* The era is kept: the next request goes straight out. */
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    ASSERT_EQ(5u, s.count);
+    EXPECT_TRUE(has(s.msgs[4].body, "\"method\":\"ping\""));
+    /* Cancelling sends notifications/cancelled even over HTTP (and closes the stream). */
+    mcp_client_request_cancel(rq);
+    ASSERT_EQ(6u, s.count);
+    EXPECT_TRUE(has(s.msgs[5].body, "notifications/cancelled"));
+    EXPECT_EQ(1u, s.cancel_count);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, discover_result_keeps_the_client_modern)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, 0, dual, 2);
+    ASSERT_TRUE(c != NULL);
+    /* The application's own discover is the probe. */
+    mcp_client_request *d = NULL;
+    mcp_client_request *t = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &d));
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &t));
+    ASSERT_EQ(1u, s.count);
+    ASSERT_EQ(MCP_OK, reply(&s, 0,
+                            "\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":"
+                            "{\"tools\":{}},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":"
+                            "{\"name\":\"new\",\"version\":\"1\"}}}"));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(d));
+    ASSERT_EQ(2u, s.count);
+    EXPECT_TRUE(has(s.msgs[1].body, "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\""));
+    mcp_str name = {NULL, 0};
+    EXPECT_EQ(MCP_OK, mcp_json_get_string(
+                          mcp_json_obj_get(mcp_client_server_info(c), MCP_STR("name")), &name));
+    EXPECT_TRUE(mcp_str_eq(name, MCP_STR("new")));
+    mcp_client_request_free(d);
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, unsupported_version_error_is_modern)
+{
+    script s;
+    static const mcp_str two_modern[] = {
+        {"2027-01-01", 10}, {"2026-07-28", 10}, {"2025-11-25", 10}};
+    mcp_client *c = make_era_client(&s, 0, two_modern, 3);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *t = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &t));
+    ASSERT_EQ(1u, s.count);
+    EXPECT_TRUE(has(s.msgs[0].body, "\"io.modelcontextprotocol/protocolVersion\":\"2027-01-01\""));
+    ASSERT_EQ(MCP_OK, reply(&s, 0,
+                            "\"error\":{\"code\":-32022,\"message\":\"x\",\"data\":{\"supported\":"
+                            "[\"2026-07-28\"],\"requested\":\"2027-01-01\"}}"));
+    /* The engine's probe retried once with 2026-07-28 ... */
+    ASSERT_EQ(2u, s.count);
+    EXPECT_TRUE(has(s.msgs[1].body, "\"method\":\"server/discover\""));
+    EXPECT_TRUE(has(s.msgs[1].body, "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\""));
+    ASSERT_EQ(MCP_OK, reply(&s, 1,
+                            "\"result\":{\"supportedVersions\":[\"2026-07-28\"],"
+                            "\"capabilities\":{}}"));
+    /* ... then sent tools/list in the modern shape. */
+    ASSERT_EQ(3u, s.count);
+    EXPECT_TRUE(has(s.msgs[2].body, "\"method\":\"tools/list\""));
+    EXPECT_TRUE(has(s.msgs[2].body, "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\""));
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, stdio_probe_errors_and_timeouts_mean_legacy)
+{
+    /* Any other JSON-RPC error: legacy; the application's discover gets UNSUPPORTED. */
+    script s;
+    mcp_client *c = make_era_client(&s, 0, dual, 2);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *d = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &d));
+    ASSERT_EQ(MCP_OK, reply(&s, 0, "\"error\":{\"code\":-32601,\"message\":\"no\"}"));
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_request_status(d));
+    ASSERT_EQ(2u, s.count);
+    EXPECT_TRUE(has(s.msgs[1].body, "\"method\":\"initialize\""));
+    mcp_client_request_free(d);
+    mcp_client_destroy(c);
+    script_free(&s);
+
+    /* A malformed DiscoverResult: legacy. */
+    c = make_era_client(&s, 0, dual, 2);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *t = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &t));
+    ASSERT_EQ(MCP_OK, reply(&s, 0, "\"result\":{}"));
+    ASSERT_EQ(2u, s.count);
+    EXPECT_TRUE(has(s.msgs[1].body, "\"method\":\"initialize\""));
+    /* initialize fails: the queued request fails with UNSUPPORTED. */
+    ASSERT_EQ(MCP_OK, reply(&s, 1, "\"error\":{\"code\":-32600,\"message\":\"nope\"}"));
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_request_status(t));
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+
+    /* No answer within the probe timeout: legacy. */
+    c = make_era_client(&s, 0, dual, 2);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &t));
+    g_now += 30001;
+    EXPECT_EQ(MCP_OK, mcp_client_poll(c, 0));
+    ASSERT_EQ(3u, s.count); /* discover, its cancellation, initialize */
+    EXPECT_TRUE(has(s.msgs[1].body, "notifications/cancelled"));
+    EXPECT_TRUE(has(s.msgs[2].body, "\"method\":\"initialize\""));
+    /* The server picks a version the client does not know. */
+    ASSERT_EQ(MCP_OK, reply(&s, 2,
+                            "\"result\":{\"protocolVersion\":\"2024-11-05\","
+                            "\"capabilities\":{},\"serverInfo\":{\"name\":\"a\","
+                            "\"version\":\"1\"}}"));
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_request_status(t));
+    EXPECT_EQ(3u, s.count); /* no initialized */
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+
+    /* A broken connection is not a legacy signal. */
+    c = make_era_client(&s, 0, dual, 2);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &t));
+    mcp_client_transport_closed(c, MCP_ERR_IO);
+    EXPECT_EQ(MCP_ERR_IO, mcp_client_request_status(t));
+    EXPECT_EQ(1u, s.count);
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, freeing_the_probing_discover_keeps_the_probe)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, 0, dual, 2);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *d = NULL;
+    mcp_client_request *t = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &d));
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &t));
+    mcp_client_request_free(d); /* the engine finishes it */
+    EXPECT_EQ(1u, s.count);
+    ASSERT_EQ(MCP_OK, reply(&s, 0,
+                            "\"result\":{\"supportedVersions\":[\"2026-07-28\"],"
+                            "\"capabilities\":{}}"));
+    ASSERT_EQ(2u, s.count);
+    EXPECT_TRUE(has(s.msgs[1].body, "tools/list"));
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, legacy_server_requests_and_session_expiry)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, MCP_CLIENT_TRANSPORT_HTTP, legacy_only, 1);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *t = NULL;
+    /* Legacy only: no probe. */
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("x"), MCP_STR(""), NULL, &t));
+    ASSERT_EQ(1u, s.count);
+    EXPECT_TRUE(has(s.msgs[0].body, "\"method\":\"initialize\""));
+    ASSERT_EQ(MCP_OK, reply(&s, 0, init_ok));
+    ASSERT_EQ(3u, s.count);
+    uint64_t ex = s.msgs[2].exchange;
+    /* ping from the server, on the call's stream: answered by the engine. */
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, ex,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":\"p\","
+                                                 "\"method\":\"ping\"}")));
+    ASSERT_EQ(4u, s.count);
+    EXPECT_STREQ("{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"result\":{}}", s.msgs[3].body);
+    EXPECT_STREQ("2025-11-25", hdr_of(&s.msgs[3], "MCP-Protocol-Version"));
+    /* A method without a callback: -32601. */
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, ex,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":5,"
+                                                 "\"method\":\"roots/list\"}")));
+    ASSERT_EQ(5u, s.count);
+    EXPECT_TRUE(has(s.msgs[4].body, "\"id\":5,\"error\":{\"code\":-32601"));
+    /* elicitation/create goes to on_elicit, answered at once. */
+    g_inputs = 0;
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, ex,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":"
+                                                 "\"elicitation/create\",\"params\":{\"mode\":"
+                                                 "\"form\",\"message\":\"m\",\"requestedSchema\":"
+                                                 "{\"type\":\"object\"}}}")));
+    EXPECT_EQ(1, g_inputs);
+    EXPECT_STREQ("", g_last_input);
+    ASSERT_EQ(6u, s.count);
+    EXPECT_STREQ("{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"action\":\"accept\",\"content\":"
+                 "{\"ok\":true}}}",
+                 s.msgs[5].body);
+    /* ... or later; then the server cancels it and the answer is dropped. */
+    g_input_status = MCP_PENDING;
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, ex,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":"
+                                                 "\"elicitation/create\",\"params\":{}}")));
+    ASSERT_TRUE(g_held != NULL);
+    EXPECT_TRUE(mcp_client_input_request(g_held) == t);
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, 0,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":"
+                                                 "\"notifications/cancelled\",\"params\":"
+                                                 "{\"requestId\":7}}")));
+    EXPECT_EQ(MCP_OK, mcp_client_input_respond(g_held, MCP_STR("{\"action\":\"cancel\"}")));
+    EXPECT_EQ(6u, s.count);
+    /* A pending one answered with an error. */
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, 0,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":"
+                                                 "\"elicitation/create\",\"params\":{}}")));
+    EXPECT_TRUE(mcp_client_input_request(g_held) == NULL);
+    mcp_client_input_fail(g_held, MCP_ERR_CANCELLED);
+    ASSERT_EQ(7u, s.count);
+    EXPECT_TRUE(has(s.msgs[6].body, "\"id\":8,\"error\":{\"code\":-32603"));
+    /* One still pending when the client is destroyed is freed with it. */
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, 0,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":"
+                                                 "\"elicitation/create\",\"params\":{}}")));
+    /* 404: the session expired; a new initialize, then the call again. */
+    mcp_client_exchange_end(c, ex, MCP_ERR_IO, 404);
+    EXPECT_FALSE(mcp_client_request_done(t));
+    EXPECT_STREQ("", g_session);
+    ASSERT_EQ(8u, s.count);
+    EXPECT_TRUE(has(s.msgs[7].body, "\"method\":\"initialize\""));
+    ASSERT_EQ(MCP_OK, reply(&s, 7, init_ok));
+    ASSERT_EQ(10u, s.count);
+    EXPECT_TRUE(has(s.msgs[9].body, "\"method\":\"tools/call\""));
+    /* A second 404 fails the request. */
+    mcp_client_exchange_end(c, s.msgs[9].exchange, MCP_ERR_IO, 404);
+    EXPECT_EQ(MCP_ERR_IO, mcp_client_request_status(t));
+    EXPECT_EQ(404, mcp_client_request_http_status(t));
+    EXPECT_EQ(3, g_session_calls);
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, scripted_transport_session_hook)
+{
+    /* Without the session hook nothing breaks (stdio transports). */
+    script s;
+    memset(&s, 0, sizeof s);
+    mcp_client *c = make_era_client(&s, 0, legacy_only, 1);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *t = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_set_log_level(c, MCP_LOG_WARNING, NULL, &t));
+    ASSERT_EQ(MCP_OK, reply(&s, 0, init_ok));
+    ASSERT_EQ(3u, s.count);
+    EXPECT_TRUE(has(s.msgs[2].body, "\"method\":\"logging/setLevel\",\"params\":{\"level\":"
+                                    "\"warning\"}"));
+    EXPECT_EQ(0u, s.msgs[2].hcount);
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+static mcp_client *legacy_e2e_client(mcp_server *srv, const mcp_str *versions, size_t n)
+{
+    mcp_client_transport tr;
+    if (mcp_memory_transport_create(srv, false, &tr) != MCP_OK) {
+        return NULL;
+    }
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("e2e");
+    o.info.version = MCP_STR("1");
+    o.on_elicit = on_elicit;
+    o.on_notification = on_note;
+    o.versions = versions;
+    o.version_count = n;
+    mcp_client *c = NULL;
+    return mcp_client_create(&o, &tr, &c) == MCP_OK ? c : NULL;
+}
+
+UTEST(client_e2e, legacy_session)
+{
+    mcp_server *srv = e2e_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_client *c = legacy_e2e_client(srv, legacy_only, 1);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_EQ(2u, mcp_json_size(mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("tools"))));
+    EXPECT_STREQ("2025-11-25", mcp_client_protocol_version(c).ptr);
+    mcp_client_request_free(rq);
+    /* Progress in the legacy shape. */
+    g_progress[0] = 0;
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.on_progress = on_progress;
+    ASSERT_EQ(MCP_OK,
+              mcp_client_call_tool(c, MCP_STR("echo"), MCP_STR("{\"region\":\"eu\"}"), &o, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_TRUE(text_is(rq, "eu"));
+    EXPECT_EQ(1.0, g_progress[0]);
+    mcp_client_request_free(rq);
+    /* The server's input request arrives as elicitation/create, answered at once ... */
+    g_inputs = 0;
+    g_input_status = MCP_OK;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("confirm"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_TRUE(text_is(rq, "confirmed"));
+    EXPECT_EQ(1, g_inputs);
+    mcp_client_request_free(rq);
+    /* ... or later. */
+    g_input_status = MCP_PENDING;
+    g_held = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("confirm"), MCP_STR(""), NULL, &rq));
+    for (int i = 0; i < 200 && g_held == NULL; i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 10));
+    }
+    ASSERT_TRUE(g_held != NULL);
+    EXPECT_EQ(MCP_OK, mcp_client_input_respond(g_held, MCP_STR("{\"action\":\"accept\","
+                                                               "\"content\":{\"ok\":true}}")));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_TRUE(text_is(rq, "confirmed"));
+    mcp_client_request_free(rq);
+    g_input_status = MCP_OK;
+    /* ping, logging/setLevel; server/discover is not a method of the session. */
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_set_log_level(c, MCP_LOG_ERROR, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &rq));
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_wait(rq));
+    EXPECT_EQ(-32601, mcp_client_request_error_code(rq));
+    mcp_client_request_free(rq);
+    /* list_changed reaches the client through the session's channel. */
+    g_note[0] = '\0';
+    ASSERT_EQ(MCP_OK, mcp_server_remove_tool(srv, MCP_STR("confirm")));
+    for (int i = 0; i < 100 && !has(g_note, "list_changed"); i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 10));
+    }
+    EXPECT_STREQ("client:notifications/tools/list_changed", g_note);
+    /* Cancelling a call that waits for the client. */
+    mcp_tool_def t2 = MCP_TOOL_DEF_INIT;
+    t2.name = MCP_STR("confirm");
+    t2.fn = h_confirm;
+    ASSERT_EQ(MCP_OK, mcp_server_add_tool(srv, &t2));
+    g_input_status = MCP_PENDING;
+    g_held = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("confirm"), MCP_STR(""), NULL, &rq));
+    for (int i = 0; i < 200 && g_held == NULL; i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 10));
+    }
+    ASSERT_TRUE(g_held != NULL);
+    mcp_client_request_cancel(rq);
+    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    g_input_status = MCP_OK;
+    mcp_client_destroy(c); /* frees the unanswered input request */
+    mcp_server_destroy(srv);
+}
+
+UTEST(client_e2e, dual_client_against_a_legacy_only_server)
+{
+    mcp_server_options so = MCP_SERVER_OPTIONS_INIT;
+    so.info.name = MCP_STR("old");
+    so.info.version = MCP_STR("1");
+    so.versions = legacy_only;
+    so.version_count = 1;
+    mcp_server *srv = NULL;
+    ASSERT_EQ(MCP_OK, mcp_server_create(&so, &srv));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    mcp_client *c = legacy_e2e_client(srv, dual, 2);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &rq));
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq)); /* waits for initialize */
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    EXPECT_STREQ("2025-11-25", mcp_client_protocol_version(c).ptr);
+    mcp_client_destroy(c);
+    mcp_server_destroy(srv);
+}
+
+UTEST(client_e2e, dual_client_against_a_dual_server_stays_modern)
+{
+    mcp_server *srv = e2e_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_client *c = legacy_e2e_client(srv, dual, 2);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_STREQ("2026-07-28", mcp_client_protocol_version(c).ptr);
+    EXPECT_TRUE(mcp_client_server_capabilities(c) != NULL);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    mcp_server_destroy(srv);
+}
+
+static mcp_status r_doc(mcp_call *call, void *user)
+{
+    (void)user;
+    return mcp_call_add_resource_text(call, mcp_call_name(call), MCP_STR("text/plain"),
+                                      MCP_STR("v1"));
+}
+
+UTEST(client_e2e, legacy_resource_subscriptions)
+{
+    mcp_server_options so = MCP_SERVER_OPTIONS_INIT;
+    so.info.name = MCP_STR("srv");
+    so.info.version = MCP_STR("1");
+    so.resource_updates = true;
+    mcp_server *srv = NULL;
+    ASSERT_EQ(MCP_OK, mcp_server_create(&so, &srv));
+    mcp_resource_def r = MCP_RESOURCE_DEF_INIT;
+    r.uri = MCP_STR("test://doc");
+    r.name = MCP_STR("doc");
+    r.fn = r_doc;
+    ASSERT_EQ(MCP_OK, mcp_server_add_resource(srv, &r));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    mcp_client *c = legacy_e2e_client(srv, legacy_only, 1);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    /* Not subscribed: no notification. */
+    ASSERT_EQ(MCP_OK, mcp_client_read_resource(c, MCP_STR("test://doc"), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    g_note[0] = '\0';
+    ASSERT_EQ(MCP_OK, mcp_server_notify_resource_updated(srv, MCP_STR("test://doc")));
+    EXPECT_EQ(MCP_OK, mcp_client_poll(c, 20));
+    EXPECT_STREQ("", g_note);
+    /* Subscribed (twice: idempotent): one notification per update. */
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(MCP_OK, mcp_client_subscribe_resource(c, MCP_STR("test://doc"), NULL, &rq));
+        EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+        mcp_client_request_free(rq);
+    }
+    ASSERT_EQ(MCP_OK, mcp_client_subscribe_resource(c, MCP_STR("test://other"), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_server_notify_resource_updated(srv, MCP_STR("test://doc")));
+    for (int i = 0; i < 100 && g_note[0] == '\0'; i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 10));
+    }
+    EXPECT_STREQ("client:notifications/resources/updated", g_note);
+    /* Unsubscribed: quiet again. */
+    ASSERT_EQ(MCP_OK, mcp_client_unsubscribe_resource(c, MCP_STR("test://doc"), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_unsubscribe_resource(c, MCP_STR("test://never"), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    g_note[0] = '\0';
+    ASSERT_EQ(MCP_OK, mcp_server_notify_resource_updated(srv, MCP_STR("test://doc")));
+    EXPECT_EQ(MCP_OK, mcp_client_poll(c, 20));
+    EXPECT_STREQ("", g_note);
+    /* Invalid params. */
+    ASSERT_EQ(MCP_OK,
+              mcp_client_request_start(c, MCP_STR("resources/subscribe"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_wait(rq));
+    EXPECT_EQ(-32602, mcp_client_request_error_code(rq));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    mcp_server_destroy(srv);
+}

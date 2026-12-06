@@ -1,0 +1,67 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "MCP_BUILD_TESTS": "ON",
+        "MCP_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    { "name": "dev", "displayName": "Debug, tests, -Werror", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "MCP_BUILD_FUZZERS": "ON" } },
+    { "name": "release", "displayName": "Release (hardened)", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
+    { "name": "shared", "displayName": "Release, shared library", "inherits": "release",
+      "cacheVariables": { "BUILD_SHARED_LIBS": "ON" } },
+    { "name": "asan", "displayName": "AddressSanitizer + UBSan", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "MCP_SANITIZE": "address;undefined",
+                          "MCP_BUILD_FUZZERS": "ON" } },
+    { "name": "tsan", "displayName": "ThreadSanitizer (Clang)", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_C_COMPILER": "clang",
+                          "CMAKE_CXX_COMPILER": "clang++", "MCP_SANITIZE": "thread" } },
+    { "name": "msan", "displayName": "MemorySanitizer (Clang)", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "CMAKE_C_COMPILER": "clang",
+                          "CMAKE_CXX_COMPILER": "clang++", "MCP_SANITIZE": "memory",
+                          "MCP_WITH_CURL": "OFF" } },
+    { "name": "fuzz", "displayName": "libFuzzer + ASan/UBSan (Clang)", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_C_COMPILER": "clang",
+                          "CMAKE_CXX_COMPILER": "clang++",
+                          "MCP_SANITIZE": "address;undefined", "MCP_BUILD_FUZZERS": "ON",
+                          "MCP_FUZZ_ENGINE": "libfuzzer" } },
+    { "name": "coverage", "displayName": "Coverage", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "MCP_ENABLE_COVERAGE": "ON",
+        "MCP_BUILD_FUZZERS": "ON" } },
+    { "name": "msvc", "displayName": "MSVC (Visual Studio)", "inherits": "base",
+      "generator": "Visual Studio 17 2022",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" } }
+  ],
+  "buildPresets": [
+    { "name": "dev", "configurePreset": "dev" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "shared", "configurePreset": "shared" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "msan", "configurePreset": "msan" },
+    { "name": "fuzz", "configurePreset": "fuzz" },
+    { "name": "coverage", "configurePreset": "coverage" },
+    { "name": "msvc", "configurePreset": "msvc", "configuration": "RelWithDebInfo" }
+  ],
+  "testPresets": [
+    { "name": "base", "hidden": true, "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" } },
+    { "name": "dev", "inherits": "base", "configurePreset": "dev" },
+    { "name": "release", "inherits": "base", "configurePreset": "release" },
+    { "name": "shared", "inherits": "base", "configurePreset": "shared" },
+    { "name": "asan", "inherits": "base", "configurePreset": "asan" },
+    { "name": "tsan", "inherits": "base", "configurePreset": "tsan" },
+    { "name": "msan", "inherits": "base", "configurePreset": "msan" },
+    { "name": "fuzz", "inherits": "base", "configurePreset": "fuzz" },
+    { "name": "coverage", "inherits": "base", "configurePreset": "coverage" },
+    { "name": "msvc", "inherits": "base", "configurePreset": "msvc", "configuration": "RelWithDebInfo" }
+  ]
+}

@@ -1,0 +1,871 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Streamable HTTP client transport on libcurl's multi interface. Responses
+ * are collected in libcurl callbacks and delivered to the engine from poll,
+ * outside any libcurl callback, so the engine and the application may start
+ * and cancel requests freely while handling them.
+ *
+ * Legacy-era sessions (2025-11-25 and earlier), once the engine reports one:
+ * the `Mcp-Session-Id` of the initialize response goes on every later request
+ * and a DELETE ends the session on destroy; a GET stream carries the server's
+ * own messages; a response stream that breaks before its response is resumed
+ * with a GET and `Last-Event-ID`, after the server's `retry` delay.
+ */
+#include "mcp/http_client.h"
+
+#if !MCP_HAS_HTTP_CLIENT
+
+mcp_status mcp_http_client_transport_create(const mcp_http_client_options *options,
+                                            mcp_client_transport *out)
+{
+    (void)options;
+    (void)out;
+    return MCP_ERR_UNSUPPORTED;
+}
+
+#else
+
+#  include <curl/curl.h>
+#  include <limits.h>
+#  include <string.h>
+
+#  include "buf.h"
+#  include "internal.h"
+#  include "platform.h"
+#  include "sse.h"
+
+#  define HC_DEFAULT_RETRY_MS 1000   /* reconnection delay without a `retry` field */
+#  define HC_MAX_RESUMES 16          /* resumptions of one exchange */
+#  define HC_DELETE_TIMEOUT_MS 2000L /* ending the session on destroy */
+
+typedef struct hc_event {
+    uint64_t exchange;
+    bool end;
+    bool resume;      /* end of a resumable stream: data is the last event ID */
+    bool from_resume; /* a message of a resumed stream */
+    int64_t retry_ms;
+    unsigned resumes;
+    mcp_status status;
+    int http_status;
+    char *data;
+    size_t len;
+    struct hc_event *next;
+} hc_event;
+
+typedef struct hc hc;
+
+typedef enum hx_kind {
+    HX_POST,   /* a message */
+    HX_RESUME, /* GET resuming the response stream of an exchange */
+    HX_LISTEN  /* GET stream for the server's own messages (legacy session) */
+} hx_kind;
+
+typedef struct hx {
+    hc *t;
+    hx_kind kind;
+    uint64_t exchange; /* 0: a notification, a response or the GET stream */
+    bool initialize;   /* adopts the Mcp-Session-Id of its response */
+    bool sent_session; /* carried Mcp-Session-Id */
+    char sid[256];     /* Mcp-Session-Id of the response */
+    size_t sid_len;
+    uint64_t start_at; /* not started yet: start then (monotonic ms) */
+    unsigned resumes;
+    bool delivered; /* a message arrived on it */
+    CURL *easy;
+    struct curl_slist *headers;
+    char *body;
+    bool head_done;
+    bool sse;
+    bool json;
+    mcp__buf buf; /* JSON body */
+    mcp__sse parser;
+    mcp_status err; /* why the transfer was aborted */
+    struct hx *next;
+} hx;
+
+struct hc {
+    const mcp_allocator *alloc;
+    mcp_client *client;
+    CURLM *multi;
+    char *url;
+    struct curl_slist *extra; /* "Name: value" lines from the options */
+    mcp_http_client_options o;
+    size_t max;
+    hx *xs;
+    hc_event *head;
+    hc_event *tail;
+    mcp_status failed; /* a queued event could not be allocated */
+    /* Legacy session. */
+    char *session_id; /* NULL: none */
+    char *version;    /* protocol version of the session; NULL: modern era */
+    bool listen_off;  /* the server refused the GET stream */
+};
+
+/* ---- Events --------------------------------------------------------------- */
+
+static hc_event *queue(hc *t, uint64_t exchange, bool end, mcp_status st, int http, mcp_str data)
+{
+    hc_event *e = mcp__calloc(t->alloc, 1, sizeof *e);
+    char *copy = data.len != 0 ? mcp__malloc(t->alloc, data.len) : NULL;
+    if (e == NULL || (data.len != 0 && copy == NULL)) {
+        mcp__free(t->alloc, e);
+        mcp__free(t->alloc, copy);
+        t->failed = MCP_ERR_NO_MEMORY;
+        return NULL;
+    }
+    if (copy != NULL) {
+        memcpy(copy, data.ptr, data.len);
+    }
+    e->exchange = exchange;
+    e->end = end;
+    e->status = st;
+    e->http_status = http;
+    e->data = copy;
+    e->len = data.len;
+    if (t->tail != NULL) {
+        t->tail->next = e;
+    } else {
+        t->head = e;
+    }
+    t->tail = e;
+    return e;
+}
+
+/* ---- libcurl callbacks ------------------------------------------------------ */
+
+static bool starts_with_ci(const char *s, size_t n, const char *prefix)
+{
+    size_t pl = strlen(prefix);
+    if (n < pl) {
+        return false;
+    }
+    for (size_t i = 0; i < pl; i++) {
+        char a = s[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = (char)(a - 'A' + 'a');
+        }
+        if (a != prefix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void adopt_session(hc *t, mcp_str id)
+{
+    char *copy = mcp__malloc(t->alloc, id.len + 1);
+    if (copy == NULL) {
+        t->failed = MCP_ERR_NO_MEMORY;
+        return;
+    }
+    memcpy(copy, id.ptr, id.len);
+    copy[id.len] = '\0';
+    mcp__free(t->alloc, t->session_id);
+    t->session_id = copy;
+}
+
+static size_t on_header(char *data, size_t size, size_t n, void *user)
+{
+    hx *x = user;
+    size_t len = size * n;
+    if (len == 2 && data[0] == '\r' && data[1] == '\n') {
+        long code = 0;
+        curl_easy_getinfo(x->easy, CURLINFO_RESPONSE_CODE, &code);
+        if (code >= 200) {
+            x->head_done = true; /* the final header block (not 1xx) */
+        }
+        if (code >= 200 && code < 300 && x->initialize && x->sid_len != 0) {
+            adopt_session(x->t, (mcp_str){x->sid, x->sid_len});
+        }
+        return len;
+    }
+    if (starts_with_ci(data, len, "mcp-session-id:")) {
+        const char *v = data + 15;
+        size_t vl = len - 15;
+        while (vl != 0 && (*v == ' ' || *v == '\t')) {
+            v++;
+            vl--;
+        }
+        while (vl != 0 && (v[vl - 1] == '\r' || v[vl - 1] == '\n' || v[vl - 1] == ' ')) {
+            vl--;
+        }
+        x->sid_len = 0;
+        bool visible = vl != 0 && vl < sizeof x->sid;
+        for (size_t i = 0; visible && i < vl; i++) {
+            visible = v[i] >= 0x21 && v[i] <= 0x7e; /* visible ASCII only */
+        }
+        if (visible) {
+            memcpy(x->sid, v, vl);
+            x->sid_len = vl;
+        }
+        return len;
+    }
+    if (starts_with_ci(data, len, "content-type:")) {
+        const char *v = data + 13;
+        size_t vl = len - 13;
+        while (vl != 0 && (*v == ' ' || *v == '\t')) {
+            v++;
+            vl--;
+        }
+        x->sse = starts_with_ci(v, vl, "text/event-stream");
+        x->json = starts_with_ci(v, vl, "application/json");
+    } else if (len > 5 && memcmp(data, "HTTP/", 5) == 0) {
+        x->sse = false; /* a new header block starts */
+        x->json = false;
+    }
+    return len;
+}
+
+static mcp_status on_event(void *user, mcp_str event, mcp_str data)
+{
+    hx *x = user;
+    if (mcp_str_eq(event, MCP_STR("message")) && data.len != 0 &&
+        (x->exchange != 0 || x->kind == HX_LISTEN)) {
+        hc_event *e = queue(x->t, x->exchange, false, MCP_OK, 0, data);
+        if (e != NULL) {
+            e->from_resume = x->kind == HX_RESUME;
+        }
+        x->delivered = true;
+    }
+    return x->t->failed;
+}
+
+static size_t on_write(char *data, size_t size, size_t n, void *user)
+{
+    hx *x = user;
+    size_t len = size * n;
+    mcp_status st;
+    if (x->sse) {
+        st = mcp__sse_feed(&x->parser, data, len, on_event, x);
+    } else {
+        st = mcp__buf_append(&x->buf, data, len); /* JSON or an error body */
+    }
+    if (st != MCP_OK) {
+        x->err = st;
+        return 0; /* aborts the transfer: CURLE_WRITE_ERROR */
+    }
+    return len;
+}
+
+/* ---- Exchanges ---------------------------------------------------------------- */
+
+static void hx_free(hc *t, hx *x)
+{
+    if (x->easy != NULL) {
+        curl_multi_remove_handle(t->multi, x->easy);
+        curl_easy_cleanup(x->easy);
+    }
+    curl_slist_free_all(x->headers);
+    mcp__free(t->alloc, x->body);
+    mcp__buf_dispose(&x->buf);
+    mcp__sse_dispose(&x->parser);
+    mcp__free(t->alloc, x);
+}
+
+static void unlink_hx(hc *t, hx *x)
+{
+    for (hx **pp = &t->xs; *pp != NULL; pp = &(*pp)->next) {
+        if (*pp == x) {
+            *pp = x->next;
+            return;
+        }
+    }
+}
+
+static hx *hx_new(hc *t, hx_kind kind, uint64_t exchange)
+{
+    hx *x = mcp__calloc(t->alloc, 1, sizeof *x);
+    if (x == NULL) {
+        return NULL;
+    }
+    x->t = t;
+    x->kind = kind;
+    x->exchange = exchange;
+    mcp__buf_init(&x->buf, t->alloc, t->max);
+    mcp__sse_init(&x->parser, t->alloc, t->max);
+    return x;
+}
+
+static mcp_status add_header(hc *t, struct curl_slist **list, mcp_str name, mcp_str value)
+{
+    for (size_t i = 0; i < name.len; i++) {
+        if (name.ptr[i] == ':' || (unsigned char)name.ptr[i] <= 0x20) {
+            return MCP_ERR_INVALID_ARGUMENT;
+        }
+    }
+    for (size_t i = 0; i < value.len; i++) {
+        unsigned char c = (unsigned char)value.ptr[i];
+        if (c == '\r' || c == '\n' || c == '\0') {
+            return MCP_ERR_INVALID_ARGUMENT;
+        }
+    }
+    if (name.len == 0 || name.len > SIZE_MAX / 2 || value.len > SIZE_MAX / 2) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    /* libcurl drops "Name:" (an empty value); "Name;" sends the header with no value. */
+    size_t n = value.len != 0 ? name.len + 2 + value.len : name.len + 1;
+    char *line = mcp__malloc(t->alloc, n + 1);
+    if (line == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    memcpy(line, name.ptr, name.len);
+    if (value.len != 0) {
+        memcpy(line + name.len, ": ", 2);
+        memcpy(line + name.len + 2, value.ptr, value.len);
+    } else {
+        line[name.len] = ';';
+    }
+    line[n] = '\0';
+    struct curl_slist *l = curl_slist_append(*list, line); /* copies */
+    mcp__free(t->alloc, line);
+    if (l == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    *list = l;
+    return MCP_OK;
+}
+
+static mcp_status add_raw(struct curl_slist **list, const char *line)
+{
+    struct curl_slist *l = curl_slist_append(*list, line);
+    if (l == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    *list = l;
+    return MCP_OK;
+}
+
+/* The option headers, then Mcp-Session-Id (unless @p fresh). */
+static mcp_status add_common(hc *t, hx *x, bool fresh)
+{
+    mcp_status st = MCP_OK;
+    for (struct curl_slist *l = t->extra; st == MCP_OK && l != NULL; l = l->next) {
+        st = add_raw(&x->headers, l->data);
+    }
+    if (st == MCP_OK && !fresh && t->session_id != NULL) {
+        st =
+            add_header(t, &x->headers, MCP_STR("Mcp-Session-Id"), mcp_str_from_cstr(t->session_id));
+        x->sent_session = true;
+    }
+    return st;
+}
+
+static mcp_status setup_easy(hc *t, hx *x, const char *custom)
+{
+    CURL *e = x->easy;
+    CURLcode r = CURLE_OK;
+#  define SET(opt, val)                                                                            \
+      do {                                                                                         \
+          if (r == CURLE_OK) {                                                                     \
+              r = curl_easy_setopt(e, opt, val);                                                   \
+          }                                                                                        \
+      } while (0)
+    SET(CURLOPT_URL, t->url);
+    SET(CURLOPT_NOSIGNAL, 1L);
+    if (x->body != NULL) {
+        SET(CURLOPT_POST, 1L);
+        SET(CURLOPT_POSTFIELDS, x->body);
+        SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)strlen(x->body));
+    } else {
+        SET(CURLOPT_HTTPGET, 1L);
+    }
+    if (custom != NULL) {
+        SET(CURLOPT_CUSTOMREQUEST, custom);
+    }
+    SET(CURLOPT_HTTPHEADER, x->headers);
+    SET(CURLOPT_HEADERFUNCTION, on_header);
+    SET(CURLOPT_HEADERDATA, x);
+    SET(CURLOPT_WRITEFUNCTION, on_write);
+    SET(CURLOPT_WRITEDATA, x);
+    SET(CURLOPT_FOLLOWLOCATION, 0L);
+    SET(CURLOPT_TCP_KEEPALIVE, 1L);
+    SET(CURLOPT_CONNECTTIMEOUT_MS,
+        (long)(t->o.connect_timeout_ms != 0 ? t->o.connect_timeout_ms : 10000u));
+    SET(CURLOPT_USERAGENT, "libmcp/" MCP_VERSION_STRING);
+#  if LIBCURL_VERSION_NUM >= 0x075500 /* 7.85.0 */
+    SET(CURLOPT_PROTOCOLS_STR, "http,https");
+#  else
+    SET(CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#  endif
+    if (t->o.ca_file != NULL) {
+        SET(CURLOPT_CAINFO, t->o.ca_file);
+    }
+#  undef SET
+    if (r != CURLE_OK) {
+        return r == CURLE_OUT_OF_MEMORY ? MCP_ERR_NO_MEMORY : MCP_ERR_UNSUPPORTED;
+    }
+    if (t->o.configure != NULL) {
+        t->o.configure(t->o.user, e);
+    }
+    return MCP_OK;
+}
+
+/* Starts the transfer: x is on t->xs either way; on failure it is freed. */
+static mcp_status hx_start(hc *t, hx *x)
+{
+    x->start_at = 0;
+    x->easy = curl_easy_init();
+    mcp_status st = x->easy != NULL ? setup_easy(t, x, NULL) : MCP_ERR_NO_MEMORY;
+    if (st == MCP_OK && curl_multi_add_handle(t->multi, x->easy) != CURLM_OK) {
+        st = MCP_ERR_IO;
+    }
+    if (st != MCP_OK) {
+        if (x->easy != NULL) {
+            curl_easy_cleanup(x->easy);
+            x->easy = NULL;
+        }
+        unlink_hx(t, x);
+        hx_free(t, x);
+    }
+    return st;
+}
+
+/*
+ * A GET stream: the session's (exchange 0, HX_LISTEN) or the resumption of an
+ * exchange's response stream after its event @p last_id. Starts after @p delay_ms.
+ */
+static mcp_status open_get(hc *t, hx_kind kind, uint64_t exchange, mcp_str last_id,
+                           uint64_t delay_ms, unsigned resumes)
+{
+    hx *x = hx_new(t, kind, exchange);
+    if (x == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    x->resumes = resumes;
+    if (last_id.len != 0 && last_id.len < sizeof x->parser.id_buf) {
+        /* A stream without ids keeps the position it resumed from. */
+        memcpy(x->parser.id_buf, last_id.ptr, last_id.len);
+        x->parser.id_buf_len = last_id.len;
+        memcpy(x->parser.last_id, last_id.ptr, last_id.len);
+        x->parser.last_id_len = last_id.len;
+    }
+    mcp_status st = add_header(t, &x->headers, MCP_STR("Accept"), MCP_STR("text/event-stream"));
+    if (st == MCP_OK && t->version != NULL) {
+        st = add_header(t, &x->headers, MCP_STR("MCP-Protocol-Version"),
+                        mcp_str_from_cstr(t->version));
+    }
+    if (st == MCP_OK && last_id.len != 0) {
+        st = add_header(t, &x->headers, MCP_STR("Last-Event-ID"), last_id);
+    }
+    if (st == MCP_OK) {
+        st = add_common(t, x, false);
+    }
+    if (st != MCP_OK) {
+        hx_free(t, x);
+        return st;
+    }
+    x->next = t->xs;
+    t->xs = x;
+    if (delay_ms != 0) {
+        x->start_at = mcp__os_mono_ms() + delay_ms;
+        if (x->start_at == 0) {
+            x->start_at = 1;
+        }
+        return MCP_OK;
+    }
+    return hx_start(t, x);
+}
+
+static hx *find_listen(hc *t)
+{
+    for (hx *x = t->xs; x != NULL; x = x->next) {
+        if (x->kind == HX_LISTEN) {
+            return x;
+        }
+    }
+    return NULL;
+}
+
+static uint64_t retry_of(const hx *x)
+{
+    return x->parser.retry_ms >= 0 ? (uint64_t)x->parser.retry_ms : HC_DEFAULT_RETRY_MS;
+}
+
+/* A JSON-RPC response with a request id (not null): an answer, not a transport error. */
+static bool answers_request(mcp_str body)
+{
+    mcp_json_doc *doc = NULL;
+    if (body.len == 0 || mcp_json_parse(body.ptr, body.len, NULL, NULL, &doc, NULL) != MCP_OK) {
+        return false;
+    }
+    const mcp_json *root = mcp_json_doc_root(doc);
+    mcp_json_type id = mcp_json_type_of(mcp_json_obj_get(root, MCP_STR("id")));
+    bool yes = (id == MCP_JSON_STRING || id == MCP_JSON_NUMBER) &&
+               (mcp_json_obj_get(root, MCP_STR("result")) != NULL ||
+                mcp_json_obj_get(root, MCP_STR("error")) != NULL);
+    mcp_json_doc_free(doc);
+    return yes;
+}
+
+/* The transfer finished: queue its message (JSON body) and its end. */
+static void finalize(hc *t, hx *x, CURLcode res)
+{
+    long code = 0;
+    curl_easy_getinfo(x->easy, CURLINFO_RESPONSE_CODE, &code);
+    int http = code > 0 && code < 1000 ? (int)code : 0;
+    mcp_status st = MCP_OK;
+    /* 404 for the session: expired, unless the body answers this request (a JSON-RPC error). */
+    bool expired = http == 404 && x->sent_session && t->session_id != NULL &&
+                   !(x->json && answers_request((mcp_str){x->buf.data, x->buf.len}));
+    if (expired) {
+        mcp__free(t->alloc, t->session_id);
+        t->session_id = NULL;
+    }
+    bool ok_stream = x->sse && x->head_done && http >= 200 && http < 300;
+    if (res != CURLE_OK) {
+        st = x->err != MCP_OK                    ? x->err
+             : res == CURLE_OPERATION_TIMEDOUT   ? MCP_ERR_TIMEOUT
+             : res == CURLE_UNSUPPORTED_PROTOCOL ? MCP_ERR_UNSUPPORTED
+             : res == CURLE_OUT_OF_MEMORY        ? MCP_ERR_NO_MEMORY
+                                                 : MCP_ERR_IO;
+    } else if (!expired && x->json && x->buf.len != 0 && x->exchange != 0) {
+        queue(t, x->exchange, false, MCP_OK, 0, (mcp_str){x->buf.data, x->buf.len});
+    } else if (expired || (!x->sse && http != 202)) {
+        /* Expired: the engine starts a new session and sends the request again.
+           Otherwise neither JSON-RPC nor a stream: e.g. a proxy error page. */
+        st = MCP_ERR_IO;
+    }
+    if (x->kind == HX_LISTEN) {
+        /* The session's stream: reconnect after a clean stream, give up on a refusal. */
+        bool again = ok_stream && x->err == MCP_OK && t->version != NULL;
+        mcp_str last = {x->parser.last_id, x->parser.last_id_len};
+        uint64_t delay = retry_of(x);
+        if (!ok_stream) {
+            t->listen_off = true;
+        }
+        unlink_hx(t, x);
+        hx_free(t, x);
+        if (again && find_listen(t) == NULL) {
+            (void)open_get(t, HX_LISTEN, 0, last, delay, 0);
+        }
+        return;
+    }
+    if (x->exchange != 0) {
+        /* A legacy response stream that broke after an event id may be resumed. */
+        bool resumable = t->version != NULL && ok_stream && x->parser.last_id_len != 0 &&
+                         x->err == MCP_OK && st != MCP_ERR_NO_MEMORY && x->resumes < HC_MAX_RESUMES;
+        hc_event *e = queue(t, x->exchange, true, st, http,
+                            resumable ? (mcp_str){x->parser.last_id, x->parser.last_id_len}
+                                      : (mcp_str){NULL, 0});
+        if (e != NULL && resumable) {
+            e->resume = true;
+            e->retry_ms = (int64_t)retry_of(x);
+            e->resumes = x->delivered ? 0 : x->resumes + 1;
+        }
+    }
+    unlink_hx(t, x);
+    hx_free(t, x);
+}
+
+/* ---- Transport --------------------------------------------------------------- */
+
+static void h_attach(void *ctx, mcp_client *client)
+{
+    ((hc *)ctx)->client = client;
+}
+
+static mcp_status h_send(void *ctx, const mcp_client_message *msg)
+{
+    hc *t = ctx;
+    hx *x = hx_new(t, HX_POST, msg->exchange);
+    if (x == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    x->initialize = mcp_str_eq(msg->method, MCP_STR("initialize"));
+    mcp_status st = MCP_OK;
+    x->body = mcp__malloc(t->alloc, msg->body.len + 1);
+    if (x->body == NULL || memchr(msg->body.ptr, '\0', msg->body.len) != NULL) {
+        st = x->body == NULL ? MCP_ERR_NO_MEMORY : MCP_ERR_INVALID_ARGUMENT;
+    } else {
+        memcpy(x->body, msg->body.ptr, msg->body.len);
+        x->body[msg->body.len] = '\0';
+    }
+    if (st == MCP_OK) {
+        st = add_header(t, &x->headers, MCP_STR("Content-Type"), MCP_STR("application/json"));
+    }
+    if (st == MCP_OK) {
+        st = add_header(t, &x->headers, MCP_STR("Accept"),
+                        MCP_STR("application/json, text/event-stream"));
+    }
+    if (st == MCP_OK) {
+        st = add_raw(&x->headers, "Expect:"); /* no 100-continue round trip */
+    }
+    if (st == MCP_OK) {
+        st = add_common(t, x, x->initialize);
+    }
+    for (size_t i = 0; st == MCP_OK && i < msg->header_count; i++) {
+        st = add_header(t, &x->headers, msg->headers[i].name, msg->headers[i].value);
+    }
+    if (st != MCP_OK) {
+        hx_free(t, x);
+        return st;
+    }
+    x->next = t->xs;
+    t->xs = x;
+    return hx_start(t, x);
+}
+
+/* Drops what was queued for the exchange. */
+static void drop_events(hc *t, uint64_t exchange)
+{
+    hc_event **pp = &t->head;
+    t->tail = NULL;
+    while (*pp != NULL) {
+        hc_event *e = *pp;
+        if (e->exchange == exchange) {
+            *pp = e->next;
+            mcp__free(t->alloc, e->data);
+            mcp__free(t->alloc, e);
+        } else {
+            t->tail = e;
+            pp = &e->next;
+        }
+    }
+}
+
+/* Closes every transfer of the exchange (its POST, a resumption). */
+static void close_exchange(hc *t, uint64_t exchange)
+{
+    hx **pp = &t->xs;
+    while (*pp != NULL) {
+        hx *x = *pp;
+        if (x->exchange == exchange) {
+            *pp = x->next;
+            hx_free(t, x); /* closes the connection: the server sees the cancellation */
+        } else {
+            pp = &x->next;
+        }
+    }
+}
+
+static void h_cancel(void *ctx, uint64_t exchange)
+{
+    hc *t = ctx;
+    if (exchange == 0) {
+        return;
+    }
+    close_exchange(t, exchange);
+    drop_events(t, exchange);
+}
+
+static void h_session(void *ctx, mcp_str version)
+{
+    hc *t = ctx;
+    mcp__free(t->alloc, t->version);
+    t->version = NULL;
+    hx *listen = find_listen(t);
+    if (listen != NULL) {
+        unlink_hx(t, listen);
+        hx_free(t, listen);
+    }
+    if (version.len == 0) {
+        return; /* the session ended (expired) */
+    }
+    t->version = mcp__malloc(t->alloc, version.len + 1);
+    if (t->version == NULL) {
+        t->failed = MCP_ERR_NO_MEMORY;
+        return;
+    }
+    memcpy(t->version, version.ptr, version.len);
+    t->version[version.len] = '\0';
+    if (!t->listen_off) {
+        (void)open_get(t, HX_LISTEN, 0, (mcp_str){NULL, 0}, 0, 0); /* best effort */
+    }
+}
+
+static void drive(hc *t)
+{
+    int running = 0;
+    (void)curl_multi_perform(t->multi, &running);
+    CURLMsg *m;
+    int left = 0;
+    while ((m = curl_multi_info_read(t->multi, &left)) != NULL) {
+        if (m->msg != CURLMSG_DONE) {
+            continue;
+        }
+        for (hx *x = t->xs; x != NULL; x = x->next) {
+            if (x->easy == m->easy_handle) {
+                finalize(t, x, m->data.result);
+                break;
+            }
+        }
+    }
+}
+
+/* Starts the GETs that are due; returns the milliseconds until the next one (-1: none). */
+static int start_due(hc *t)
+{
+    uint64_t now = mcp__os_mono_ms();
+    int next = -1;
+    for (bool again = true; again;) {
+        again = false;
+        for (hx *x = t->xs; x != NULL; x = x->next) {
+            if (x->start_at == 0) {
+                continue;
+            }
+            if (x->start_at <= now) {
+                if (hx_start(t, x) != MCP_OK && x->exchange != 0) {
+                    queue(t, x->exchange, true, MCP_ERR_IO, 0, (mcp_str){NULL, 0});
+                }
+                again = true; /* the list may have changed */
+                break;
+            }
+            uint64_t d = x->start_at - now;
+            int di = d > INT_MAX ? INT_MAX : (int)d;
+            next = next < 0 || di < next ? di : next;
+        }
+    }
+    return next;
+}
+
+static mcp_status h_poll(void *ctx, int timeout_ms)
+{
+    hc *t = ctx;
+    int timer = start_due(t);
+    drive(t);
+    if (t->head == NULL && timeout_ms != 0 && t->xs != NULL) {
+        int wait = timeout_ms < 0 ? INT_MAX : timeout_ms;
+        if (timer >= 0 && timer < wait) {
+            wait = timer;
+        }
+        (void)curl_multi_poll(t->multi, NULL, 0, wait, NULL);
+        (void)start_due(t);
+        drive(t);
+    }
+    mcp_status st = t->failed;
+    t->failed = MCP_OK;
+    /* Deliver one event at a time: a callback may cancel exchanges and edit the queue. */
+    while (t->head != NULL) {
+        hc_event *e = t->head;
+        t->head = e->next;
+        if (t->head == NULL) {
+            t->tail = NULL;
+        }
+        if (e->end && e->resume && mcp_client_exchange_pending(t->client, e->exchange)) {
+            /* Resume after the server's retry delay (at least 1 ms: never at once). */
+            mcp_status r = open_get(t, HX_RESUME, e->exchange, (mcp_str){e->data, e->len},
+                                    e->retry_ms > 0 ? (uint64_t)e->retry_ms : 1, e->resumes);
+            if (r != MCP_OK) {
+                mcp_client_exchange_end(t->client, e->exchange, r, e->http_status);
+            }
+        } else if (e->end) {
+            mcp_client_exchange_end(t->client, e->exchange, e->status, e->http_status);
+        } else {
+            mcp_status d = mcp_client_deliver(t->client, e->exchange, (mcp_str){e->data, e->len});
+            st = st != MCP_OK ? st : d;
+            if (e->from_resume && !mcp_client_exchange_pending(t->client, e->exchange)) {
+                close_exchange(t, e->exchange); /* the resumed stream has served its purpose */
+            }
+        }
+        mcp__free(t->alloc, e->data);
+        mcp__free(t->alloc, e);
+    }
+    return st;
+}
+
+/* Ends the legacy session: a DELETE, waited for briefly. */
+static void end_session(hc *t)
+{
+    hx *x = hx_new(t, HX_POST, 0);
+    if (x == NULL) {
+        return;
+    }
+    mcp_status st = MCP_OK;
+    if (t->version != NULL) {
+        st = add_header(t, &x->headers, MCP_STR("MCP-Protocol-Version"),
+                        mcp_str_from_cstr(t->version));
+    }
+    if (st == MCP_OK) {
+        st = add_common(t, x, false);
+    }
+    x->easy = st == MCP_OK ? curl_easy_init() : NULL;
+    if (x->easy != NULL && setup_easy(t, x, "DELETE") == MCP_OK &&
+        curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS, HC_DELETE_TIMEOUT_MS) == CURLE_OK) {
+        (void)curl_easy_perform(x->easy); /* the server may refuse (405): nothing to do */
+    }
+    if (x->easy != NULL) {
+        curl_easy_cleanup(x->easy);
+        x->easy = NULL;
+    }
+    hx_free(t, x);
+}
+
+static void h_destroy(void *ctx)
+{
+    hc *t = ctx;
+    while (t->xs != NULL) {
+        hx *x = t->xs;
+        t->xs = x->next;
+        hx_free(t, x);
+    }
+    if (t->session_id != NULL) {
+        end_session(t);
+    }
+    while (t->head != NULL) {
+        hc_event *e = t->head;
+        t->head = e->next;
+        mcp__free(t->alloc, e->data);
+        mcp__free(t->alloc, e);
+    }
+    curl_multi_cleanup(t->multi);
+    curl_slist_free_all(t->extra);
+    mcp__free(t->alloc, t->session_id);
+    mcp__free(t->alloc, t->version);
+    mcp__free(t->alloc, t->url);
+    mcp__free(t->alloc, t);
+}
+
+mcp_status mcp_http_client_transport_create(const mcp_http_client_options *options,
+                                            mcp_client_transport *out)
+{
+    if (out == NULL || !MCP__OPTS_VALID(options, mcp_http_client_options) || options->url == NULL ||
+        (options->header_count != 0 && options->headers == NULL)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (!starts_with_ci(options->url, strlen(options->url), "http://") &&
+        !starts_with_ci(options->url, strlen(options->url), "https://")) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    const mcp_allocator *alloc = mcp_allocator_default();
+    hc *t = mcp__calloc(alloc, 1, sizeof *t);
+    if (t == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    t->alloc = alloc;
+    mcp_http_client_options defaults = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    t->o = defaults;
+    memcpy(&t->o, options, options->struct_size);
+    t->o.headers = NULL;
+    t->o.header_count = 0;
+    t->max = t->o.max_message_bytes != 0 ? t->o.max_message_bytes : (size_t)16 << 20;
+    size_t ul = strlen(options->url);
+    t->url = mcp__malloc(alloc, ul + 1);
+    mcp_status st = t->url != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
+    if (st == MCP_OK) {
+        memcpy(t->url, options->url, ul + 1);
+    }
+    for (size_t i = 0; st == MCP_OK && i < options->header_count; i++) {
+        st = add_header(t, &t->extra, options->headers[i].name, options->headers[i].value);
+    }
+    if (st == MCP_OK) {
+        t->multi = curl_multi_init();
+        st = t->multi != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
+    }
+    if (st != MCP_OK) {
+        h_destroy(t);
+        return st;
+    }
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.attach = h_attach;
+    tr.send = h_send;
+    tr.cancel = h_cancel;
+    tr.poll = h_poll;
+    tr.destroy = h_destroy;
+    tr.session = h_session;
+    tr.ctx = t;
+    tr.flags = MCP_CLIENT_TRANSPORT_HTTP;
+    *out = tr;
+    return MCP_OK;
+}
+
+#endif /* MCP_HAS_HTTP_CLIENT */

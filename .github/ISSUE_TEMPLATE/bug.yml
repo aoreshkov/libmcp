@@ -1,0 +1,61 @@
+name: Bug report
+description: Something in libmcp does not work as documented.
+labels: [bug, needs confirmation]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security issues:** do not file them here. Use the
+        [private reporting form](https://github.com/aoreshkov/libmcp/security/advisories/new) instead (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: libmcp version or commit
+      placeholder: 0.1.0 or a commit SHA
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS, compiler and build preset
+      placeholder: Ubuntu 24.04, clang 21, preset dev
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - core / JSON
+        - server engine
+        - client engine
+        - stdio transport
+        - Streamable HTTP server
+        - Streamable HTTP client (libcurl)
+        - build / packaging
+        - documentation
+    validations:
+      required: true
+  - type: dropdown
+    id: revision
+    attributes:
+      label: Protocol revision of the peer
+      options:
+        - 2026-07-28
+        - 2025-11-25 or older
+        - not applicable
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      description: Code, the JSON-RPC messages exchanged, or a fuzz input. Wire logs are welcome.
+      render: c
+    validations:
+      required: true

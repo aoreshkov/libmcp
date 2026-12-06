@@ -1,0 +1,145 @@
+# libmcp: Model Context Protocol for C
+
+[![CI](https://github.com/aoreshkov/libmcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aoreshkov/libmcp/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/aoreshkov/libmcp/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/aoreshkov/libmcp/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/aoreshkov/libmcp/badge)](https://scorecard.dev/viewer/?uri=github.com/aoreshkov/libmcp)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+> [!IMPORTANT]
+> **Status: pre-alpha, no release yet.** Phases P0 to P4 of the [roadmap](docs/PLAN.md#9-phased-roadmap)
+> are done; authorization (P5) and the Tasks extension (P6) come next. Community implementation of the
+> [Model Context Protocol](https://modelcontextprotocol.io). Not an official MCP SDK.
+> APIs will change until 1.0.
+
+libmcp is a portable C library for building MCP servers and clients. It targets
+protocol revision **2026-07-28** (stateless) and also supports **2025-11-25** peers
+(dual-era).
+
+Design goals (see [docs/PLAN.md](docs/PLAN.md)):
+
+- **I/O-free protocol engine.** Bytes in, bytes out. Works with any event loop, thread pool or transport.
+- **Portable C.** Public headers are C11 and C++-compatible; the implementation is C17. The core has no OS dependencies.
+- **Secure by default.** Strict parsing, resource limits on all untrusted input, fuzzed continuously, hardened builds.
+- **Small, permissive dependencies.** Vendored yyjson; optional libcurl for the HTTP client.
+
+## What exists today
+
+| Component | Header | Status |
+|---|---|---|
+| Status codes, strings, UTF-8 validation, allocators, arenas | `mcp/core.h` | done |
+| JSON read/build (strict RFC 8259 + I-JSON, limits) | `mcp/json.h` | done |
+| Server engine: discover, tools, resources, templates, prompts, completion, progress, logging, multi round-trip requests, `subscriptions/listen`, runtime list changes | `mcp/server.h` | done |
+| stdio transport | `mcp/stdio.h` | done |
+| Streamable HTTP: framework-neutral adapter and built-in HTTP/1.1 server | `mcp/http.h` | done |
+| Client engine: `_meta`, version retry, multi round-trip input callbacks, cache, `x-mcp-header`, subscriptions, cancellation; in-memory and stdio (process spawn) transports | `mcp/client.h`, `mcp/stdio.h` | done (P3) |
+| Streamable HTTP client on libcurl (optional) | `mcp/http_client.h` | done (P3) |
+| 2025-11-25 peers: server sessions (stdio, HTTP `Mcp-Session-Id`, GET stream), input requests as server-to-client requests, client era probe and `initialize` fallback, SSE resumption | `mcp/server.h`, `mcp/client.h`, `mcp/http.h` | done (P4) |
+| OAuth, Tasks extension | | P5, P6 |
+
+Conformance with the [MCP conformance suite](https://github.com/modelcontextprotocol/conformance)
+(`tests/conformance/`, CI jobs `conformance` and `conformance-client`):
+
+- Server, `--requirements 2026-07-28`: everything passes except the Tasks extension (P6).
+- Server, `--requirements 2025-11-25`: all 33 scenarios pass.
+- Client: all non-authorization scenarios of both revisions pass with
+  `examples/everything_client` (7 for 2026-07-28, 4 for 2025-11-25).
+
+Authorization arrives in P5.
+
+## Building
+
+Requirements: CMake ≥ 3.25, a C17 compiler (GCC ≥ 9, Clang ≥ 10, MSVC 2022), Ninja (recommended).
+The tests need nothing else.
+
+```sh
+cmake --preset dev          # Debug, tests, fuzz replays, -Werror
+cmake --build --preset dev
+ctest --preset dev
+```
+
+Other presets: `release`, `shared`, `asan` (ASan+UBSan), `tsan`, `msan`, `fuzz` (Clang libFuzzer),
+`coverage`, `msvc`.
+
+### Using the library
+
+```cmake
+find_package(mcp 0.1 REQUIRED)
+target_link_libraries(app PRIVATE mcp::mcp)
+```
+
+or `pkg-config --cflags --libs mcp`.
+
+```c
+#include <mcp/mcp.h>
+
+mcp_json_doc *doc = NULL;
+mcp_json_error err;
+if (mcp_json_parse(buf, len, NULL /* default limits */, NULL /* malloc */, &doc, &err) != MCP_OK) {
+    fprintf(stderr, "bad JSON at %zu: %s\n", err.offset, err.message);
+}
+```
+
+### A server over HTTP
+
+```c
+static mcp_status hello(mcp_call *call, void *user)
+{
+    (void)user;
+    return mcp_call_add_text(call, MCP_STR("Hello from C"));
+}
+
+int main(void)
+{
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.info.name = MCP_STR("hello");
+    o.info.version = MCP_STR("1.0.0");
+    mcp_server *srv = NULL;
+    if (mcp_server_create(&o, &srv) != MCP_OK) {
+        return 1;
+    }
+    mcp_tool_def t = MCP_TOOL_DEF_INIT;
+    t.name = MCP_STR("hello");
+    t.fn = hello;
+    mcp_status st = mcp_server_add_tool(srv, &t);
+    if (st == MCP_OK) {
+        st = mcp_server_start(srv);
+    }
+    mcp_http_server_options h = MCP_HTTP_SERVER_OPTIONS_INIT;
+    h.port = 3001; /* http://127.0.0.1:3001/mcp */
+    if (st == MCP_OK) {
+        st = mcp_http_serve(srv, &h);
+    }
+    mcp_server_destroy(srv);
+    return st == MCP_OK ? 0 : 1;
+}
+```
+
+Run it behind a reverse proxy in production; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+[`examples/everything_server`](examples/everything_server/main.c) exercises every server
+feature, and [`examples/hello_stdio_server`](examples/hello_stdio_server/main.c) serves stdio.
+
+## Conventions
+
+- Fallible functions return `mcp_status` and are `MCP_NODISCARD`.
+- Strings are `mcp_str {ptr, len}` slices, UTF-8, validated on input.
+- Every allocation goes through an injectable `mcp_allocator`.
+- Option structs begin with `struct_size` and are initialised with `*_INIT` macros (ABI-stable growth).
+- No global state, no hidden threads: the engine never starts threads; the built-in HTTP
+  server runs its event loop on the calling thread plus the worker threads you configure.
+
+## Specification
+
+Vendored schemas live in [`spec/`](spec/) and are refreshed with `spec/update.sh`
+(the pinned commit is recorded in `spec/VERSIONS`).
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Report vulnerabilities [privately](https://github.com/aoreshkov/libmcp/security/advisories/new), never in public issues.
+
+## Licence
+
+Code: [Apache-2.0](LICENSE). Documentation: [CC-BY-4.0](LICENSES/CC-BY-4.0.txt), except the code of conduct
+(CC-BY-SA-4.0, from the Contributor Covenant). Vendored MCP
+specification files: [spec/LICENSE](spec/LICENSE). Third-party notices: [NOTICE](NOTICE).
+Changes are recorded in [CHANGELOG.md](CHANGELOG.md).

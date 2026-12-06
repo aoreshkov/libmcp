@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/**
+ * @file http_client.h
+ * @brief Streamable HTTP client transport on libcurl.
+ *
+ * Available when #MCP_HAS_HTTP_CLIENT is 1. Each request is its own POST;
+ * the response is a JSON body or an SSE stream, read without blocking with
+ * libcurl's multi interface and delivered from mcp_client_poll(). Cancelling
+ * a request closes its stream. In a multi-threaded program call
+ * `curl_global_init()` once at startup, before any thread creates a client.
+ */
+#ifndef MCP_HTTP_CLIENT_H
+#define MCP_HTTP_CLIENT_H
+
+#include "mcp/client.h"
+#include "mcp/config.h"
+
+MCP_BEGIN_DECLS
+
+typedef struct mcp_http_client_options {
+    uint32_t struct_size;
+    const char *url;           /**< Required: the MCP endpoint, `http://` or `https://`. */
+    const mcp_header *headers; /**< Extra headers on every POST (e.g. `Authorization`). Copied. */
+    size_t header_count;
+    uint32_t connect_timeout_ms; /**< 0: 10 s. */
+    size_t max_message_bytes;    /**< A JSON body or one SSE event. 0: 16 MiB. */
+    const char *ca_file;         /**< CA bundle for HTTPS. NULL: libcurl's default. */
+    /**
+     * Called with each new `CURL *` easy handle before it starts, to set
+     * further libcurl options (proxy, client certificate, ...). Optional.
+     */
+    void (*configure)(void *user, void *curl_easy);
+    void *user;
+} mcp_http_client_options;
+
+#define MCP_HTTP_CLIENT_OPTIONS_INIT {.struct_size = (uint32_t)sizeof(mcp_http_client_options)}
+
+/**
+ * Creates a transport for mcp_client_create(). Fails with
+ * #MCP_ERR_UNSUPPORTED when libmcp was built without libcurl.
+ */
+MCP_NODISCARD MCP_API mcp_status
+mcp_http_client_transport_create(const mcp_http_client_options *options, mcp_client_transport *out);
+
+MCP_END_DECLS
+
+#endif /* MCP_HTTP_CLIENT_H */

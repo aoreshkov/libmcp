@@ -1,0 +1,432 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * subscriptions/listen: long-lived exchanges that receive list-changed and
+ * resource-updated notifications.
+ *
+ * Locking: a subscription's spinlock is held while anything is sent on it and
+ * guards `ended`, so nothing follows the final message or `done`. The server
+ * list (srv->subs_lock) and the connection list (conn->lock) are only ever
+ * taken while holding the subscription lock during setup, never the reverse.
+ */
+#include "jsonrpc.h"
+#include "server_internal.h"
+
+#define MCP__MAX_SUB_URIS 1024
+
+static void sub_unref(mcp__sub *s)
+{
+    if (mcp__atomic_add(&s->refs, -1) != 0) {
+        return;
+    }
+    const mcp_allocator *alloc = s->srv->alloc;
+    mcp_conn *conn = s->conn;
+    mcp_json_doc_free(s->doc);
+    mcp_arena_destroy(s->arena);
+    mcp__free(alloc, s);
+    mcp__conn_unref(conn);
+}
+
+/* Builds a notification for subscription s; `params` may be NULL. Sends under s->lock. */
+static void sub_send(mcp__sub *s, mcp_json_builder *b, mcp_str method, mcp_json_mut *params,
+                     unsigned flags)
+{
+    if (params == NULL) {
+        params = mcp_json_mut_object(b);
+    }
+    mcp_json_mut *meta = mcp_json_mut_object(b);
+    mcp_json_mut *msg = NULL;
+    if (mcp_json_mut_obj_put(b, meta, MCP_STR(MCP_META_SUBSCRIPTION_ID),
+                             mcp_json_mut_copy(b, s->id)) == MCP_OK &&
+        mcp_json_mut_obj_put(b, params, MCP_STR("_meta"), meta) == MCP_OK) {
+        msg = mcp__rpc_notification(b, method, params);
+    }
+    if (msg != NULL && mcp_json_builder_status(b) == MCP_OK) {
+        mcp__send_and_free(&s->sink, b, msg, flags, s->srv->alloc);
+    }
+}
+
+/* Ends s once: optional final response, unlink everywhere, done, drop the open reference. */
+static void sub_terminate(mcp__sub *s, bool graceful)
+{
+    mcp_server *srv = s->srv;
+    mcp__spin_lock(&s->lock);
+    if (s->ended) {
+        mcp__spin_unlock(&s->lock);
+        return;
+    }
+    s->ended = true;
+    if (graceful) {
+        mcp_json_builder *b = NULL;
+        if (mcp_json_builder_create(srv->alloc, &b) == MCP_OK) {
+            mcp_json_mut *res = mcp_json_mut_object(b);
+            mcp_json_mut *meta = mcp_json_mut_object(b);
+            if (mcp_json_mut_obj_put(b, res, MCP_STR("resultType"),
+                                     mcp_json_mut_string(b, MCP_STR(MCP_RESULT_TYPE_COMPLETE))) ==
+                    MCP_OK &&
+                mcp_json_mut_obj_put(b, meta, MCP_STR(MCP_META_SUBSCRIPTION_ID),
+                                     mcp_json_mut_copy(b, s->id)) == MCP_OK) {
+                meta = mcp__result_meta(srv, b, meta);
+                if (meta != NULL &&
+                    mcp_json_mut_obj_put(b, res, MCP_STR("_meta"), meta) == MCP_OK) {
+                    mcp__send_and_free(&s->sink, b, mcp__rpc_result(b, s->id, res), MCP_SINK_FINAL,
+                                       srv->alloc);
+                }
+            }
+            mcp_json_builder_free(b);
+        }
+    }
+    mcp__spin_unlock(&s->lock);
+
+    mcp__spin_lock(&srv->subs_lock);
+    if (s->in_server) {
+        if (s->prev != NULL) {
+            s->prev->next = s->next;
+        } else {
+            srv->subs = s->next;
+        }
+        if (s->next != NULL) {
+            s->next->prev = s->prev;
+        }
+        s->in_server = false;
+        srv->sub_count--;
+    }
+    mcp__spin_unlock(&srv->subs_lock);
+
+    mcp_conn *conn = s->conn;
+    if (conn != NULL) {
+        mcp__spin_lock(&conn->lock);
+        if (s->in_conn) {
+            if (s->cprev != NULL) {
+                s->cprev->cnext = s->cnext;
+            } else {
+                conn->subs = s->cnext;
+            }
+            if (s->cnext != NULL) {
+                s->cnext->cprev = s->cprev;
+            }
+            s->in_conn = false;
+        }
+        mcp__spin_unlock(&conn->lock);
+        mcp__atomic_add(&conn->inflight, -1);
+    }
+    if (s->sink.done != NULL) {
+        s->sink.done(s->sink.ctx);
+    }
+    sub_unref(s);
+}
+
+void mcp__sub_end_chain(mcp__sub *chain, bool graceful)
+{
+    while (chain != NULL) {
+        mcp__sub *next = chain->cnext;
+        sub_terminate(chain, graceful);
+        sub_unref(chain); /* the reference taken when it was detached */
+        chain = next;
+    }
+}
+
+/* Reads one optional boolean member of the filter. */
+static bool filter_flag(const mcp_json *filter, const char *key, bool *ok)
+{
+    const mcp_json *v = mcp_json_obj_get(filter, mcp_str_from_cstr(key));
+    bool on = false;
+    if (v != NULL && mcp_json_get_bool(v, &on) != MCP_OK) {
+        *ok = false;
+    }
+    return on;
+}
+
+/* Parses the filter into s and renders the honored subset into `ack`. */
+static mcp_status parse_filter(mcp__sub *s, const mcp_json *filter, mcp_json_builder *b,
+                               mcp_json_mut *ack)
+{
+    const mcp_server *srv = s->srv;
+    bool ok = mcp_json_type_of(filter) == MCP_JSON_OBJECT;
+    static const struct {
+        const char *key;
+        unsigned list;
+    } flags[] = {{"toolsListChanged", MCP_LIST_TOOLS},
+                 {"promptsListChanged", MCP_LIST_PROMPTS},
+                 {"resourcesListChanged", MCP_LIST_RESOURCES}};
+    for (size_t i = 0; i < MCP__ARRAY_LEN(flags) && ok; i++) {
+        if (filter_flag(filter, flags[i].key, &ok) && (srv->opts.list_changed & flags[i].list)) {
+            s->lists |= flags[i].list;
+            MCP__TRY(mcp_json_mut_obj_put(b, ack, mcp_str_from_cstr(flags[i].key),
+                                          mcp_json_mut_bool(b, true)));
+        }
+    }
+    const mcp_json *uris = ok ? mcp_json_obj_get(filter, MCP_STR("resourceSubscriptions")) : NULL;
+    if (uris != NULL) {
+        size_t n = mcp_json_size(uris);
+        ok = mcp_json_type_of(uris) == MCP_JSON_ARRAY && n <= MCP__MAX_SUB_URIS;
+        mcp_json_iter it;
+        const mcp_json *u;
+        mcp_str text;
+        if (ok && mcp_json_arr_iter_init(uris, &it)) {
+            while (ok && (u = mcp_json_arr_iter_next(&it)) != NULL) {
+                ok = mcp_json_get_string(u, &text) == MCP_OK;
+            }
+        }
+        if (ok && srv->opts.resource_updates && n != 0) {
+            s->uris = mcp_arena_alloc(s->arena, n * sizeof(mcp_str), 0);
+            if (s->uris == NULL) {
+                return MCP_ERR_NO_MEMORY;
+            }
+            mcp_json_mut *arr = mcp_json_mut_array(b);
+            (void)mcp_json_arr_iter_init(uris, &it);
+            while ((u = mcp_json_arr_iter_next(&it)) != NULL) {
+                if (mcp_json_get_string(u, &text) != MCP_OK) {
+                    return MCP_ERR_INTERNAL; /* validated above */
+                }
+                s->uris[s->uri_count] = mcp_arena_strdup(s->arena, text);
+                if (s->uris[s->uri_count].ptr == NULL) {
+                    return MCP_ERR_NO_MEMORY;
+                }
+                s->uri_count++;
+                MCP__TRY(mcp_json_mut_arr_push(b, arr, mcp_json_mut_string(b, text)));
+            }
+            MCP__TRY(mcp_json_mut_obj_put(b, ack, MCP_STR("resourceSubscriptions"), arr));
+        }
+    }
+    return ok ? MCP_OK : MCP_ERR_PARSE;
+}
+
+mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **doc,
+                         const mcp_json *id, const mcp_json *params, mcp_conn *conn)
+{
+    mcp__sub *s = mcp__calloc(srv->alloc, 1, sizeof *s);
+    if (s == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    s->srv = srv;
+    s->sink = *sink;
+    s->id = id;
+    mcp__atomic_store(&s->refs, 1);
+    mcp_json_builder *b = NULL;
+    mcp_status st = mcp_arena_create(srv->alloc, 512, 0, &s->arena);
+    if (st == MCP_OK) {
+        st = mcp_json_builder_create(srv->alloc, &b);
+    }
+    mcp_json_mut *ack = NULL;
+    if (st == MCP_OK) {
+        ack = mcp_json_mut_object(b);
+        st = parse_filter(s, mcp_json_obj_get(params, MCP_STR("notifications")), b, ack);
+    }
+    if (st != MCP_OK) {
+        mcp_json_builder_free(b);
+        mcp_arena_destroy(s->arena);
+        mcp__free(srv->alloc, s);
+        return st; /* MCP_ERR_PARSE: invalid filter, answered by the caller */
+    }
+    s->doc = *doc; /* owns id from here on */
+    *doc = NULL;
+
+    mcp__spin_lock(&s->lock);
+    if (conn != NULL) {
+        mcp__spin_lock(&conn->lock);
+        bool open = !conn->closed;
+        if (open) {
+            mcp__atomic_add(&conn->refs, 1);
+            mcp__atomic_add(&conn->inflight, 1);
+            s->conn = conn;
+            s->cnext = conn->subs;
+            if (conn->subs != NULL) {
+                conn->subs->cprev = s;
+            }
+            conn->subs = s;
+            s->in_conn = true;
+        }
+        mcp__spin_unlock(&conn->lock);
+        if (!open) {
+            /* The connection is going away: the request counts as cancelled. */
+            s->ended = true;
+            mcp__spin_unlock(&s->lock);
+            mcp_json_builder_free(b);
+            if (sink->done != NULL) {
+                sink->done(sink->ctx);
+            }
+            sub_unref(s);
+            return MCP_OK;
+        }
+    }
+    /* The acknowledgement goes out before the subscription becomes visible to
+       notifiers, so nothing can precede it. */
+    mcp_json_mut *ack_params = mcp_json_mut_object(b);
+    if (mcp_json_mut_obj_put(b, ack_params, MCP_STR("notifications"), ack) == MCP_OK) {
+        sub_send(s, b, MCP_STR(MCP_NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED), ack_params, 0);
+    }
+    mcp_json_builder_free(b);
+    mcp__spin_lock(&srv->subs_lock);
+    s->next = srv->subs;
+    if (srv->subs != NULL) {
+        srv->subs->prev = s;
+    }
+    srv->subs = s;
+    s->in_server = true;
+    srv->sub_count++;
+    mcp__spin_unlock(&srv->subs_lock);
+    mcp__spin_unlock(&s->lock);
+    return MCP_PENDING;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Notifying                                                                 */
+/* ------------------------------------------------------------------------- */
+
+typedef bool (*sub_pred)(const mcp__sub *s, const void *arg);
+
+/* Snapshot of the subscriptions matching pred, each with a reference. */
+static mcp_status snapshot(mcp_server *srv, sub_pred pred, const void *arg, mcp__sub ***out,
+                           size_t *count)
+{
+    *out = NULL;
+    *count = 0;
+    for (;;) {
+        mcp__spin_lock(&srv->subs_lock);
+        size_t n = srv->sub_count;
+        mcp__spin_unlock(&srv->subs_lock);
+        if (n == 0) {
+            return MCP_OK;
+        }
+        mcp__sub **v = (mcp__sub **)mcp__calloc(srv->alloc, n, sizeof *v);
+        if (v == NULL) {
+            return MCP_ERR_NO_MEMORY;
+        }
+        mcp__spin_lock(&srv->subs_lock);
+        if (srv->sub_count > n) {
+            mcp__spin_unlock(&srv->subs_lock);
+            mcp__free(srv->alloc, (void *)v);
+            continue; /* grew meanwhile */
+        }
+        size_t k = 0;
+        for (mcp__sub *s = srv->subs; s != NULL; s = s->next) {
+            if (pred(s, arg)) {
+                mcp__atomic_add(&s->refs, 1);
+                v[k++] = s;
+            }
+        }
+        mcp__spin_unlock(&srv->subs_lock);
+        *out = v;
+        *count = k;
+        return MCP_OK;
+    }
+}
+
+static bool wants_lists(const mcp__sub *s, const void *arg)
+{
+    return (s->lists & *(const unsigned *)arg) != 0;
+}
+
+mcp_status mcp_server_notify_list_changed(mcp_server *srv, unsigned lists)
+{
+    if (srv == NULL) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    static const struct {
+        unsigned list;
+        const char *method;
+    } kinds[] = {{MCP_LIST_TOOLS, MCP_NOTIFICATION_TOOLS_LIST_CHANGED},
+                 {MCP_LIST_PROMPTS, MCP_NOTIFICATION_PROMPTS_LIST_CHANGED},
+                 {MCP_LIST_RESOURCES, MCP_NOTIFICATION_RESOURCES_LIST_CHANGED}};
+    mcp_status result = MCP_OK;
+    for (size_t i = 0; i < MCP__ARRAY_LEN(kinds); i++) {
+        if ((lists & kinds[i].list) == 0) {
+            continue;
+        }
+        mcp__sub **v = NULL;
+        size_t n = 0;
+        mcp_status st = snapshot(srv, wants_lists, &kinds[i].list, &v, &n);
+        for (size_t k = 0; k < n; k++) {
+            mcp_json_builder *b = NULL;
+            if (mcp_json_builder_create(srv->alloc, &b) == MCP_OK) {
+                mcp__spin_lock(&v[k]->lock);
+                if (!v[k]->ended) {
+                    sub_send(v[k], b, mcp_str_from_cstr(kinds[i].method), NULL, 0);
+                }
+                mcp__spin_unlock(&v[k]->lock);
+                mcp_json_builder_free(b);
+            } else {
+                st = MCP_ERR_NO_MEMORY;
+            }
+            sub_unref(v[k]);
+        }
+        mcp__free(srv->alloc, (void *)v);
+        if (st != MCP_OK) {
+            result = st;
+        }
+    }
+    mcp_status st = mcp__sessions_list_changed(srv, lists);
+    return result != MCP_OK ? result : st;
+}
+
+static bool watches_uri(const mcp__sub *s, const void *arg)
+{
+    for (size_t i = 0; i < s->uri_count; i++) {
+        if (mcp_str_eq(s->uris[i], *(const mcp_str *)arg)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+mcp_status mcp_server_notify_resource_updated(mcp_server *srv, mcp_str uri)
+{
+    if (srv == NULL || uri.len == 0 || uri.ptr == NULL || !mcp_utf8_valid(uri)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    mcp__sub **v = NULL;
+    size_t n = 0;
+    mcp_status st = snapshot(srv, watches_uri, &uri, &v, &n);
+    for (size_t k = 0; k < n; k++) {
+        mcp_json_builder *b = NULL;
+        if (mcp_json_builder_create(srv->alloc, &b) == MCP_OK) {
+            mcp_json_mut *params = mcp_json_mut_object(b);
+            if (mcp_json_mut_obj_put(b, params, MCP_STR("uri"), mcp_json_mut_string(b, uri)) ==
+                MCP_OK) {
+                mcp__spin_lock(&v[k]->lock);
+                if (!v[k]->ended) {
+                    sub_send(v[k], b, MCP_STR(MCP_NOTIFICATION_RESOURCES_UPDATED), params, 0);
+                }
+                mcp__spin_unlock(&v[k]->lock);
+            }
+            mcp_json_builder_free(b);
+        } else {
+            st = MCP_ERR_NO_MEMORY;
+        }
+        sub_unref(v[k]);
+    }
+    mcp__free(srv->alloc, (void *)v);
+    mcp_status st2 = mcp__sessions_resource_updated(srv, uri);
+    return st != MCP_OK ? st : st2;
+}
+
+void mcp_server_end_subscriptions(mcp_server *srv)
+{
+    if (srv == NULL) {
+        return;
+    }
+    for (;;) {
+        mcp__spin_lock(&srv->subs_lock);
+        mcp__sub *s = srv->subs;
+        if (s != NULL) {
+            mcp__atomic_add(&s->refs, 1);
+        }
+        mcp__spin_unlock(&srv->subs_lock);
+        if (s == NULL) {
+            return;
+        }
+        sub_terminate(s, true); /* unlinks it, or another thread is about to */
+        sub_unref(s);
+    }
+}
+
+size_t mcp_server_subscription_count(mcp_server *srv)
+{
+    if (srv == NULL) {
+        return 0;
+    }
+    mcp__spin_lock(&srv->subs_lock);
+    size_t n = srv->sub_count;
+    mcp__spin_unlock(&srv->subs_lock);
+    return n;
+}

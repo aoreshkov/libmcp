@@ -1,0 +1,128 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <stdint.h>
+#include <string.h>
+
+#include "mcp/mcp.h"
+#include "test_alloc.h"
+#include "utest.h"
+
+UTEST(status, every_code_has_a_name)
+{
+    for (int s = MCP_OK; s <= MCP_ERR_TIMEOUT; s++) {
+        const char *name = mcp_status_str((mcp_status)s);
+        ASSERT_TRUE(name != NULL);
+        ASSERT_NE(0, strcmp(name, "unknown status"));
+    }
+    ASSERT_STREQ("unknown status", mcp_status_str((mcp_status)9999));
+}
+
+UTEST(str, from_cstr_and_eq)
+{
+    mcp_str n = mcp_str_from_cstr(NULL);
+    ASSERT_TRUE(n.ptr == NULL);
+    ASSERT_EQ((size_t)0, n.len);
+    mcp_str e = mcp_str_from_cstr("");
+    ASSERT_EQ((size_t)0, e.len);
+    ASSERT_TRUE(mcp_str_eq(n, e));
+    mcp_str a = mcp_str_from_cstr("abc");
+    ASSERT_EQ((size_t)3, a.len);
+    ASSERT_TRUE(mcp_str_eq(a, MCP_STR("abc")));
+    ASSERT_FALSE(mcp_str_eq(a, MCP_STR("abd")));
+    ASSERT_FALSE(mcp_str_eq(a, MCP_STR("ab")));
+}
+
+UTEST(version, matches_headers)
+{
+    ASSERT_STREQ(MCP_VERSION_STRING, mcp_version_string());
+    uint32_t expected = ((uint32_t)MCP_VERSION_MAJOR << 16) | ((uint32_t)MCP_VERSION_MINOR << 8) |
+                        (uint32_t)MCP_VERSION_PATCH;
+    ASSERT_EQ(expected, mcp_version_number());
+}
+
+UTEST(alloc, default_allocator_and_free_null)
+{
+    const mcp_allocator *a = mcp_allocator_default();
+    ASSERT_TRUE(a != NULL);
+    void *p = a->alloc_fn(a->ctx, 16);
+    ASSERT_TRUE(p != NULL);
+    mcp_free(NULL, p);
+    mcp_free(NULL, NULL);
+}
+
+UTEST(arena, alignment_strdup_and_reset)
+{
+    test_alloc t;
+    test_alloc_init(&t, -1);
+    mcp_arena *a = NULL;
+    ASSERT_EQ(MCP_OK, mcp_arena_create(&t.base, 256, 0, &a));
+
+    char *c = mcp_arena_alloc(a, 1, 1);
+    ASSERT_TRUE(c != NULL);
+    uint64_t *q = mcp_arena_alloc(a, sizeof *q, _Alignof(uint64_t));
+    ASSERT_TRUE(q != NULL);
+    ASSERT_EQ((uintptr_t)0, (uintptr_t)q % _Alignof(uint64_t));
+    void *m = mcp_arena_alloc(a, 3, 0);
+    ASSERT_EQ((uintptr_t)0, (uintptr_t)m % _Alignof(max_align_t));
+
+    mcp_str s = mcp_arena_strdup(a, MCP_STR("hello"));
+    ASSERT_EQ((size_t)5, s.len);
+    ASSERT_STREQ("hello", s.ptr);
+
+    /* Oversized request gets a dedicated block. */
+    void *big = mcp_arena_alloc(a, 10000, 0);
+    ASSERT_TRUE(big != NULL);
+    memset(big, 0xAB, 10000);
+    size_t fp = mcp_arena_footprint(a);
+    ASSERT_GT(fp, (size_t)10000);
+
+    mcp_arena_reset(a);
+    ASSERT_LT(mcp_arena_footprint(a), fp);
+    ASSERT_TRUE(mcp_arena_alloc(a, 8, 0) != NULL);
+
+    mcp_arena_destroy(a);
+    ASSERT_EQ(0L, t.live);
+}
+
+UTEST(arena, rejects_bad_requests)
+{
+    mcp_arena *a = NULL;
+    ASSERT_EQ(MCP_OK, mcp_arena_create(NULL, 0, 0, &a));
+    ASSERT_TRUE(mcp_arena_alloc(a, 0, 0) == NULL);
+    ASSERT_TRUE(mcp_arena_alloc(a, 8, 3) == NULL);        /* not a power of two */
+    ASSERT_TRUE(mcp_arena_alloc(a, SIZE_MAX, 1) == NULL); /* overflow */
+    ASSERT_TRUE(mcp_arena_alloc(a, SIZE_MAX - 8, 8) == NULL);
+    ASSERT_TRUE(mcp_arena_alloc(NULL, 8, 0) == NULL);
+    ASSERT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_arena_create(NULL, 0, 0, NULL));
+    mcp_arena_destroy(a);
+    mcp_arena_destroy(NULL);
+}
+
+UTEST(arena, max_bytes_cap)
+{
+    mcp_arena *a = NULL;
+    ASSERT_EQ(MCP_OK, mcp_arena_create(NULL, 128, 1024, &a));
+    int got = 0;
+    while (mcp_arena_alloc(a, 100, 1) != NULL) {
+        got++;
+        ASSERT_LT(got, 100);
+    }
+    ASSERT_GT(got, 0);
+    ASSERT_LE(mcp_arena_footprint(a), (size_t)1024);
+    mcp_arena_destroy(a);
+}
+
+UTEST(arena, out_of_memory)
+{
+    test_alloc t;
+    test_alloc_init(&t, 0);
+    mcp_arena *a = (mcp_arena *)&t; /* must be overwritten with NULL */
+    ASSERT_EQ(MCP_ERR_NO_MEMORY, mcp_arena_create(&t.base, 0, 0, &a));
+    ASSERT_TRUE(a == NULL);
+
+    test_alloc_init(&t, 1);
+    ASSERT_EQ(MCP_OK, mcp_arena_create(&t.base, 0, 0, &a));
+    ASSERT_TRUE(mcp_arena_alloc(a, 8, 0) == NULL);
+    ASSERT_TRUE(mcp_arena_alloc(a, 8, 0) != NULL);
+    mcp_arena_destroy(a);
+    ASSERT_EQ(0L, t.live);
+}

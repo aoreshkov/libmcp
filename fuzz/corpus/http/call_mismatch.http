@@ -1,0 +1,11 @@
+POST /mcp HTTP/1.1
+Host: localhost:3001
+Content-Type: application/json
+Accept: application/json, text/event-stream
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: echo
+Mcp-Param-Region: us
+Content-Length: 233
+
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"echo","arguments":{"region":"eu","n":7,"o":{"b":true}}}}

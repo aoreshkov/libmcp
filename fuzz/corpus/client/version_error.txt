@@ -1,0 +1,1 @@
+m{"jsonrpc": "2.0", "id": 3, "error": {"code": -32022, "message": "v", "data": {"supported": ["2026-07-28"]}}}

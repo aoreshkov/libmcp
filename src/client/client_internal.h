@@ -1,0 +1,168 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Client engine internals. */
+#ifndef MCP_CLIENT_INTERNAL_H
+#define MCP_CLIENT_INTERNAL_H
+
+#include "internal.h"
+#include "mcp/client.h"
+#include "xheader.h"
+
+/* A tool seen in a `tools/list` result over HTTP, with its header parameters. */
+typedef struct mcp__ctool {
+    mcp_str name;
+    mcp__hdr_param *params;
+    size_t count;
+    struct mcp__ctool *next;
+} mcp__ctool;
+
+/* One cached result. */
+typedef struct mcp__centry {
+    char *key; /* method '\n' params */
+    size_t key_len;
+    char *body; /* the result object */
+    size_t body_len;
+    char *auth; /* private scope: the authorization context; NULL for public */
+    size_t auth_len;
+    char *uri; /* resources/read: the URI, for notifications/resources/updated */
+    size_t uri_len;
+    uint64_t expires;
+    struct mcp__centry *prev;
+    struct mcp__centry *next;
+} mcp__centry;
+
+typedef enum mcp__rq_state {
+    MCP__RQ_QUEUED, /* waits for the era probe or the initialize handshake */
+    MCP__RQ_SENT,   /* a round is on the wire */
+    MCP__RQ_INPUT,  /* waiting for input responses */
+    MCP__RQ_DONE
+} mcp__rq_state;
+
+struct mcp_client_input {
+    mcp_client_request *rq; /* legacy: the request whose stream carried it, or NULL */
+    mcp_str key;
+    mcp_str method;
+    const mcp_json *params;
+    bool answered;
+    /* A request from a legacy-era server (heap-allocated, on c->server_inputs). */
+    bool legacy;
+    bool in_callback; /* inside the input callback: freed when it returns */
+    bool cancelled;   /* the server cancelled it: the answer is dropped */
+    mcp_client *c;
+    mcp_json_doc *doc;  /* the server's request */
+    const mcp_json *id; /* its JSON-RPC id, in doc */
+    mcp_client_input *prev;
+    mcp_client_input *next;
+};
+
+typedef enum mcp__era {
+    MCP__ERA_UNKNOWN,      /* not probed yet (or the last attempt failed) */
+    MCP__ERA_PROBING,      /* server/discover in flight */
+    MCP__ERA_INITIALIZING, /* initialize in flight */
+    MCP__ERA_MODERN,
+    MCP__ERA_LEGACY
+} mcp__era;
+
+typedef enum mcp__rq_kind {
+    MCP__RQ_USER,
+    MCP__RQ_PROBE, /* the engine's own server/discover probe */
+    MCP__RQ_INIT   /* the engine's initialize */
+} mcp__rq_kind;
+
+struct mcp_client_request {
+    mcp_client *c;
+    mcp_client_request *prev; /* every request not yet freed */
+    mcp_client_request *next;
+    mcp_arena *arena; /* method, params and the current round's headers */
+    mcp_str method;
+    mcp_str params;           /* compact JSON object text */
+    mcp_json_doc *params_doc; /* parsed params (tool arguments for headers) */
+    mcp_str name;             /* Mcp-Name source, or empty */
+    mcp_client_request_options o;
+    mcp__rq_kind kind;
+    bool probe;             /* decides the era (the engine's probe or the application's discover) */
+    bool legacy;            /* the round on the wire was sent in the legacy era */
+    bool release;           /* queued and about to be sent or failed */
+    unsigned reinits;       /* new sessions after a 404 */
+    int64_t progress_token; /* 0: none */
+    mcp__rq_state state;
+    uint64_t exchange;
+    int64_t id;
+    unsigned rounds;
+    unsigned version_retries;
+    uint64_t deadline; /* 0: none */
+    /* Multi round-trip state. */
+    char *input_responses; /* JSON object text, or NULL */
+    size_t input_responses_len;
+    char *request_state; /* NULL: absent */
+    size_t request_state_len;
+    mcp_json_doc *ir_doc; /* the input_required result being answered */
+    mcp_client_input *inputs;
+    size_t input_count;
+    size_t inputs_pending;
+    mcp_json_builder *ib; /* collects the answers */
+    mcp_json_mut *answers;
+    bool asking; /* inside the input callbacks */
+    /* Outcome. */
+    mcp_status status;
+    mcp_json_doc *doc;
+    const mcp_json *result;
+    const mcp_json *error;
+    int64_t error_code;
+    int http_status;
+    bool cached;
+    bool cacheable;
+    unsigned busy;  /* nesting of callbacks and waits: frees are deferred */
+    bool free_late; /* freed while busy */
+};
+
+struct mcp_client {
+    const mcp_allocator *alloc;
+    mcp_arena *arena; /* options that live as long as the client */
+    mcp_client_options o;
+    mcp_client_transport tr;
+    bool http;
+    mcp_str *versions;
+    size_t version_count;
+    mcp_str version;
+    mcp_str caps; /* clientCapabilities, JSON text */
+    /* Eras. */
+    mcp__era era;
+    bool has_modern;
+    mcp_str legacy_version;        /* the preferred legacy version; empty: none */
+    mcp_client_request *handshake; /* the probe or initialize in flight */
+    mcp_json_doc *server_doc;      /* capabilities, serverInfo and instructions */
+    const mcp_json *server_caps;
+    const mcp_json *server_info;
+    mcp_str server_instructions;
+    mcp_client_input *server_inputs; /* requests from the server not yet answered */
+    int64_t next_id;
+    uint64_t next_exchange;
+    int64_t next_token;
+    mcp_client_request *live;
+    /* Tools known from tools/list (HTTP). */
+    mcp_arena *tools_arena;
+    mcp__ctool *tools;
+    /* Cache, most recent first. */
+    mcp__centry *cache;
+    size_t cache_count;
+    char *auth;
+    size_t auth_len;
+};
+
+MCP__HIDDEN uint64_t mcp__client_now(const mcp_client *c);
+
+/* Cache (cache.c). */
+MCP__HIDDEN bool mcp__cache_method(mcp_str method);
+MCP__HIDDEN const mcp__centry *mcp__cache_get(mcp_client *c, mcp_str key);
+MCP__HIDDEN void mcp__cache_put(mcp_client *c, mcp_str key, mcp_str uri, const mcp_json *result);
+MCP__HIDDEN void mcp__cache_invalidate(mcp_client *c, mcp_str method, mcp_str uri);
+MCP__HIDDEN void mcp__cache_dispose(mcp_client *c);
+
+/* Tools (tools.c). */
+MCP__HIDDEN mcp_status mcp__tools_filter(mcp_client *c, mcp_client_request *rq);
+MCP__HIDDEN const mcp__ctool *mcp__tools_find(const mcp_client *c, mcp_str name);
+
+MCP__HIDDEN void mcp__client_warn(const mcp_client *c, const char *what, mcp_str detail,
+                                  const char *reason);
+
+#endif /* MCP_CLIENT_INTERNAL_H */

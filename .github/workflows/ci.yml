@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: Apache-2.0
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CTEST_OUTPUT_ON_FAILURE: "1"
+  # clang-format, clang-tidy and coverage tools, from apt.llvm.org (.github/scripts/apt-llvm.sh).
+  LLVM_VERSION: "21"
+
+jobs:
+  linux:
+    name: linux ${{ matrix.cc }} ${{ matrix.preset }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        preset: [dev, release, shared]
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cc == 'gcc' && 'g++' || 'clang++' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }}
+
+  sanitizers:
+    name: ${{ matrix.preset }} (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { preset: asan, cc: gcc }
+          - { preset: asan, cc: clang }
+          - { preset: tsan, cc: clang }
+          - { preset: msan, cc: clang }
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cc == 'gcc' && 'g++' || 'clang++' }}
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }}
+
+  macos:
+    name: macos ${{ matrix.preset }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [dev, release, asan]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: brew install ninja
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }}
+
+  windows-msvc:
+    name: windows msvc
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cmake --preset msvc
+      - run: cmake --build --preset msvc
+      - run: ctest --preset msvc
+
+  windows-clang-cl:
+    name: windows clang-cl
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - run: cmake --preset release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+      - run: cmake --build --preset release
+      - run: ctest --preset release
+
+  windows-mingw:
+    name: windows mingw (ucrt64)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - run: cmake --preset dev
+      - run: cmake --build --preset dev
+      - run: ctest --preset dev
+
+  interop-ts:
+    name: interop (TypeScript SDK client, stdio)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: cmake --preset dev -DMCP_BUILD_TESTS=OFF
+      - run: cmake --build --preset dev --target hello_stdio_server
+      - name: Install the pinned TypeScript client (no lifecycle scripts)
+        working-directory: tests/interop/ts-client
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run interop checks
+        working-directory: tests/interop/ts-client
+        run: node client.mjs "$GITHUB_WORKSPACE/build/dev/examples/hello_stdio_server"
+
+  conformance:
+    name: conformance (server, 2026-07-28)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: cmake --preset dev -DMCP_BUILD_TESTS=OFF
+      - run: cmake --build --preset dev --target everything_server
+      - name: Install the pinned conformance suite (no lifecycle scripts)
+        working-directory: tests/conformance
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run the server conformance scenarios
+        run: tests/conformance/run.sh build/dev/examples/everything_server -o conformance-results
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-results
+          path: conformance-results
+          if-no-files-found: ignore
+
+  conformance-client:
+    name: conformance (client, 2026-07-28)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev
+      - run: cmake --preset dev -DMCP_BUILD_TESTS=OFF -DMCP_WITH_CURL=ON
+      - run: cmake --build --preset dev --target everything_client
+      - name: Install the pinned conformance suite (no lifecycle scripts)
+        working-directory: tests/conformance
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run the core client conformance scenarios
+        env:
+          MCP_CONFORMANCE_OUT: conformance-client-results
+        run: tests/conformance/run_client.sh build/dev/examples/everything_client
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-client-results
+          path: conformance-client-results
+          if-no-files-found: ignore
+
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/scripts/apt-llvm.sh "clang-format-$LLVM_VERSION"
+      - name: clang-format
+        run: >
+          git ls-files '*.c' '*.h' '*.cpp' ':!:third_party/**'
+          | xargs "clang-format-$LLVM_VERSION" --dry-run --Werror
+
+  clang-tidy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: >
+          .github/scripts/apt-llvm.sh "clang-$LLVM_VERSION" "clang-tidy-$LLVM_VERSION"
+          ninja-build libcurl4-openssl-dev
+      - run: CC="clang-$LLVM_VERSION" cmake --preset dev
+      - name: clang-tidy
+        run: |
+          git ls-files 'src/*.c' | xargs "clang-tidy-$LLVM_VERSION" -p build/dev --quiet
+
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: >
+          .github/scripts/apt-llvm.sh "clang-$LLVM_VERSION" "llvm-$LLVM_VERSION"
+          "libclang-rt-$LLVM_VERSION-dev" ninja-build libcurl4-openssl-dev jq
+      - run: CC="clang-$LLVM_VERSION" CXX="clang++-$LLVM_VERSION" cmake --preset coverage
+      - run: cmake --build --preset coverage
+      - name: Tests and line coverage gate (85% of src/, llvm-cov)
+        run: >
+          LLVM_PROFDATA="llvm-profdata-$LLVM_VERSION" LLVM_COV="llvm-cov-$LLVM_VERSION"
+          scripts/coverage.sh 85
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: build/coverage/coverage.lcov

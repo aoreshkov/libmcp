@@ -1,0 +1,17 @@
+/build/
+/out/
+/.cache/
+compile_commands.json
+*.profraw
+*.profdata
+crash-*
+leak-*
+timeout-*
+oom-*
+.vscode/
+.idea/
+node_modules/
+/cmake-build-*/
+/Testing/
+.DS_Store
+/docs/private/

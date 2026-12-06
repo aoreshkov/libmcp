@@ -1,0 +1,50 @@
+# Contributing
+
+Thank you for helping. This project follows the Model Context Protocol organisation's conventions
+so it can be proposed as an official SDK later.
+
+## Ground rules
+
+- **Developer Certificate of Origin.** Sign off every commit (`git commit -s`), certifying the
+  [DCO](https://developercertificate.org/).
+- **Licensing.** Code contributions are Apache-2.0; documentation contributions are CC-BY-4.0.
+- **Code of conduct.** See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- **Security issues.** Report them privately as described in [SECURITY.md](SECURITY.md), never in
+  a public issue or pull request.
+
+## Workflow
+
+1. Open or find an issue. Bigger changes start with a short design note in the issue.
+2. Branch, implement, and add tests (unit tests, plus a fuzz target for any new parser of untrusted input).
+3. Run locally:
+   ```sh
+   cmake --preset dev && cmake --build --preset dev && ctest --preset dev
+   cmake --preset asan && cmake --build --preset asan && ctest --preset asan
+   clang-format -i $(git ls-files '*.c' '*.h' ':!third_party')
+   ```
+   CI uses LLVM 21 for clang-format, clang-tidy and coverage. To check line coverage as CI does
+   (Clang, llvm-cov and jq; the gate is 85% of the lines in `src/`):
+   ```sh
+   CC=clang CXX=clang++ cmake --preset coverage && cmake --build --preset coverage
+   scripts/coverage.sh 85
+   ```
+4. Add a line under `Unreleased` in [CHANGELOG.md](CHANGELOG.md) for any user-visible change.
+5. Open a pull request and fill in the template. CI runs the full platform, sanitizer, fuzz,
+   static-analysis and format matrix.
+
+## Coding standard (summary)
+
+- C17 implementation; public headers C11 + C++-compatible. No VLAs, no compiler extensions in headers.
+- Public symbols `mcp_*`, internal `mcp__*` (hidden). Macros `MCP_*`.
+- Every fallible function returns `mcp_status`; no `errno`, no global state, no `abort()` in the library.
+- All size arithmetic through the checked helpers in `src/core/internal.h`.
+- No direct `malloc`/`free`/stdio in portable code (`scripts/check_freestanding.cmake` enforces it).
+- Document ownership of every pointer parameter (borrowed vs. transferred) in the header.
+
+## Issue triage
+
+Labels follow the MCP SDK tiering policy (SEP-1730):
+
+- type: `bug`, `enhancement`, `question`
+- status: `needs confirmation`, `needs repro`, `ready for work`, `good first issue`, `help wanted`
+- priority: `P0` to `P3`. `P0` means a security issue with CVSS ≥ 7, or a failure that blocks connection, message exchange or core primitives.

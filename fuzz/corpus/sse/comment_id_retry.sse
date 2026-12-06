@@ -1,0 +1,6 @@
+: keepalive
+id: 7
+retry: 100
+event: other
+data: z
+

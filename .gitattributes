@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.png binary
+third_party/** -diff linguist-vendored
+spec/** linguist-vendored
+fuzz/corpus/** -text

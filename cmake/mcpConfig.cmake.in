@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+if(@MCP_CONFIG_NEEDS_CURL@) # static library built with the HTTP client
+  find_dependency(CURL)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/mcpTargets.cmake")
+check_required_components(mcp)

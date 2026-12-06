@@ -1,0 +1,164 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "internal.h"
+
+/*
+ * Blocks form a singly linked list, newest first. Each block's header is
+ * followed by its payload. Oversized requests get a dedicated block.
+ */
+typedef struct arena_block {
+    struct arena_block *next;
+    size_t size; /* total bytes obtained from the allocator, header included */
+    size_t used; /* payload bytes consumed */
+    alignas(max_align_t) unsigned char data[];
+} arena_block;
+
+struct mcp_arena {
+    const mcp_allocator *alloc;
+    arena_block *head;
+    size_t block_size;
+    size_t max_bytes;
+    size_t footprint;
+};
+
+#define ARENA_DEFAULT_BLOCK ((size_t)4096)
+
+static arena_block *arena_new_block(mcp_arena *a, size_t min_payload)
+{
+    size_t payload = a->block_size > min_payload ? a->block_size : min_payload;
+    size_t total;
+    if (mcp__add_overflow(payload, offsetof(arena_block, data), &total)) {
+        return NULL;
+    }
+    size_t new_footprint;
+    if (mcp__add_overflow(a->footprint, total, &new_footprint)) {
+        return NULL;
+    }
+    if (a->max_bytes != 0 && new_footprint > a->max_bytes) {
+        return NULL;
+    }
+    arena_block *b = mcp__malloc(a->alloc, total);
+    if (b == NULL) {
+        return NULL;
+    }
+    b->size = total;
+    b->used = 0;
+    b->next = a->head;
+    a->head = b;
+    a->footprint = new_footprint;
+    return b;
+}
+
+mcp_status mcp_arena_create(const mcp_allocator *alloc, size_t block_size, size_t max_bytes,
+                            mcp_arena **out)
+{
+    if (out == NULL) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    *out = NULL;
+    alloc = mcp__alloc_or_default(alloc);
+    mcp_arena *a = mcp__malloc(alloc, sizeof *a);
+    if (a == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    a->alloc = alloc;
+    a->head = NULL;
+    a->block_size = block_size != 0 ? block_size : ARENA_DEFAULT_BLOCK;
+    a->max_bytes = max_bytes;
+    a->footprint = 0;
+    *out = a;
+    return MCP_OK;
+}
+
+static void arena_free_blocks(mcp_arena *a, arena_block *stop)
+{
+    arena_block *b = a->head;
+    while (b != stop) {
+        arena_block *next = b->next;
+        a->footprint -= b->size;
+        mcp__free(a->alloc, b);
+        b = next;
+    }
+    a->head = stop;
+}
+
+void mcp_arena_destroy(mcp_arena *arena)
+{
+    if (arena == NULL) {
+        return;
+    }
+    arena_free_blocks(arena, NULL);
+    mcp__free(arena->alloc, arena);
+}
+
+void *mcp_arena_alloc(mcp_arena *arena, size_t size, size_t align)
+{
+    if (arena == NULL || size == 0) {
+        return NULL;
+    }
+    if (align == 0) {
+        align = alignof(max_align_t);
+    }
+    if ((align & (align - 1)) != 0 || align > alignof(max_align_t)) {
+        return NULL; /* not a power of two, or stricter than blocks guarantee */
+    }
+
+    arena_block *b = arena->head;
+    if (b != NULL) {
+        size_t payload_cap = b->size - offsetof(arena_block, data);
+        size_t start = (b->used + (align - 1)) & ~(align - 1);
+        size_t end;
+        if (start >= b->used && !mcp__add_overflow(start, size, &end) && end <= payload_cap) {
+            b->used = end;
+            return b->data + start;
+        }
+    }
+
+    b = arena_new_block(arena, size);
+    if (b == NULL) {
+        return NULL;
+    }
+    b->used = size;
+    return b->data;
+}
+
+mcp_str mcp_arena_strdup(mcp_arena *arena, mcp_str s)
+{
+    mcp_str r = {NULL, 0};
+    size_t n;
+    if (s.ptr == NULL && s.len != 0) {
+        return r;
+    }
+    if (mcp__add_overflow(s.len, 1, &n)) {
+        return r;
+    }
+    char *p = mcp_arena_alloc(arena, n, 1);
+    if (p == NULL) {
+        return r;
+    }
+    if (s.len != 0) {
+        memcpy(p, s.ptr, s.len);
+    }
+    p[s.len] = '\0';
+    r.ptr = p;
+    r.len = s.len;
+    return r;
+}
+
+void mcp_arena_reset(mcp_arena *arena)
+{
+    if (arena == NULL || arena->head == NULL) {
+        return;
+    }
+    /* Keep the oldest block (normally a standard-sized one) for reuse. */
+    arena_block *oldest = arena->head;
+    while (oldest->next != NULL) {
+        oldest = oldest->next;
+    }
+    arena_free_blocks(arena, oldest);
+    oldest->used = 0;
+}
+
+size_t mcp_arena_footprint(const mcp_arena *arena)
+{
+    return arena != NULL ? arena->footprint : 0;
+}

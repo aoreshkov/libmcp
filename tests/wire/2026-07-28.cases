@@ -1,0 +1,672 @@
+# Golden wire cases for the stateless revision 2026-07-28, run against
+# examples/hello_stdio_server by tests/wire/wire_test.c (format described there).
+#
+#   case NAME      starts a case
+#   send LINE      writes LINE to the server as one message, verbatim
+#   expect [DEF]   the next message the server writes, as JSON on the lines
+#                  that follow; it must also validate as each DEF
+#                  ("result:DEF" checks the result member)
+#
+# "<any>" matches any value; "<capture:NAME>" stores the value it matches and
+# "<ref:NAME>" stands for it later, in sends and expectations.
+
+case discover
+send {"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}}}}
+expect DiscoverResultResponse result:DiscoverResult
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "supportedVersions": ["2026-07-28"],
+    "capabilities": {
+      "completions": {},
+      "logging": {},
+      "prompts": {},
+      "resources": {},
+      "tools": {}
+    },
+    "instructions": "Example server for libmcp.",
+    "ttlMs": 0,
+    "cacheScope": "private",
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case missing _meta
+send {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "error": {"code": -32602, "message": "Invalid params: _meta is required"}
+}
+
+case missing protocolVersion
+send {"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{}}}}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "error": {
+    "code": -32602,
+    "message": "Invalid params: _meta.io.modelcontextprotocol/protocolVersion is required"
+  }
+}
+
+case missing clientCapabilities
+send {"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "error": {
+    "code": -32602,
+    "message": "Invalid params: _meta.io.modelcontextprotocol/clientCapabilities is required"
+  }
+}
+
+case unsupported version
+send {"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1900-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}
+expect UnsupportedProtocolVersionError
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "error": {
+    "code": -32022,
+    "message": "Unsupported protocol version",
+    "data": {"supported": ["2026-07-28"], "requested": "1900-01-01"}
+  }
+}
+
+case unknown method
+send {"jsonrpc":"2.0","id":7,"method":"ping"}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "error": {"code": -32601, "message": "Method not found: ping"}
+}
+
+case invalid log level
+send {"jsonrpc":"2.0","id":8,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"},"io.modelcontextprotocol/logLevel":"loud"}}}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "error": {"code": -32602, "message": "Invalid params: unknown log level"}
+}
+
+case parse error
+send {not json
+expect JSONRPCErrorResponse
+{"jsonrpc": "2.0", "error": {"code": -32700, "message": "<any>"}}
+
+case batch rejected
+send [{"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": {"name": "wire-test", "version": "1.0.0"}}}}]
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "error": {
+    "code": -32600,
+    "message": "Invalid Request: batch requests are not supported"
+  }
+}
+
+case null id rejected
+send {"jsonrpc":"2.0","id":null,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}}}}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "error": {
+    "code": -32600,
+    "message": "Invalid Request: id must be a string or an integer"
+  }
+}
+
+case wrong jsonrpc version
+send {"jsonrpc":"1.0","id":10,"method":"tools/list"}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be \"2.0\""}
+}
+
+case notifications get no reply
+send {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":999}}
+send {"jsonrpc":"2.0","method":"notifications/initialized"}
+send {"jsonrpc":"2.0","id":"after-notifications","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}}}}
+expect DiscoverResultResponse
+{
+  "jsonrpc": "2.0",
+  "id": "after-notifications",
+  "result": {
+    "supportedVersions": ["2026-07-28"],
+    "capabilities": {
+      "completions": {},
+      "logging": {},
+      "prompts": {},
+      "resources": {},
+      "tools": {}
+    },
+    "instructions": "Example server for libmcp.",
+    "ttlMs": 0,
+    "cacheScope": "private",
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case tools/list
+send {"jsonrpc":"2.0","id":20,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}}}}
+expect ListToolsResultResponse result:ListToolsResult
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "result": {
+    "tools": [
+      {
+        "name": "echo",
+        "description": "Echoes the given text",
+        "inputSchema": {
+          "type": "object",
+          "properties": {"text": {"type": "string"}},
+          "required": ["text"]
+        },
+        "annotations": {"readOnlyHint": true}
+      },
+      {
+        "name": "add",
+        "title": "Add two integers",
+        "inputSchema": {
+          "type": "object",
+          "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+          "required": ["a", "b"]
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {"sum": {"type": "integer"}},
+          "required": ["sum"]
+        }
+      },
+      {
+        "name": "book_flight",
+        "description": "Books a flight after asking the user to confirm",
+        "inputSchema": {"type": "object"}
+      },
+      {
+        "name": "slow",
+        "description": "Reports progress and log messages",
+        "inputSchema": {"type": "object"}
+      }
+    ],
+    "ttlMs": 0,
+    "cacheScope": "private",
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case tools/call text
+send {"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"echo","arguments":{"text":"héllo"}}}
+expect CallToolResultResponse result:CallToolResult
+{
+  "jsonrpc": "2.0",
+  "id": 21,
+  "result": {
+    "content": [{"type": "text", "text": "héllo"}],
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case tools/call structured
+send {"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"add","arguments":{"a":2,"b":40}}}
+expect CallToolResultResponse result:CallToolResult
+{
+  "jsonrpc": "2.0",
+  "id": 22,
+  "result": {
+    "content": [{"type": "text", "text": "{\"sum\":42}"}],
+    "structuredContent": {"sum": 42},
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case tools/call tool error
+send {"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"echo","arguments":{}}}
+expect CallToolResultResponse result:CallToolResult
+{
+  "jsonrpc": "2.0",
+  "id": 23,
+  "result": {
+    "content": [{"type": "text", "text": "missing string argument 'text'"}],
+    "isError": true,
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case tools/call unknown tool
+send {"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"nope"}}
+expect JSONRPCErrorResponse
+{"jsonrpc": "2.0", "id": 24, "error": {"code": -32602, "message": "Unknown tool: nope"}}
+
+case tools/call bad arguments
+send {"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"echo","arguments":[1]}}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 25,
+  "error": {
+    "code": -32602,
+    "message": "Invalid params for tools/call: 'arguments' must be an object"
+  }
+}
+
+case tools/call progress and logging
+send {"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"},"progressToken":"tok","io.modelcontextprotocol/logLevel":"info"},"name":"slow"}}
+expect ProgressNotification
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/progress",
+  "params": {
+    "progressToken": "tok",
+    "progress": 1.0,
+    "total": 3.0,
+    "message": "working"
+  }
+}
+expect LoggingMessageNotification
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/message",
+  "params": {"level": "info", "logger": "slow", "data": "step done"}
+}
+expect ProgressNotification
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/progress",
+  "params": {
+    "progressToken": "tok",
+    "progress": 2.0,
+    "total": 3.0,
+    "message": "working"
+  }
+}
+expect LoggingMessageNotification
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/message",
+  "params": {"level": "info", "logger": "slow", "data": "step done"}
+}
+expect ProgressNotification
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/progress",
+  "params": {
+    "progressToken": "tok",
+    "progress": 3.0,
+    "total": 3.0,
+    "message": "working"
+  }
+}
+expect LoggingMessageNotification
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/message",
+  "params": {"level": "info", "logger": "slow", "data": "step done"}
+}
+expect CallToolResultResponse
+{
+  "jsonrpc": "2.0",
+  "id": 26,
+  "result": {
+    "content": [{"type": "text", "text": "done"}],
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case no log level, no log messages
+send {"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"},"io.modelcontextprotocol/logLevel":"error"},"name":"slow"}}
+expect CallToolResultResponse
+{
+  "jsonrpc": "2.0",
+  "id": 27,
+  "result": {
+    "content": [{"type": "text", "text": "done"}],
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case mrtr: capability missing
+send {"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"book_flight"}}
+expect MissingRequiredClientCapabilityError
+{
+  "jsonrpc": "2.0",
+  "id": 30,
+  "error": {
+    "code": -32021,
+    "message": "Missing required client capability",
+    "data": {"requiredCapabilities": {"elicitation": {"form": {}}}}
+  }
+}
+
+case mrtr: input required
+send {"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{}},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"book_flight"}}
+expect CallToolResultResponse result:InputRequiredResult
+{
+  "jsonrpc": "2.0",
+  "id": 31,
+  "result": {
+    "resultType": "input_required",
+    "inputRequests": {
+      "confirm": {
+        "method": "elicitation/create",
+        "params": {
+          "mode": "form",
+          "message": "Book the flight?",
+          "requestedSchema": {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"]
+          }
+        }
+      }
+    },
+    "requestState": "<capture:state>",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case mrtr: retry completes
+send {"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{}},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"book_flight","inputResponses":{"confirm":{"action":"accept","content":{"ok":true}}},"requestState":"<ref:state>"}}
+expect CallToolResultResponse result:CallToolResult
+{
+  "jsonrpc": "2.0",
+  "id": 32,
+  "result": {
+    "content": [{"type": "text", "text": "Booked (quote:EUR 120)."}],
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case mrtr: state bound to params
+send {"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{}},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"book_flight","arguments":{"other":1},"inputResponses":{"confirm":{"action":"accept"}},"requestState":"<ref:state>"}}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 33,
+  "error": {"code": -32602, "message": "Invalid or expired requestState"}
+}
+
+case mrtr: tampered state
+send {"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{}},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"book_flight","inputResponses":{"confirm":{"action":"accept"}},"requestState":"AAAA"}}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 34,
+  "error": {"code": -32602, "message": "Invalid or expired requestState"}
+}
+
+case resources/list
+send {"jsonrpc":"2.0","id":40,"method":"resources/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}}}}
+expect ListResourcesResultResponse result:ListResourcesResult
+{
+  "jsonrpc": "2.0",
+  "id": 40,
+  "result": {
+    "resources": [
+      {"uri": "info://server", "name": "server-info", "mimeType": "text/plain"}
+    ],
+    "ttlMs": 0,
+    "cacheScope": "private",
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case resources/templates/list
+send {"jsonrpc":"2.0","id":41,"method":"resources/templates/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}}}}
+expect ListResourceTemplatesResultResponse result:ListResourceTemplatesResult
+{
+  "jsonrpc": "2.0",
+  "id": 41,
+  "result": {
+    "resourceTemplates": [
+      {"uriTemplate": "greeting://{name}", "name": "greeting", "mimeType": "text/plain"}
+    ],
+    "ttlMs": 0,
+    "cacheScope": "private",
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case resources/read static
+send {"jsonrpc":"2.0","id":42,"method":"resources/read","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"uri":"info://server"}}
+expect ReadResourceResultResponse result:ReadResourceResult
+{
+  "jsonrpc": "2.0",
+  "id": 42,
+  "result": {
+    "contents": [
+      {
+        "uri": "info://server",
+        "mimeType": "text/plain",
+        "text": "libmcp example server"
+      }
+    ],
+    "ttlMs": 0,
+    "cacheScope": "private",
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case resources/read template
+send {"jsonrpc":"2.0","id":43,"method":"resources/read","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"uri":"greeting://Ada%20Lovelace"}}
+expect ReadResourceResultResponse result:ReadResourceResult
+{
+  "jsonrpc": "2.0",
+  "id": 43,
+  "result": {
+    "contents": [
+      {
+        "uri": "greeting://Ada%20Lovelace",
+        "mimeType": "text/plain",
+        "text": "Hello, Ada Lovelace!"
+      }
+    ],
+    "ttlMs": 0,
+    "cacheScope": "private",
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case resources/read not found
+send {"jsonrpc":"2.0","id":44,"method":"resources/read","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"uri":"file:///nope"}}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 44,
+  "error": {
+    "code": -32602,
+    "message": "Resource not found",
+    "data": {"uri": "file:///nope"}
+  }
+}
+
+case prompts/list
+send {"jsonrpc":"2.0","id":50,"method":"prompts/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}}}}
+expect ListPromptsResultResponse result:ListPromptsResult
+{
+  "jsonrpc": "2.0",
+  "id": 50,
+  "result": {
+    "prompts": [
+      {
+        "name": "greet",
+        "description": "Greets someone",
+        "arguments": [
+          {
+            "name": "name",
+            "title": "Name",
+            "description": "Who to greet",
+            "required": true
+          }
+        ]
+      }
+    ],
+    "ttlMs": 0,
+    "cacheScope": "private",
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case prompts/get
+send {"jsonrpc":"2.0","id":51,"method":"prompts/get","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"greet","arguments":{"name":"Ada"}}}
+expect GetPromptResultResponse result:GetPromptResult
+{
+  "jsonrpc": "2.0",
+  "id": 51,
+  "result": {
+    "description": "A greeting prompt",
+    "messages": [
+      {
+        "role": "user",
+        "content": {"type": "text", "text": "Write a warm greeting for Ada."}
+      }
+    ],
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case prompts/get missing argument
+send {"jsonrpc":"2.0","id":52,"method":"prompts/get","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"greet"}}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 52,
+  "error": {"code": -32602, "message": "Missing required argument: name"}
+}
+
+case prompts/get unknown
+send {"jsonrpc":"2.0","id":53,"method":"prompts/get","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"nope"}}
+expect JSONRPCErrorResponse
+{
+  "jsonrpc": "2.0",
+  "id": 53,
+  "error": {"code": -32602, "message": "Unknown prompt: nope"}
+}
+
+case completion/complete
+send {"jsonrpc":"2.0","id":54,"method":"completion/complete","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"ref":{"type":"ref/prompt","name":"greet"},"argument":{"name":"name","value":"A"}}}
+expect CompleteResultResponse result:CompleteResult
+{
+  "jsonrpc": "2.0",
+  "id": 54,
+  "result": {
+    "completion": {"values": ["Ada", "Alan"]},
+    "resultType": "complete",
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "hello-stdio-server",
+        "version": "0.1.0"
+      }
+    }
+  }
+}
+
+case invalid cursor
+send {"jsonrpc":"2.0","id":55,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"cursor":"bogus"}}
+expect JSONRPCErrorResponse
+{"jsonrpc": "2.0", "id": 55, "error": {"code": -32602, "message": "Invalid cursor"}}
