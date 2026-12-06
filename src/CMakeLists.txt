@@ -133,7 +133,7 @@ if(MCP_BUILD_TESTS OR MCP_BUILD_FUZZERS)
 endif()
 
 # ---- Freestanding check: the portable core must build with -ffreestanding ----
-if(MCP_IS_GNU_LIKE)
+if(MCP_IS_GNU_LIKE AND NOT MSVC) # clang-cl does not take -ffreestanding
   add_library(mcp_freestanding_check OBJECT ${MCP_CORE_SOURCES})
   target_include_directories(mcp_freestanding_check PRIVATE
     "${PROJECT_SOURCE_DIR}/include"

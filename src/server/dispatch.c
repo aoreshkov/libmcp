@@ -674,7 +674,7 @@ static bool check_name_header(const exchange *ex, const mcp_inbound *in, mcp__me
         mismatch(ex, "missing Mcp-Name header");
         return false;
     }
-    mcp_str value;
+    mcp_str value = {NULL, 0};
     char *owned = NULL;
     mcp_status st = n == 1 ? header_decode(ex->srv->alloc, raw, &value, &owned) : MCP_ERR_PARSE;
     bool ok = st == MCP_OK && mcp_str_eq(value, body);
@@ -776,7 +776,7 @@ static bool check_param_headers(const exchange *ex, const mcp_inbound *in, const
                       hp->header);
             return false;
         }
-        mcp_str value;
+        mcp_str value = {NULL, 0};
         char *owned = NULL;
         mcp_status st = n == 1 ? header_decode(ex->srv->alloc, raw, &value, &owned) : MCP_ERR_PARSE;
         bool ok = st == MCP_OK && header_matches_value(value, v);

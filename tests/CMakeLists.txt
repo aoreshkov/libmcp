@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
+# macOS hides BSD names (INADDR_LOOPBACK, CLOCK_UPTIME_RAW in utest.h) under _POSIX_C_SOURCE.
+if(APPLE)
+  add_compile_definitions(_DARWIN_C_SOURCE)
+endif()
+
 # ---- Generated list of the official schema examples (test corpus) ------------
 file(GLOB_RECURSE MCP_SPEC_EXAMPLE_FILES CONFIGURE_DEPENDS
   "${PROJECT_SOURCE_DIR}/spec/2026-07-28/examples/*.json")
