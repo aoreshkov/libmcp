@@ -12,6 +12,10 @@
 // NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 #  define _DEFAULT_SOURCE 1 /* posix_spawn_file_actions_addchdir_np */
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#  define _DARWIN_C_SOURCE /* posix_spawn_file_actions_addchdir_np, hidden by _POSIX_C_SOURCE */
+#endif
 
 #include <string.h>
 

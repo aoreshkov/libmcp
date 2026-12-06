@@ -1,10 +1,17 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "mcp/mcp.h"
 #include "test_alloc.h"
 #include "utest.h"
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#  define TEST_MAX_ALIGN _Alignof(double) /* MSVC's C mode has no max_align_t */
+#else
+#  define TEST_MAX_ALIGN _Alignof(max_align_t)
+#endif
 
 UTEST(status, every_code_has_a_name)
 {
@@ -62,7 +69,7 @@ UTEST(arena, alignment_strdup_and_reset)
     ASSERT_TRUE(q != NULL);
     ASSERT_EQ((uintptr_t)0, (uintptr_t)q % _Alignof(uint64_t));
     void *m = mcp_arena_alloc(a, 3, 0);
-    ASSERT_EQ((uintptr_t)0, (uintptr_t)m % _Alignof(max_align_t));
+    ASSERT_EQ((uintptr_t)0, (uintptr_t)m % TEST_MAX_ALIGN);
 
     mcp_str s = mcp_arena_strdup(a, MCP_STR("hello"));
     ASSERT_EQ((size_t)5, s.len);

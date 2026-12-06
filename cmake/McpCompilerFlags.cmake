@@ -40,6 +40,11 @@ endif()
 
 function(mcp_target_warnings target)
   target_compile_options(${target} PRIVATE ${MCP_WARNING_FLAGS})
+  if(MSVC)
+    # Standard C functions the Microsoft CRT marks deprecated (getenv, strncpy, ...) are
+    # used on purpose; /sdl would turn those C4996 warnings into errors.
+    target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
+  endif()
 endfunction()
 
 # ---- Sanitizers, coverage, fuzzing (global so tests and deps match) -----------

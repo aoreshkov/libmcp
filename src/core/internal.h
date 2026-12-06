@@ -29,6 +29,13 @@
 #  define MCP__UNLIKELY(x) (x)
 #endif
 
+/* MSVC's C mode has no max_align_t; double has its strictest fundamental alignment. */
+#if defined(_MSC_VER) && !defined(__clang__)
+typedef double mcp__max_align_t;
+#else
+typedef max_align_t mcp__max_align_t;
+#endif
+
 #define MCP__ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 /* Internal invariant check. Traps in debug builds; compiled out with NDEBUG. */

@@ -49,8 +49,8 @@ if(MCP_IS_GNU_LIKE)
   target_compile_options(mcp_unit_tests PRIVATE -Wno-sign-conversion -Wno-conversion
     -Wno-double-promotion -Wno-float-equal -Wno-missing-prototypes -Wno-format-nonliteral)
 endif()
-if(MSVC)
-  target_compile_definitions(mcp_unit_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+  target_compile_options(mcp_unit_tests PRIVATE /experimental:c11atomics) # <stdatomic.h>
 endif()
 add_test(NAME unit COMMAND mcp_unit_tests)
 
@@ -97,9 +97,6 @@ target_include_directories(mcp_test_schema PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(mcp_test_schema PUBLIC mcp_test_yyjson)
 if(MCP_LIBM)
   target_link_libraries(mcp_test_schema PUBLIC ${MCP_LIBM})
-endif()
-if(MSVC)
-  target_compile_definitions(mcp_test_schema PUBLIC _CRT_SECURE_NO_WARNINGS)
 endif()
 mcp_target_warnings(mcp_test_schema)
 

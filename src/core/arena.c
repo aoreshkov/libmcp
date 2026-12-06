@@ -9,7 +9,7 @@ typedef struct arena_block {
     struct arena_block *next;
     size_t size; /* total bytes obtained from the allocator, header included */
     size_t used; /* payload bytes consumed */
-    alignas(max_align_t) unsigned char data[];
+    alignas(mcp__max_align_t) unsigned char data[];
 } arena_block;
 
 struct mcp_arena {
@@ -96,9 +96,9 @@ void *mcp_arena_alloc(mcp_arena *arena, size_t size, size_t align)
         return NULL;
     }
     if (align == 0) {
-        align = alignof(max_align_t);
+        align = alignof(mcp__max_align_t);
     }
-    if ((align & (align - 1)) != 0 || align > alignof(max_align_t)) {
+    if ((align & (align - 1)) != 0 || align > alignof(mcp__max_align_t)) {
         return NULL; /* not a power of two, or stricter than blocks guarantee */
     }
 
