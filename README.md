@@ -58,7 +58,7 @@ ctest --preset dev
 ```
 
 Other presets: `release`, `shared`, `asan` (ASan+UBSan), `tsan`, `msan`, `fuzz` (Clang libFuzzer),
-`coverage`, `msvc`.
+`coverage`, `msvc` (from a Visual Studio Developer Command Prompt).
 
 ### Using the library
 

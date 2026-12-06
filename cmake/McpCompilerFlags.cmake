@@ -90,6 +90,10 @@ if(MCP_ENABLE_HARDENING)
         "$<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE>"
         "$<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3>")
     endif()
+    # -Werror: Apple clang accepts some flags it ignores (-fstack-clash-protection on arm64)
+    # with only an "unused argument" warning, which CMake does not treat as a failure.
+    set(_mcp_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
+    string(APPEND CMAKE_REQUIRED_FLAGS " -Werror")
     foreach(flag -fstack-protector-strong -fstack-clash-protection -ftrivial-auto-var-init=zero
                  -fcf-protection=full -mbranch-protection=standard -fno-delete-null-pointer-checks
                  -fno-strict-overflow -fno-strict-aliasing)
@@ -99,6 +103,7 @@ if(MCP_ENABLE_HARDENING)
         list(APPEND MCP_HARDENING_COMPILE ${flag})
       endif()
     endforeach()
+    set(CMAKE_REQUIRED_FLAGS "${_mcp_saved_required_flags}")
     if(NOT APPLE AND NOT WIN32)
       foreach(flag -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
         string(MAKE_C_IDENTIFIER "MCP_HAS${flag}" _var)

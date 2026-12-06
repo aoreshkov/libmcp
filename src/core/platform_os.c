@@ -11,8 +11,10 @@
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
-#  include <bcrypt.h>
 #  include <windows.h>
+
+// bcrypt.h needs the types from windows.h.
+#  include <bcrypt.h>
 #  if defined(_MSC_VER)
 #    pragma comment(lib, "bcrypt")
 #  endif

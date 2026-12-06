@@ -36,8 +36,8 @@
     { "name": "coverage", "displayName": "Coverage", "inherits": "base",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "MCP_ENABLE_COVERAGE": "ON",
         "MCP_BUILD_FUZZERS": "ON" } },
-    { "name": "msvc", "displayName": "MSVC (Visual Studio)", "inherits": "base",
-      "generator": "Visual Studio 17 2022",
+    { "name": "msvc", "displayName": "MSVC (from a Developer Command Prompt)", "inherits": "release",
+      "cacheVariables": { "CMAKE_C_COMPILER": "cl", "CMAKE_CXX_COMPILER": "cl" },
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" } }
   ],
   "buildPresets": [
@@ -49,7 +49,7 @@
     { "name": "msan", "configurePreset": "msan" },
     { "name": "fuzz", "configurePreset": "fuzz" },
     { "name": "coverage", "configurePreset": "coverage" },
-    { "name": "msvc", "configurePreset": "msvc", "configuration": "RelWithDebInfo" }
+    { "name": "msvc", "configurePreset": "msvc" }
   ],
   "testPresets": [
     { "name": "base", "hidden": true, "output": { "outputOnFailure": true },
@@ -62,6 +62,6 @@
     { "name": "msan", "inherits": "base", "configurePreset": "msan" },
     { "name": "fuzz", "inherits": "base", "configurePreset": "fuzz" },
     { "name": "coverage", "inherits": "base", "configurePreset": "coverage" },
-    { "name": "msvc", "inherits": "base", "configurePreset": "msvc", "configuration": "RelWithDebInfo" }
+    { "name": "msvc", "inherits": "base", "configurePreset": "msvc" }
   ]
 }

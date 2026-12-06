@@ -15,12 +15,16 @@
 
 #include "mcp/core.h"
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) && !defined(__CYGWIN__)
 #  define MCP__HIDDEN __attribute__((visibility("hidden")))
+#else
+#  define MCP__HIDDEN /* PE/COFF: symbols are not exported without dllexport */
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
 #  define MCP__LIKELY(x) __builtin_expect(!!(x), 1)
 #  define MCP__UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
-#  define MCP__HIDDEN
 #  define MCP__LIKELY(x) (x)
 #  define MCP__UNLIKELY(x) (x)
 #endif
