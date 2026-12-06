@@ -1,8 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * stdio client transport: launches the server with posix_spawn and exchanges
- * newline-delimited JSON-RPC messages over its stdin and stdout. Writes are
- * buffered and non-blocking so a chatty server can never deadlock the client.
+ * stdio client transport: launches the server and exchanges newline-delimited
+ * JSON-RPC messages over its stdin and stdout. Writes are buffered and
+ * non-blocking so a chatty server can never deadlock the client.
+ *
+ * POSIX: posix_spawnp, non-blocking pipes and poll().
+ * Windows: CreateProcessW in a Job Object, overlapped named pipes on our side
+ * (ordinary synchronous handles on the server's side) and
+ * WaitForMultipleObjects().
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 // NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
@@ -17,24 +22,16 @@
 #  define _DARWIN_C_SOURCE /* posix_spawn_file_actions_addchdir_np, hidden by _POSIX_C_SOURCE */
 #endif
 
+#include <limits.h>
 #include <string.h>
 
-#include "buf.h"
-#include "internal.h"
-#include "mcp/stdio.h"
-
 #if defined(_WIN32)
-
-mcp_status mcp_stdio_client_transport_create(const mcp_stdio_client_options *options,
-                                             mcp_client_transport *out)
-{
-    (void)options;
-    (void)out;
-    return MCP_ERR_UNSUPPORTED;
-}
-
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <wchar.h>
+#  include <windows.h>
 #else
-
 #  include <errno.h>
 #  include <fcntl.h>
 #  include <poll.h>
@@ -45,7 +42,14 @@ mcp_status mcp_stdio_client_transport_create(const mcp_stdio_client_options *opt
 #  include <sys/wait.h>
 #  include <time.h>
 #  include <unistd.h>
+#endif
 
+#include "buf.h"
+#include "internal.h"
+#include "mcp/stdio.h"
+#include "platform.h"
+
+#if !defined(_WIN32)
 #  if defined(__APPLE__)
 #    include <crt_externs.h>
 #    define MCP__ENVIRON (*_NSGetEnviron())
@@ -58,20 +62,751 @@ extern char **environ;
       defined(__APPLE__)
 #    define MCP__HAVE_SPAWN_CHDIR 1
 #  endif
+#endif
 
 typedef struct stdio_tr {
     const mcp_allocator *alloc;
     mcp_client *client;
-    pid_t pid; /* 0: no child (descriptor mode) */
-    int rfd;   /* the server's stdout */
-    int wfd;   /* the server's stdin; -1 once closed */
     mcp__buf in;
-    mcp__buf out;
+    mcp__buf out; /* queued bytes not yet handed to the pipe */
     size_t max_line;
     bool skipping; /* dropping the rest of an overlong line */
     bool eof;
     uint32_t shutdown_ms;
+#if defined(_WIN32)
+    HANDLE proc;  /* NULL: none */
+    HANDLE job;   /* NULL: the server could not be placed in a job */
+    HANDLE rpipe; /* our end of the server's stdout */
+    HANDLE wpipe; /* our end of the server's stdin; NULL once closed */
+    HANDLE rev;
+    HANDLE wev;
+    OVERLAPPED rov;
+    OVERLAPPED wov;
+    bool reading; /* a ReadFile into chunk is in flight */
+    bool writing; /* a WriteFile from wr is in flight */
+    mcp__buf wr;  /* the bytes of the write in flight; out keeps growing meanwhile */
+    char chunk[65536];
+#else
+    pid_t pid; /* 0: no child (descriptor mode) */
+    int rfd;   /* the server's stdout */
+    int wfd;   /* the server's stdin; -1 once closed */
+#endif
 } stdio_tr;
+
+static void t_attach(void *ctx, mcp_client *client)
+{
+    ((stdio_tr *)ctx)->client = client;
+}
+
+/* Delivers every complete line, removing each before it is delivered. */
+static mcp_status deliver_lines(stdio_tr *t)
+{
+    for (;;) {
+        char *nl = t->in.len != 0 ? memchr(t->in.data, '\n', t->in.len) : NULL;
+        if (nl == NULL) {
+            if (t->in.len > t->max_line) {
+                mcp__buf_clear(&t->in); /* an overlong line: drop it */
+                t->skipping = true;
+            }
+            return MCP_OK;
+        }
+        size_t len = (size_t)(nl - t->in.data);
+        if (t->skipping) {
+            mcp__buf_consume(&t->in, len + 1);
+            t->skipping = false;
+            continue;
+        }
+        size_t body = len;
+        if (body != 0 && t->in.data[body - 1] == '\r') {
+            body--;
+        }
+        char *line = NULL;
+        if (body != 0 && body <= t->max_line) {
+            line = mcp__malloc(t->alloc, body);
+            if (line == NULL) {
+                return MCP_ERR_NO_MEMORY;
+            }
+            memcpy(line, t->in.data, body);
+        }
+        mcp__buf_consume(&t->in, len + 1);
+        if (line != NULL) {
+            mcp_status st = mcp_client_deliver(t->client, 0, (mcp_str){line, body});
+            mcp__free(t->alloc, line);
+            MCP__TRY(st);
+        }
+    }
+}
+
+#if defined(_WIN32)
+
+/* ------------------------------------------------------------------------- */
+/* Windows                                                                   */
+/* ------------------------------------------------------------------------- */
+
+enum { MAX_WRITE = 1 << 20, MAX_CMDLINE = 32767 };
+
+static bool writable(const stdio_tr *t)
+{
+    return t->wpipe != NULL;
+}
+
+/*
+ * Completes the write in flight if it is done and starts the next one, until
+ * a write is pending or nothing is left.
+ */
+static mcp_status flush_out(stdio_tr *t)
+{
+    for (;;) {
+        if (t->writing) {
+            DWORD n = 0;
+            if (!GetOverlappedResult(t->wpipe, &t->wov, &n, FALSE)) {
+                if (GetLastError() == ERROR_IO_INCOMPLETE) {
+                    return MCP_OK;
+                }
+                t->writing = false;
+                mcp__buf_clear(&t->wr);
+                return MCP_ERR_IO;
+            }
+            t->writing = false;
+            mcp__buf_consume(&t->wr, n < t->wr.len ? (size_t)n : t->wr.len);
+        }
+        if (t->wr.len == 0) {
+            if (t->out.len == 0) {
+                return MCP_OK;
+            }
+            mcp__buf tmp = t->wr; /* the queue becomes the write; the old write buffer the queue */
+            t->wr = t->out;
+            t->out = tmp;
+        }
+        if (t->wpipe == NULL) {
+            return MCP_ERR_IO;
+        }
+        memset(&t->wov, 0, sizeof t->wov);
+        t->wov.hEvent = t->wev;
+        DWORD len = t->wr.len > (size_t)MAX_WRITE ? (DWORD)MAX_WRITE : (DWORD)t->wr.len;
+        if (!WriteFile(t->wpipe, t->wr.data, len, NULL, &t->wov) &&
+            GetLastError() != ERROR_IO_PENDING) {
+            mcp__buf_clear(&t->wr);
+            return MCP_ERR_IO;
+        }
+        t->writing = true;
+    }
+}
+
+/*
+ * Delivers what completed reads brought and keeps one read in flight. Sets
+ * *got when bytes arrived.
+ */
+static mcp_status pump_read(stdio_tr *t, bool *got)
+{
+    for (;;) {
+        if (t->reading) {
+            DWORD n = 0;
+            if (!GetOverlappedResult(t->rpipe, &t->rov, &n, FALSE)) {
+                if (GetLastError() == ERROR_IO_INCOMPLETE) {
+                    return MCP_OK;
+                }
+                t->reading = false; /* ERROR_BROKEN_PIPE: the server closed its stdout */
+                t->eof = true;
+                return MCP_ERR_IO;
+            }
+            t->reading = false;
+            if (n != 0) {
+                *got = true;
+                MCP__TRY(mcp__buf_append(&t->in, t->chunk, n));
+                MCP__TRY(deliver_lines(t));
+            }
+        }
+        memset(&t->rov, 0, sizeof t->rov);
+        t->rov.hEvent = t->rev;
+        if (!ReadFile(t->rpipe, t->chunk, (DWORD)sizeof t->chunk, NULL, &t->rov) &&
+            GetLastError() != ERROR_IO_PENDING) {
+            t->eof = true;
+            return MCP_ERR_IO;
+        }
+        t->reading = true;
+    }
+}
+
+static mcp_status t_poll(void *ctx, int timeout_ms)
+{
+    stdio_tr *t = ctx;
+    if (t->eof) {
+        return MCP_ERR_IO;
+    }
+    MCP__TRY(flush_out(t));
+    bool got = false;
+    MCP__TRY(pump_read(t, &got));
+    if (got) {
+        return MCP_OK; /* delivered something: let the caller look before waiting */
+    }
+    HANDLE ev[2];
+    DWORD n = 0;
+    ev[n++] = t->rev;
+    if (t->writing) {
+        ev[n++] = t->wev;
+    }
+    DWORD r = WaitForMultipleObjects(n, ev, FALSE, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    if (r == WAIT_FAILED) {
+        return MCP_ERR_IO;
+    }
+    MCP__TRY(flush_out(t));
+    return pump_read(t, &got);
+}
+
+/* Cancels the operation in flight on h, if any, and waits until it is over. */
+static void cancel_io(HANDLE h, OVERLAPPED *ov, bool *pending)
+{
+    if (*pending) {
+        DWORD n = 0;
+        (void)CancelIoEx(h, ov);
+        (void)GetOverlappedResult(h, ov, &n, TRUE);
+        *pending = false;
+    }
+}
+
+static void close_handle(HANDLE *h)
+{
+    if (*h != NULL && *h != INVALID_HANDLE_VALUE) {
+        CloseHandle(*h);
+    }
+    *h = NULL;
+}
+
+/* Releases everything; the process must already be gone or never started. */
+static void release(stdio_tr *t)
+{
+    cancel_io(t->wpipe, &t->wov, &t->writing);
+    cancel_io(t->rpipe, &t->rov, &t->reading);
+    close_handle(&t->wpipe);
+    close_handle(&t->rpipe);
+    close_handle(&t->proc);
+    close_handle(&t->job); /* KILL_ON_JOB_CLOSE: also ends what the server left running */
+    close_handle(&t->wev);
+    close_handle(&t->rev);
+    mcp__buf_dispose(&t->in);
+    mcp__buf_dispose(&t->out);
+    mcp__buf_dispose(&t->wr);
+}
+
+static void t_destroy(void *ctx)
+{
+    stdio_tr *t = ctx;
+    /* Give queued messages (such as cancellations) a brief chance to leave. */
+    uint64_t end = mcp__os_mono_ms() + 100;
+    while (flush_out(t) == MCP_OK && t->writing) {
+        uint64_t now = mcp__os_mono_ms();
+        if (now >= end) {
+            break;
+        }
+        (void)WaitForSingleObject(t->wev, (DWORD)(end - now));
+    }
+    cancel_io(t->wpipe, &t->wov, &t->writing);
+    close_handle(&t->wpipe); /* EOF on the server's stdin: the polite request to exit */
+    /* Windows has no SIGTERM to send console servers: after one wait, terminate. */
+    if (t->proc != NULL && WaitForSingleObject(t->proc, t->shutdown_ms) != WAIT_OBJECT_0) {
+        if (t->job == NULL || !TerminateJobObject(t->job, 1)) {
+            (void)TerminateProcess(t->proc, 1);
+        }
+        (void)WaitForSingleObject(t->proc, INFINITE);
+    }
+    release(t);
+    mcp__free(t->alloc, t);
+}
+
+/* ---- Launching ----------------------------------------------------------- */
+
+/* UTF-8 (n bytes, which may include NULs) to a NUL-terminated UTF-16 copy. */
+static mcp_status to_wide(const mcp_allocator *a, const char *s, size_t n, wchar_t **out)
+{
+    *out = NULL;
+    if (n > (size_t)INT_MAX) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    int len = 0;
+    if (n != 0) {
+        len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, (int)n, NULL, 0);
+        if (len <= 0) {
+            return MCP_ERR_INVALID_ARGUMENT;
+        }
+    }
+    wchar_t *w = mcp__malloc(a, ((size_t)len + 1) * sizeof *w);
+    if (w == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    if (len != 0 && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, (int)n, w, len) != len) {
+        mcp__free(a, w);
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    w[len] = L'\0';
+    *out = w;
+    return MCP_OK;
+}
+
+/*
+ * Appends one argument quoted for the Microsoft C runtime's parser (also
+ * CommandLineToArgvW): backslashes are literal unless they precede a quote.
+ */
+static mcp_status quote_arg(mcp__buf *b, const char *arg)
+{
+    if (arg[0] != '\0' && strpbrk(arg, " \t\n\v\"") == NULL) {
+        return mcp__buf_append(b, arg, strlen(arg));
+    }
+    MCP__TRY(mcp__buf_append_byte(b, '"'));
+    for (const char *p = arg;; p++) {
+        size_t slashes = 0;
+        while (*p == '\\') {
+            slashes++;
+            p++;
+        }
+        size_t emit = *p == '\0' ? slashes * 2 : *p == '"' ? slashes * 2 + 1 : slashes;
+        for (size_t i = 0; i < emit; i++) {
+            MCP__TRY(mcp__buf_append_byte(b, '\\'));
+        }
+        if (*p == '\0') {
+            break;
+        }
+        MCP__TRY(mcp__buf_append_byte(b, *p));
+    }
+    return mcp__buf_append_byte(b, '"');
+}
+
+/*
+ * The command line: argv[0] in plain quotes (the runtime does not unescape
+ * the program name, and file names cannot contain quotes), then each
+ * argument quoted as needed.
+ */
+static mcp_status build_cmdline(const mcp_allocator *a, const char *const *argv, wchar_t **out)
+{
+    *out = NULL;
+    if (strchr(argv[0], '"') != NULL) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    mcp__buf b;
+    mcp__buf_init(&b, a, (size_t)MAX_CMDLINE * 4);
+    mcp_status st = mcp__buf_append_byte(&b, '"');
+    st = st != MCP_OK ? st : mcp__buf_append(&b, argv[0], strlen(argv[0]));
+    st = st != MCP_OK ? st : mcp__buf_append_byte(&b, '"');
+    for (size_t i = 1; st == MCP_OK && argv[i] != NULL; i++) {
+        st = mcp__buf_append_byte(&b, ' ');
+        st = st != MCP_OK ? st : quote_arg(&b, argv[i]);
+    }
+    if (st == MCP_OK) {
+        st = to_wide(a, b.data, b.len, out);
+    }
+    mcp__buf_dispose(&b);
+    if (st == MCP_ERR_LIMIT_EXCEEDED) {
+        st = MCP_ERR_INVALID_ARGUMENT; /* longer than Windows allows */
+    }
+    if (st == MCP_OK && wcslen(*out) >= (size_t)MAX_CMDLINE) {
+        mcp__free(a, *out);
+        *out = NULL;
+        st = MCP_ERR_INVALID_ARGUMENT;
+    }
+    return st;
+}
+
+/* "k=v\0k=v\0\0" in UTF-16, for CREATE_UNICODE_ENVIRONMENT. */
+static mcp_status build_env(const mcp_allocator *a, const char *const *envp, wchar_t **out)
+{
+    *out = NULL;
+    mcp__buf b;
+    mcp__buf_init(&b, a, 0);
+    mcp_status st = MCP_OK;
+    for (size_t i = 0; st == MCP_OK && envp[i] != NULL; i++) {
+        if (envp[i][0] == '\0') {
+            continue; /* an empty string would end the block early */
+        }
+        st = mcp__buf_append(&b, envp[i], strlen(envp[i]) + 1);
+    }
+    st = st != MCP_OK ? st : mcp__buf_append_byte(&b, '\0');
+    if (st == MCP_OK && b.len == 1) {
+        st = mcp__buf_append_byte(&b, '\0'); /* an empty block still needs two NULs */
+    }
+    if (st == MCP_OK) {
+        st = to_wide(a, b.data, b.len, out);
+    }
+    mcp__buf_dispose(&b);
+    return st;
+}
+
+static bool is_sep(wchar_t c)
+{
+    return c == L'\\' || c == L'/';
+}
+
+static const wchar_t *base_name(const wchar_t *path)
+{
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p != L'\0'; p++) {
+        if (is_sep(*p) || *p == L':') {
+            base = p + 1;
+        }
+    }
+    return base;
+}
+
+static const wchar_t *extension(const wchar_t *path)
+{
+    const wchar_t *dot = wcsrchr(base_name(path), L'.');
+    return dot != NULL ? dot : L"";
+}
+
+/* ASCII case-insensitive comparison with a lowercase literal. */
+static bool ext_is(const wchar_t *ext, const wchar_t *lower)
+{
+    for (; *lower != L'\0'; ext++, lower++) {
+        wchar_t c = *ext >= L'A' && *ext <= L'Z' ? (wchar_t)(*ext - L'A' + L'a') : *ext;
+        if (c != *lower) {
+            return false;
+        }
+    }
+    return *ext == L'\0';
+}
+
+static bool is_file(const wchar_t *path)
+{
+    DWORD attr = GetFileAttributesW(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+/* dir (dlen units, may be 0) + separator + name + ext, if that is a file. */
+static mcp_status try_path(const mcp_allocator *a, const wchar_t *dir, size_t dlen,
+                           const wchar_t *name, const wchar_t *ext, wchar_t **out)
+{
+    size_t nlen = wcslen(name);
+    size_t elen = wcslen(ext);
+    wchar_t *p = mcp__malloc(a, (dlen + 1 + nlen + elen + 1) * sizeof *p);
+    if (p == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    size_t k = 0;
+    if (dlen != 0) {
+        memcpy(p, dir, dlen * sizeof *p);
+        k = dlen;
+        if (!is_sep(dir[dlen - 1])) {
+            p[k++] = L'\\';
+        }
+    }
+    memcpy(p + k, name, nlen * sizeof *p);
+    k += nlen;
+    memcpy(p + k, ext, elen * sizeof *p);
+    k += elen;
+    p[k] = L'\0';
+    if (!is_file(p)) {
+        mcp__free(a, p);
+        return MCP_ERR_NOT_FOUND;
+    }
+    *out = p;
+    return MCP_OK;
+}
+
+/* Tries name, adding ".exe" first when it has no extension. */
+static mcp_status try_program(const mcp_allocator *a, const wchar_t *dir, size_t dlen,
+                              const wchar_t *name, wchar_t **out)
+{
+    if (extension(name)[0] == L'\0') {
+        mcp_status st = try_path(a, dir, dlen, name, L".exe", out);
+        if (st != MCP_ERR_NOT_FOUND) {
+            return st;
+        }
+    }
+    return try_path(a, dir, dlen, name, L"", out);
+}
+
+/*
+ * Finds the program the way posix_spawnp does: a name with a path is used as
+ * it is (relative to cwd when one is given), a bare name is looked up in the
+ * client's PATH. Unlike CreateProcess, the current directory is never
+ * searched.
+ */
+static mcp_status resolve_program(const mcp_allocator *a, const wchar_t *name, const wchar_t *cwd,
+                                  wchar_t **out)
+{
+    *out = NULL;
+    if (name[0] == L'\0') {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (wcspbrk(name, L"\\/:") != NULL) {
+        bool relative = !is_sep(name[0]) && name[1] != L':';
+        const wchar_t *dir = relative && cwd != NULL ? cwd : L"";
+        return try_program(a, dir, wcslen(dir), name, out);
+    }
+    DWORD need = GetEnvironmentVariableW(L"PATH", NULL, 0);
+    if (need == 0) {
+        return MCP_ERR_NOT_FOUND;
+    }
+    wchar_t *path = mcp__malloc(a, (size_t)need * sizeof *path);
+    if (path == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    DWORD got = GetEnvironmentVariableW(L"PATH", path, need);
+    mcp_status st = MCP_ERR_NOT_FOUND;
+    if (got != 0 && got < need) {
+        for (wchar_t *p = path; st == MCP_ERR_NOT_FOUND && *p != L'\0';) {
+            wchar_t *semi = wcschr(p, L';');
+            size_t len = semi != NULL ? (size_t)(semi - p) : wcslen(p);
+            const wchar_t *dir = p;
+            size_t dlen = len;
+            if (dlen >= 2 && dir[0] == L'"' && dir[dlen - 1] == L'"') {
+                dir++;
+                dlen -= 2;
+            }
+            if (dlen != 0) {
+                st = try_program(a, dir, dlen, name, out);
+            }
+            p = semi != NULL ? semi + 1 : p + len;
+        }
+    }
+    mcp__free(a, path);
+    return st;
+}
+
+static void append_hex(wchar_t *buf, size_t *k, uint32_t v)
+{
+    static const wchar_t digits[] = L"0123456789abcdef";
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        buf[(*k)++] = digits[(v >> (unsigned)shift) & 0xFu];
+    }
+}
+
+/*
+ * A pipe whose server end (ours) is overlapped and whose client end (the
+ * child's) is an ordinary synchronous handle, made inheritable. The name is
+ * random and the first instance is ours, so no other process can claim it.
+ */
+static mcp_status make_pipe(bool inbound, HANDLE *ours, HANDLE *theirs)
+{
+    static volatile LONG counter;
+    uint32_t rnd[2];
+    MCP__TRY(mcp__os_random(rnd, sizeof rnd));
+    static const wchar_t prefix[] = L"\\\\.\\pipe\\libmcp-";
+    wchar_t name[sizeof prefix / sizeof prefix[0] + 4 * 9];
+    size_t k = sizeof prefix / sizeof prefix[0] - 1;
+    memcpy(name, prefix, k * sizeof name[0]);
+    append_hex(name, &k, (uint32_t)GetCurrentProcessId());
+    name[k++] = L'-';
+    append_hex(name, &k, (uint32_t)InterlockedIncrement(&counter));
+    name[k++] = L'-';
+    append_hex(name, &k, rnd[0]);
+    append_hex(name, &k, rnd[1]);
+    name[k] = L'\0';
+
+    DWORD open_mode = (inbound ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND) |
+                      FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
+    HANDLE s = CreateNamedPipeW(name, open_mode,
+                                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+                                    PIPE_REJECT_REMOTE_CLIENTS,
+                                1, 65536, 65536, 0, NULL);
+    if (s == INVALID_HANDLE_VALUE) {
+        return MCP_ERR_IO;
+    }
+    SECURITY_ATTRIBUTES sa = {(DWORD)sizeof sa, NULL, TRUE};
+    DWORD access =
+        inbound ? (GENERIC_WRITE | FILE_READ_ATTRIBUTES) : (GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+    HANDLE c = CreateFileW(name, access, 0, &sa, OPEN_EXISTING, 0, NULL);
+    if (c == INVALID_HANDLE_VALUE) {
+        CloseHandle(s);
+        return MCP_ERR_IO;
+    }
+    *ours = s;
+    *theirs = c;
+    return MCP_OK;
+}
+
+/* An inheritable handle for the server's stderr: ours, or NUL. */
+static HANDLE stderr_for_child(bool discard)
+{
+    if (!discard) {
+        HANDLE e = GetStdHandle(STD_ERROR_HANDLE);
+        HANDLE dup = NULL;
+        if (e != NULL && e != INVALID_HANDLE_VALUE &&
+            DuplicateHandle(GetCurrentProcess(), e, GetCurrentProcess(), &dup, 0, TRUE,
+                            DUPLICATE_SAME_ACCESS)) {
+            return dup;
+        }
+    }
+    SECURITY_ATTRIBUTES sa = {(DWORD)sizeof sa, NULL, TRUE};
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, 0, NULL);
+    return nul != INVALID_HANDLE_VALUE ? nul : NULL;
+}
+
+/* A job that kills its processes when its last handle closes; NULL if unavailable. */
+static HANDLE make_job(void)
+{
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job == NULL) {
+        return NULL;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+    memset(&li, 0, sizeof li);
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, (DWORD)sizeof li)) {
+        CloseHandle(job);
+        return NULL;
+    }
+    return job;
+}
+
+static mcp_status launch_error(DWORD e)
+{
+    switch (e) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_DIRECTORY:
+        return MCP_ERR_NOT_FOUND;
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY:
+        return MCP_ERR_NO_MEMORY;
+    default:
+        return MCP_ERR_IO;
+    }
+}
+
+/* Starts the process suspended, places it in the job, then lets it run. */
+static mcp_status create_process(stdio_tr *t, wchar_t *app, wchar_t *cmdline, wchar_t *env,
+                                 const wchar_t *cwd, HANDLE child_in, HANDLE child_out,
+                                 HANDLE child_err)
+{
+    /* Only these three handles reach the server, even if other threads spawn too. */
+    HANDLE inherit[3] = {child_in, child_out, child_err};
+    SIZE_T size = 0;
+    (void)InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    LPPROC_THREAD_ATTRIBUTE_LIST list = size != 0 ? mcp__malloc(t->alloc, size) : NULL;
+    if (list == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    if (!InitializeProcThreadAttributeList(list, 1, 0, &size)) {
+        mcp__free(t->alloc, list);
+        return MCP_ERR_IO;
+    }
+    mcp_status st = MCP_OK;
+    if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                   sizeof inherit, NULL, NULL)) {
+        st = MCP_ERR_IO;
+    }
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (st == MCP_OK) {
+        STARTUPINFOEXW si;
+        memset(&si, 0, sizeof si);
+        si.StartupInfo.cb = (DWORD)sizeof si;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = child_in;
+        si.StartupInfo.hStdOutput = child_out;
+        si.StartupInfo.hStdError = child_err;
+        si.lpAttributeList = list;
+        DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+        if (GetConsoleWindow() == NULL) {
+            flags |= CREATE_NO_WINDOW; /* no console of our own: do not pop one up for the server */
+        }
+        if (!CreateProcessW(app, cmdline, NULL, NULL, TRUE, flags, env, cwd, &si.StartupInfo,
+                            &pi)) {
+            st = launch_error(GetLastError());
+        }
+    }
+    DeleteProcThreadAttributeList(list);
+    mcp__free(t->alloc, list);
+    if (st != MCP_OK) {
+        return st;
+    }
+    t->job = make_job();
+    if (t->job != NULL && !AssignProcessToJobObject(t->job, pi.hProcess)) {
+        close_handle(&t->job); /* run without one; destroy falls back to TerminateProcess */
+    }
+    if (ResumeThread(pi.hThread) == (DWORD)-1) {
+        (void)TerminateProcess(pi.hProcess, 1);
+        (void)WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        close_handle(&t->job);
+        return MCP_ERR_IO;
+    }
+    CloseHandle(pi.hThread);
+    t->proc = pi.hProcess;
+    return MCP_OK;
+}
+
+static mcp_status spawn(stdio_tr *t, const mcp_stdio_client_options *o)
+{
+    const mcp_allocator *a = t->alloc;
+    wchar_t *wname = NULL;
+    wchar_t *wcwd = NULL;
+    wchar_t *app = NULL;
+    wchar_t *cmdline = NULL;
+    wchar_t *env = NULL;
+    HANDLE child_in = NULL;
+    HANDLE child_out = NULL;
+    HANDLE child_err = NULL;
+    mcp_status st = to_wide(a, o->argv[0], strlen(o->argv[0]), &wname);
+    if (st == MCP_OK && o->cwd != NULL) {
+        st = to_wide(a, o->cwd, strlen(o->cwd), &wcwd);
+    }
+    st = st != MCP_OK ? st : resolve_program(a, wname, wcwd, &app);
+    if (st == MCP_OK) {
+        /* cmd.exe would reparse a batch file's arguments: refuse rather than risk injection. */
+        const wchar_t *ext = extension(app);
+        if (ext_is(ext, L".bat") || ext_is(ext, L".cmd")) {
+            st = MCP_ERR_UNSUPPORTED;
+        }
+    }
+    st = st != MCP_OK ? st : build_cmdline(a, o->argv, &cmdline);
+    if (st == MCP_OK && o->envp != NULL) {
+        st = build_env(a, o->envp, &env);
+    }
+    if (st == MCP_OK) {
+        t->rev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        t->wev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (t->rev == NULL || t->wev == NULL) {
+            st = MCP_ERR_IO;
+        }
+    }
+    st = st != MCP_OK ? st : make_pipe(false, &t->wpipe, &child_in);
+    st = st != MCP_OK ? st : make_pipe(true, &t->rpipe, &child_out);
+    if (st == MCP_OK) {
+        child_err = stderr_for_child(o->discard_stderr);
+        if (child_err == NULL) {
+            st = MCP_ERR_IO;
+        }
+    }
+    if (st == MCP_OK) {
+        st = create_process(t, app, cmdline, env, wcwd, child_in, child_out, child_err);
+    }
+    close_handle(&child_in); /* the server holds its own copies now */
+    close_handle(&child_out);
+    close_handle(&child_err);
+    mcp__free(a, wname);
+    mcp__free(a, wcwd);
+    mcp__free(a, app);
+    mcp__free(a, cmdline);
+    mcp__free(a, env);
+    return st;
+}
+
+static mcp_status init_platform(stdio_tr *t, const mcp_stdio_client_options *o)
+{
+    mcp__buf_init(&t->wr, t->alloc, 0);
+    if (o->argv == NULL) {
+        return MCP_ERR_UNSUPPORTED; /* descriptor mode is POSIX only */
+    }
+    mcp_status st = spawn(t, o);
+    if (st != MCP_OK) {
+        release(t);
+    }
+    return st;
+}
+
+#else
+
+/* ------------------------------------------------------------------------- */
+/* POSIX                                                                     */
+/* ------------------------------------------------------------------------- */
+
+static bool writable(const stdio_tr *t)
+{
+    return t->wfd >= 0;
+}
 
 static uint64_t mono_ms(void)
 {
@@ -147,64 +882,6 @@ static mcp_status flush_out(stdio_tr *t)
         mcp__buf_consume(&t->out, (size_t)n);
     }
     return MCP_OK;
-}
-
-static void t_attach(void *ctx, mcp_client *client)
-{
-    ((stdio_tr *)ctx)->client = client;
-}
-
-static mcp_status t_send(void *ctx, const mcp_client_message *msg)
-{
-    stdio_tr *t = ctx;
-    if (t->wfd < 0 || t->eof) {
-        return MCP_ERR_IO;
-    }
-    if (memchr(msg->body.ptr, '\n', msg->body.len) != NULL) {
-        return MCP_ERR_INVALID_ARGUMENT; /* never happens: messages are compact */
-    }
-    MCP__TRY(mcp__buf_append(&t->out, msg->body.ptr, msg->body.len));
-    MCP__TRY(mcp__buf_append_byte(&t->out, '\n'));
-    return flush_out(t);
-}
-
-/* Delivers every complete line, removing each before it is delivered. */
-static mcp_status deliver_lines(stdio_tr *t)
-{
-    for (;;) {
-        char *nl = t->in.len != 0 ? memchr(t->in.data, '\n', t->in.len) : NULL;
-        if (nl == NULL) {
-            if (t->in.len > t->max_line) {
-                mcp__buf_clear(&t->in); /* an overlong line: drop it */
-                t->skipping = true;
-            }
-            return MCP_OK;
-        }
-        size_t len = (size_t)(nl - t->in.data);
-        if (t->skipping) {
-            mcp__buf_consume(&t->in, len + 1);
-            t->skipping = false;
-            continue;
-        }
-        size_t body = len;
-        if (body != 0 && t->in.data[body - 1] == '\r') {
-            body--;
-        }
-        char *line = NULL;
-        if (body != 0 && body <= t->max_line) {
-            line = mcp__malloc(t->alloc, body);
-            if (line == NULL) {
-                return MCP_ERR_NO_MEMORY;
-            }
-            memcpy(line, t->in.data, body);
-        }
-        mcp__buf_consume(&t->in, len + 1);
-        if (line != NULL) {
-            mcp_status st = mcp_client_deliver(t->client, 0, (mcp_str){line, body});
-            mcp__free(t->alloc, line);
-            MCP__TRY(st);
-        }
-    }
 }
 
 static mcp_status read_some(stdio_tr *t)
@@ -389,6 +1066,45 @@ static mcp_status spawn(stdio_tr *t, const mcp_stdio_client_options *o)
     return MCP_OK;
 }
 
+static mcp_status init_platform(stdio_tr *t, const mcp_stdio_client_options *o)
+{
+    t->rfd = -1;
+    t->wfd = -1;
+    mcp_status st;
+    if (o->argv != NULL) {
+        st = spawn(t, o);
+    } else {
+        t->rfd = o->read_fd;
+        t->wfd = o->write_fd;
+        st = set_flags(t->rfd, true) && set_flags(t->wfd, true) ? MCP_OK : MCP_ERR_IO;
+        if (st != MCP_OK) {
+            close(t->rfd);
+            close(t->wfd);
+        }
+    }
+    if (st != MCP_OK) {
+        mcp__buf_dispose(&t->in);
+        mcp__buf_dispose(&t->out);
+    }
+    return st;
+}
+
+#endif /* _WIN32 */
+
+static mcp_status t_send(void *ctx, const mcp_client_message *msg)
+{
+    stdio_tr *t = ctx;
+    if (!writable(t) || t->eof) {
+        return MCP_ERR_IO;
+    }
+    if (memchr(msg->body.ptr, '\n', msg->body.len) != NULL) {
+        return MCP_ERR_INVALID_ARGUMENT; /* never happens: messages are compact */
+    }
+    MCP__TRY(mcp__buf_append(&t->out, msg->body.ptr, msg->body.len));
+    MCP__TRY(mcp__buf_append_byte(&t->out, '\n'));
+    return flush_out(t);
+}
+
 mcp_status mcp_stdio_client_transport_create(const mcp_stdio_client_options *options,
                                              mcp_client_transport *out)
 {
@@ -406,27 +1122,12 @@ mcp_status mcp_stdio_client_transport_create(const mcp_stdio_client_options *opt
         return MCP_ERR_NO_MEMORY;
     }
     t->alloc = alloc;
-    t->rfd = -1;
-    t->wfd = -1;
     t->max_line = o.max_line_bytes != 0 ? o.max_line_bytes : (size_t)4 << 20;
     t->shutdown_ms = o.shutdown_timeout_ms != 0 ? o.shutdown_timeout_ms : 2000;
     mcp__buf_init(&t->in, alloc, 0);
     mcp__buf_init(&t->out, alloc, 0);
-    mcp_status st;
-    if (o.argv != NULL) {
-        st = spawn(t, &o);
-    } else {
-        t->rfd = o.read_fd;
-        t->wfd = o.write_fd;
-        st = set_flags(t->rfd, true) && set_flags(t->wfd, true) ? MCP_OK : MCP_ERR_IO;
-        if (st != MCP_OK) {
-            close(t->rfd);
-            close(t->wfd);
-        }
-    }
+    mcp_status st = init_platform(t, &o);
     if (st != MCP_OK) {
-        mcp__buf_dispose(&t->in);
-        mcp__buf_dispose(&t->out);
         mcp__free(alloc, t);
         return st;
     }
@@ -439,5 +1140,3 @@ mcp_status mcp_stdio_client_transport_create(const mcp_stdio_client_options *opt
     *out = tr;
     return MCP_OK;
 }
-
-#endif /* !_WIN32 */

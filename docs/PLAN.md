@@ -554,7 +554,13 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 
 ### Next (as of 2026-12-06)
 
-1. **Windows stdio client**: `CreateProcess`, overlapped pipes, and a Job Object for shutdown. CI can test it now.
+1. **Windows stdio client**: implemented 2026-12-07, pending Windows CI.
+   - `CreateProcessW` with an explicit handle list, started suspended and placed in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+   - Overlapped named pipes on the client's side, ordinary synchronous handles on the server's side, and `WaitForMultipleObjects` in `poll`.
+   - Arguments quoted for the Microsoft C runtime's parser. PATH lookup like `posix_spawnp`: `.exe` is tried first, and the current directory is not searched.
+   - Batch files are refused with `MCP_ERR_UNSUPPORTED`, because `cmd.exe` would parse their arguments again. Descriptor mode stays POSIX only.
+   - Shutdown: close stdin, wait, then terminate the job (there is no SIGTERM step).
+   - The tests no longer need `sh`. The test peer has modes for exiting after one line and for ignoring EOF. New tests cover argument quoting, `cwd`, `envp`, messages larger than a pipe buffer, a program missing from PATH, and on Windows the refusal of batch files and of descriptor mode.
 2. **`-32020` handling**: refresh the tool list and retry `tools/call` (spec SHOULD).
 3. **HTTP parser fuzzing**: about 20 of the 24 CPU-hours remain, to come from the nightly `fuzz` workflow. Check its first run.
 4. **P5 Authorization**: the next phase on the critical path.

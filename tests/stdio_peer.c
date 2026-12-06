@@ -1,8 +1,35 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* A small stdio server for the stdio client tests. */
+/*
+ * A small stdio server for the stdio client tests. The first argument picks a
+ * mode:
+ *   (none) or "serve"   serve tools; "args" returns the arguments after "serve"
+ *   "exit-after-line"   read one line, then exit
+ *   "stubborn"          ignore EOF on stdin (and SIGTERM) until killed
+ */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <direct.h>
+#  include <windows.h>
+#else
+#  include <unistd.h>
+#endif
+
 #include "mcp/mcp.h"
+
+static int g_argc;
+static char **g_argv;
 
 static mcp_status echo(mcp_call *call, void *user)
 {
@@ -50,7 +77,40 @@ static mcp_status finish(mcp_call *call, void *user)
     return mcp_call_add_text(call, cancelled ? MCP_STR("cancelled") : MCP_STR("not cancelled"));
 }
 
-int main(void)
+/* One text item per argument after "serve", as the C runtime parsed them. */
+static mcp_status args(mcp_call *call, void *user)
+{
+    (void)user;
+    mcp_status st = MCP_OK;
+    for (int i = 2; st == MCP_OK && i < g_argc; i++) {
+        st = mcp_call_add_text(call, mcp_str_from_cstr(g_argv[i]));
+    }
+    return st;
+}
+
+static mcp_status cwd(mcp_call *call, void *user)
+{
+    (void)user;
+    char buf[4096];
+#if defined(_WIN32)
+    const char *dir = _getcwd(buf, (int)sizeof buf);
+#else
+    const char *dir = getcwd(buf, sizeof buf);
+#endif
+    if (dir == NULL) {
+        return MCP_ERR_IO;
+    }
+    return mcp_call_add_text(call, mcp_str_from_cstr(buf));
+}
+
+static mcp_status env(mcp_call *call, void *user)
+{
+    (void)user;
+    const char *v = getenv("MCP_TEST_VAR"); // NOLINT(concurrency-mt-unsafe): single-threaded here
+    return mcp_call_add_text(call, mcp_str_from_cstr(v != NULL ? v : "(unset)"));
+}
+
+static int serve(void)
 {
     mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
     o.info.name = MCP_STR("stdio-peer");
@@ -62,7 +122,8 @@ int main(void)
     static const struct {
         const char *name;
         mcp_handler_fn fn;
-    } tools[] = {{"echo", echo}, {"confirm", confirm}, {"park", park}, {"finish", finish}};
+    } tools[] = {{"echo", echo}, {"confirm", confirm}, {"park", park}, {"finish", finish},
+                 {"args", args}, {"cwd", cwd},         {"env", env}};
     mcp_status st = MCP_OK;
     for (size_t i = 0; st == MCP_OK && i < sizeof tools / sizeof tools[0]; i++) {
         mcp_tool_def t = MCP_TOOL_DEF_INIT;
@@ -78,4 +139,28 @@ int main(void)
     }
     mcp_server_destroy(srv);
     return st == MCP_OK ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    g_argc = argc;
+    g_argv = argv;
+    const char *mode = argc > 1 ? argv[1] : "serve";
+    if (strcmp(mode, "exit-after-line") == 0) {
+        char line[256];
+        return fgets(line, (int)sizeof line, stdin) != NULL ? 0 : 1;
+    }
+    if (strcmp(mode, "stubborn") == 0) {
+#if defined(_WIN32)
+        for (;;) {
+            Sleep(1000);
+        }
+#else
+        (void)signal(SIGTERM, SIG_IGN);
+        for (;;) {
+            (void)sleep(1);
+        }
+#endif
+    }
+    return serve();
 }

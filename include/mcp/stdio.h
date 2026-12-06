@@ -48,8 +48,18 @@ MCP_NODISCARD MCP_API mcp_status mcp_stdio_serve(mcp_server *srv, const mcp_stdi
 typedef struct mcp_stdio_client_options {
     uint32_t struct_size;
     /**
-     * The server command: a NULL-terminated argument vector. argv[0] is
-     * looked up in PATH. NULL: use @ref read_fd and @ref write_fd instead.
+     * The server command: a NULL-terminated argument vector of UTF-8
+     * strings. A bare argv[0] is looked up in the client's PATH; one with a
+     * path is used as given (relative to @ref cwd when set). NULL: use
+     * @ref read_fd and @ref write_fd instead (POSIX).
+     *
+     * Windows: ".exe" is tried first when argv[0] has no extension, and the
+     * current directory is not searched. The arguments are quoted for the
+     * Microsoft C runtime's parser, which most programs use. Batch files
+     * (.bat, .cmd) are refused with #MCP_ERR_UNSUPPORTED, because cmd.exe
+     * would parse their arguments again; launch a wrapper such as
+     * `npx.cmd` through its interpreter (for example `node` with the
+     * script's path) instead.
      */
     const char *const *argv;
     const char *const *envp; /**< NULL-terminated environment. NULL: inherit. */
@@ -58,6 +68,8 @@ typedef struct mcp_stdio_client_options {
     /**
      * On destroy: time to wait for the server to exit after its stdin is
      * closed, then again after SIGTERM, before SIGKILL. 0: 2000 ms.
+     * Windows has no SIGTERM: after the first wait the server's Job Object
+     * is terminated.
      */
     uint32_t shutdown_timeout_ms;
     size_t max_line_bytes; /**< Longest accepted line. 0: 4 MiB; longer lines are dropped. */
@@ -73,7 +85,16 @@ typedef struct mcp_stdio_client_options {
  * Launches the server and returns a transport for mcp_client_create(). The
  * client sends newline-delimited messages on the server's stdin and reads
  * its stdout. Destroying the client closes stdin, waits, then terminates the
- * server. POSIX only for now: #MCP_ERR_UNSUPPORTED on Windows.
+ * server.
+ *
+ * On Windows the server runs in a Job Object, where the system allows one,
+ * that is killed when the client is destroyed or exits, so processes the
+ * server started end with it. Descriptor mode is not available there
+ * (#MCP_ERR_UNSUPPORTED).
+ *
+ * Returns #MCP_ERR_NOT_FOUND if the program or the working directory does
+ * not exist. POSIX may instead report a missing program when the first
+ * request fails with #MCP_ERR_IO.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_stdio_client_transport_create(
     const mcp_stdio_client_options *options, mcp_client_transport *out);
