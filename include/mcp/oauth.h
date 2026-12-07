@@ -50,6 +50,10 @@
  * An ::mcp_oauth_client is not thread-safe. It may serve several transports
  * of one thread; their servers are told apart by URL. Tokens and client
  * secrets are wiped from memory when they are freed.
+ *
+ * For a native application, ::mcp_oauth_loopback provides the redirect URI
+ * and the `authorize` callback: it listens at `127.0.0.1` (RFC 8252 §7.3),
+ * opens the system browser and captures the redirect. It needs no libcurl.
  */
 #ifndef MCP_OAUTH_H
 #define MCP_OAUTH_H
@@ -205,6 +209,107 @@ MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *c
  */
 MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_set_registration(
     mcp_oauth_client *client, const mcp_oauth_credentials *registration);
+
+/* ---- Loopback redirect helper (RFC 8252) ------------------------------------------------- */
+
+/**
+ * Receives the authorization response of a native application at a loopback
+ * redirect URI, `http://127.0.0.1:<port><path>`. Available in every build.
+ *
+ * @code
+ * mcp_oauth_loopback *lb = NULL;
+ * mcp_status st = mcp_oauth_loopback_create(NULL, &lb);    // a free port, "/callback"
+ * mcp_oauth_client_options o = MCP_OAUTH_CLIENT_OPTIONS_INIT;
+ * o.redirect_uri = mcp_oauth_loopback_redirect_uri(lb);
+ * o.authorize = mcp_oauth_loopback_authorize;
+ * o.user = lb;
+ * @endcode
+ *
+ * It listens from mcp_oauth_loopback_create() until
+ * mcp_oauth_loopback_destroy(), so the redirect URI stays the same for every
+ * authorization of the OAuth client. Only mcp_oauth_loopback_cancel() may be
+ * called from another thread.
+ */
+typedef struct mcp_oauth_loopback mcp_oauth_loopback;
+
+typedef struct mcp_oauth_loopback_options {
+    uint32_t struct_size;
+    /**
+     * The port to listen on. 0: one the system chooses. Authorization servers
+     * must accept any port in a loopback redirect URI (RFC 8252 §7.3); give a
+     * fixed one only for a server that does not.
+     */
+    uint16_t port;
+    /** The redirect URI's path: `/`, then letters, digits, `-._~` and `/`. NULL: "/callback". */
+    const char *path;
+    /** How long mcp_oauth_loopback_authorize() waits for the redirect. 0: 5 minutes. */
+    uint32_t timeout_ms;
+    /**
+     * Shows the authorization URL to the user, for example by opening a
+     * browser or printing it. Returns #MCP_OK once it is shown; another status
+     * ends the authorization with that status. NULL: mcp_oauth_open_browser().
+     */
+    mcp_status (*open_url)(void *user, const char *url);
+    void *user; /**< Passed to open_url. */
+} mcp_oauth_loopback_options;
+
+#define MCP_OAUTH_LOOPBACK_OPTIONS_INIT                                                            \
+    {.struct_size = (uint32_t)sizeof(mcp_oauth_loopback_options)}
+
+/**
+ * Starts listening at `127.0.0.1`. @p options may be NULL for the defaults.
+ * Fails with #MCP_ERR_INVALID_ARGUMENT for a malformed path, and with
+ * #MCP_ERR_IO when the port cannot be bound (for example, a fixed port that
+ * is in use).
+ */
+MCP_NODISCARD MCP_API mcp_status
+mcp_oauth_loopback_create(const mcp_oauth_loopback_options *options, mcp_oauth_loopback **out);
+
+/** Stops listening and frees the helper. NULL is ignored. */
+MCP_API void mcp_oauth_loopback_destroy(mcp_oauth_loopback *loopback);
+
+/**
+ * The redirect URI, `http://127.0.0.1:<port><path>`, for
+ * ::mcp_oauth_client_options.redirect_uri. Valid until the helper is
+ * destroyed.
+ */
+MCP_API const char *mcp_oauth_loopback_redirect_uri(const mcp_oauth_loopback *loopback);
+
+/**
+ * An ::mcp_oauth_authorize_fn, with the helper as its @p loopback (the
+ * client's `user`). An application that needs `user` for its other callbacks
+ * calls this from its own `authorize` callback instead.
+ *
+ * Shows @p url (see ::mcp_oauth_loopback_options.open_url), then waits for
+ * the browser's request to the redirect URI that carries the `state` of
+ * @p url. That request is answered with a page that sends the user back to
+ * the application, and its URL is written to @p out. Other requests (another
+ * path or `state`, another method, a `Host` other than the redirect URI's)
+ * are refused, and the wait goes on.
+ *
+ * Returns #MCP_OK; #MCP_ERR_TIMEOUT or #MCP_ERR_CANCELLED; the status of
+ * `open_url`; #MCP_ERR_BUFFER_TOO_SMALL when the redirect URL does not fit;
+ * #MCP_ERR_INVALID_ARGUMENT when @p redirect_uri is not the helper's or
+ * @p url has no `state`; or #MCP_ERR_IO. One wait at a time.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_oauth_loopback_authorize(void *loopback, const char *url,
+                                                              const char *redirect_uri, char *out,
+                                                              size_t cap);
+
+/**
+ * Ends the wait in progress with #MCP_ERR_CANCELLED, or the next one if none
+ * is in progress, for example when the user gives up. Any thread may call it.
+ */
+MCP_API void mcp_oauth_loopback_cancel(mcp_oauth_loopback *loopback);
+
+/**
+ * Opens an `http` or `https` @p url in the user's default browser, without
+ * waiting for it: `ShellExecuteW` on Windows, `open` on macOS, `xdg-open`
+ * elsewhere. Fails with #MCP_ERR_INVALID_ARGUMENT for another scheme or a
+ * character other than visible ASCII, with #MCP_ERR_UNSUPPORTED when there is
+ * no `xdg-open`, and with #MCP_ERR_IO when the launcher fails.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_oauth_open_browser(const char *url);
 
 MCP_END_DECLS
 

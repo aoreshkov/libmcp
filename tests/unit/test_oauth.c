@@ -418,6 +418,54 @@ static mcp_status approve(void *user, const char *url, const char *redirect_uri,
     return n > 0 && (size_t)n < cap ? MCP_OK : MCP_ERR_BUFFER_TOO_SMALL;
 }
 
+/* The loopback helper's open_url: a browser in which the user approves at once. */
+static mcp__thread g_browser;
+static bool g_browser_running;
+static uint16_t g_redirect_port;
+static char g_redirect_target[256];
+static int g_browser_status;
+
+static void follow_redirect(void *arg)
+{
+    (void)arg;
+    g_browser_status = -1;
+    tsock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == TBAD) {
+        return;
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(g_redirect_port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    char buf[2048];
+    int n = snprintf(buf, sizeof buf, "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+                     g_redirect_target, (unsigned)g_redirect_port);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) == 0 && send(s, buf, n, 0) == n) {
+        long got = (long)recv(s, buf, (int)sizeof buf - 1, 0);
+        buf[got > 0 ? got : 0] = '\0';
+        if (sscanf(buf, "HTTP/1.1 %d", &g_browser_status) != 1) {
+            g_browser_status = -1;
+        }
+    }
+    tclose(s);
+}
+
+static mcp_status open_in_browser(void *user, const char *url)
+{
+    (void)user;
+    g_authorizations++;
+    char state[64];
+    if (!query_param(url, "state", state, sizeof state)) {
+        return MCP_ERR_PROTOCOL;
+    }
+    (void)snprintf(g_redirect_target, sizeof g_redirect_target,
+                   "/callback?code=the-code&state=%s&iss=http%%3A%%2F%%2F127.0.0.1%%3A%u", state,
+                   (unsigned)g_as.port);
+    g_browser_running = mcp__thread_create(&g_browser, follow_redirect, NULL) == MCP_OK;
+    return g_browser_running ? MCP_OK : MCP_ERR_IO;
+}
+
 static char g_log[512];
 
 static void on_log(void *user, const char *message)
@@ -780,6 +828,32 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     EXPECT_STREQ("ref-busy", g_saved.refresh);
     mcp_client_destroy(c);
     mcp_oauth_client_destroy(oc);
+
+    /* The loopback helper as the redirect URI and the authorize callback. */
+    mcp_oauth_loopback_options lo = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+    lo.open_url = open_in_browser;
+    lo.timeout_ms = 10000;
+    mcp_oauth_loopback *lb = NULL;
+    ASSERT_EQ(MCP_OK, mcp_oauth_loopback_create(&lo, &lb));
+    g_redirect_port = (uint16_t)strtoul(mcp_oauth_loopback_redirect_uri(lb) + 17, NULL, 10);
+    mcp_oauth_client_options lbo = oo;
+    lbo.redirect_uri = mcp_oauth_loopback_redirect_uri(lb);
+    lbo.authorize = mcp_oauth_loopback_authorize;
+    lbo.user = lb;
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&lbo, &oc));
+    c = connect_with(g_resource, oc);
+    ASSERT_TRUE(c != NULL);
+    EXPECT_EQ(MCP_OK, call(c, "whoami", "alice", NULL));
+    if (g_browser_running) {
+        mcp__thread_join(&g_browser);
+        g_browser_running = false;
+    }
+    EXPECT_EQ(5, g_authorizations);
+    EXPECT_EQ(200, g_browser_status);
+    EXPECT_EQ(2, atomic_load(&g_as.registrations)); /* a new client, with the new redirect URI */
+    mcp_client_destroy(c);
+    mcp_oauth_client_destroy(oc);
+    mcp_oauth_loopback_destroy(lb);
 
     /* The user declines: the request fails, and the reason is logged. */
     ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));

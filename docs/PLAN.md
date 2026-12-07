@@ -1,6 +1,6 @@
 # MCP C SDK: Implementation Plan
 
-Status: draft v2, 2026-12-05 (owner decisions recorded in §11). Progress (§12) updated 2026-12-07: P0–P4 verified in CI; P5 in progress (resource server, OAuth client and token store done, loopback helper and third-party review remaining).
+Status: draft v2, 2026-12-05 (owner decisions recorded in §11). Progress (§12) updated 2026-12-07: P0–P4 verified in CI; P5 implemented (resource server, OAuth client, token store and loopback helper done; the third-party review remains).
 Project: repo `libmcp` (github.com/aoreshkov/libmcp), library `libmcp`, CMake package `mcp`, licence Apache-2.0. Community implementation and candidate official SDK
 Target spec: **MCP 2026-07-28** (current), with dual-era support for **2025-11-25** (legacy)
 Target quality bar: **SEP-1730 Tier 2 at 1.0, then Tier 1**
@@ -589,9 +589,17 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
      - Tokens are now dropped when a refresh is refused, because the access token was refused too. They are also dropped when the PRM names another issuer or resource. Before this change a refresh token could reach a new issuer.
      - `mcp_oauth_credentials` gained `token_endpoint_auth_method`, which is validated. A secret method without a secret is refused.
      - `expires_at` is only recorded. Refreshing before expiry is possible later.
-   - Next in P5:
-     - The loopback redirect helper, which listens on `127.0.0.1`, opens the browser and captures the redirect.
-     - The third-party review of the auth module.
+   - Loopback redirect helper: done 2026-12-07. `mcp_oauth_loopback` in `mcp/oauth.h`, built without libcurl too (`src/auth/loopback.c`).
+     - It listens at `127.0.0.1` from creation to destruction, on a port the system chooses (or a fixed one), so the redirect URI stays the same for every authorization. `mcp_oauth_loopback_authorize()` is an `mcp_oauth_authorize_fn`.
+     - A wait shows the URL (the `open_url` hook, else the system browser), then polls up to 8 connections at once, so idle speculative connections from a browser cannot hold it up. The request that ends it is a `GET` of the redirect path, with `Host: 127.0.0.1:<port>`, whose `state` decodes to the authorization request's. Anything else is refused (404, 405, 400) and the wait goes on, so a forged or stray request cannot end the authorization.
+     - The answer is a static page with `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and a `default-src 'none'` CSP. A denial is passed on for the OAuth client to report.
+     - Timeout (5 minutes by default), and `mcp_oauth_loopback_cancel()` from any thread, including before the wait starts.
+     - `mcp_oauth_open_browser()` accepts only `http`/`https` URLs made of RFC 3986 characters: no quotes, spaces or backslashes that a launcher, or a Windows handler's `"browser" "%1"` command line, could reinterpret. Windows uses `ShellExecuteW`, macOS `open`, and other systems `xdg-open`, which a shell starts in the background (the URL is a positional parameter, never parsed) so that the browser is never a child to reap. A missing `xdg-open` gives `MCP_ERR_UNSUPPORTED`.
+     - The socket helpers of the built-in HTTP server moved to `src/transport/sock.h` to be shared.
+     - Tests: stray requests, an idle connection, decoded `state` matching, reuse, denial, a buffer too small, timeout, cancellation (before and during), the `open_url` status, URL validation, `xdg-open` replaced by a script (shell metacharacters reach it intact), and the OAuth client end to end through the helper.
+     - Windows: built with MinGW and syntax-checked with clang for the Windows target. The local WSL interop would not start Windows executables that day, so the Windows tests run in CI only.
+   - Found on the way: the built-in HTTP server's event loop drained its wake pipe with `recv()`, which fails on a POSIX pipe, and so spun on a whole core after the first response (`bd02801`, with a CPU-time regression test).
+   - Next in P5: the third-party review of the auth module.
 5. **Upstream reports**: checked 2026-12-07; both are already filed by others, so no new issues.
    - §10 item 9 (ending a subscription): [modelcontextprotocol#3348](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/3348), open. libmcp matches its proposed fix. Optional: a short comment there adding libmcp as another implementation that follows `subscriptions.mdx`.
    - TS SDK ordering of notifications against responses: [typescript-sdk#3018](https://github.com/modelcontextprotocol/typescript-sdk/issues/3018), open, fix PRs #3023 and #2967. Nothing to add.

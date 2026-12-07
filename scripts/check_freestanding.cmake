@@ -9,8 +9,8 @@
 # stdio directly, except:
 #   - files named platform_*.c / platform_*.h (the platform layer),
 #   - files in _exempt (replaceable backends that wrap third-party code), and
-#   - files under _hosted_paths (transports, and the OAuth client, which
-#     makes its own HTTP requests).
+#   - files under _hosted_paths (transports, the OAuth client, which makes
+#     its own HTTP requests, and its loopback redirect helper).
 #
 # Together with the mcp_freestanding_check CMake target (-ffreestanding), this
 # keeps a future freestanding/RTOS port possible.
@@ -28,6 +28,7 @@ set(_exempt
   core/json_yyjson.c) # JSON backend: includes yyjson.c, math.h, stdio.h, stdlib.h
 set(_hosted_paths
   transport/ # transports drive the engine with OS I/O by design
+  auth/loopback.c # the loopback redirect listener and the browser launcher
   auth/oauth_client.c) # discovery, registration and token requests on libcurl
 set(_forbidden "malloc|calloc|realloc|free|printf|fprintf|abort|exit")
 

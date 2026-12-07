@@ -37,6 +37,7 @@ set(MCP_PLATFORM_SOURCES
 
 # Transports: hosted drivers around the sans-I/O engine.
 set(MCP_TRANSPORT_SOURCES
+  auth/loopback.c
   auth/oauth_client.c # a stub without libcurl, like the HTTP client
   transport/http.c
   transport/http_server.c
@@ -107,7 +108,7 @@ if(MCP_HAS_HTTP_CLIENT)
   target_link_libraries(mcp PRIVATE CURL::libcurl)
 endif()
 if(WIN32)
-  target_link_libraries(mcp PRIVATE bcrypt ws2_32) # BCryptGenRandom, sockets
+  target_link_libraries(mcp PRIVATE bcrypt ws2_32 shell32 ole32) # random, sockets, browser
 endif()
 mcp_target_hardening(mcp)
 
@@ -130,7 +131,7 @@ if(MCP_BUILD_TESTS OR MCP_BUILD_FUZZERS)
     target_link_libraries(mcp_testlib PUBLIC CURL::libcurl)
   endif()
   if(WIN32)
-    target_link_libraries(mcp_testlib PUBLIC bcrypt ws2_32)
+    target_link_libraries(mcp_testlib PUBLIC bcrypt ws2_32 shell32 ole32)
   endif()
   if(MCP_LIBM)
     target_link_libraries(mcp_testlib PUBLIC ${MCP_LIBM})

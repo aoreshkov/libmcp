@@ -35,157 +35,15 @@
 #include "http_parser.h"
 #include "internal.h"
 #include "server_internal.h"
+#include "sock.h"
 #include "sys.h"
 
 #include <limits.h>
 #include <stdio.h>
 #include <time.h>
 
-#if defined(_WIN32)
-typedef SOCKET mcp__sock;
-typedef int mcp__socklen;
-#  define MCP__BAD_SOCK INVALID_SOCKET
-#  define mcp__poll WSAPoll
-typedef WSAPOLLFD mcp__pollfd;
-#else
-#  include <fcntl.h>
-#  include <netdb.h>
-#  include <netinet/in.h>
-#  include <netinet/tcp.h>
-#  include <poll.h>
-#  include <sys/socket.h>
-#  include <unistd.h>
-typedef int mcp__sock;
-typedef socklen_t mcp__socklen;
-#  define MCP__BAD_SOCK (-1)
-#  define mcp__poll poll
-typedef struct pollfd mcp__pollfd;
-#endif
-
-#if defined(MSG_NOSIGNAL)
-#  define MCP__SEND_FLAGS MSG_NOSIGNAL
-#else
-#  define MCP__SEND_FLAGS 0
-#endif
-
 #define MCP__HS_READ_CHUNK 16384u
 #define MCP__HS_MAX_OUT ((size_t)32 * 1024 * 1024) /* per connection, beyond: drop the client */
-
-/* ------------------------------------------------------------------------- */
-/* Sockets                                                                   */
-/* ------------------------------------------------------------------------- */
-
-static void sock_close(mcp__sock s)
-{
-    if (s == MCP__BAD_SOCK) {
-        return;
-    }
-#if defined(_WIN32)
-    closesocket(s);
-#else
-    close(s);
-#endif
-}
-
-static bool sock_nonblocking(mcp__sock s)
-{
-#if defined(_WIN32)
-    u_long on = 1;
-    return ioctlsocket(s, (long)FIONBIO, &on) == 0; // FIONBIO is unsigned long, cmd is long
-#else
-    int fl = fcntl(s, F_GETFL, 0);
-    if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) != 0) {
-        return false;
-    }
-    (void)fcntl(s, F_SETFD, FD_CLOEXEC);
-#  if defined(SO_NOSIGPIPE)
-    int one = 1;
-    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-#  endif
-    return true;
-#endif
-}
-
-static bool sock_would_block(void)
-{
-#if defined(_WIN32)
-    int e = WSAGetLastError();
-    return e == WSAEWOULDBLOCK || e == WSAEINTR;
-#else
-#  if EAGAIN != EWOULDBLOCK
-    if (errno == EWOULDBLOCK) {
-        return true;
-    }
-#  endif
-    return errno == EAGAIN || errno == EINTR;
-#endif
-}
-
-static long sock_recv(mcp__sock s, void *buf, size_t len)
-{
-#if defined(_WIN32)
-    return recv(s, buf, len > INT_MAX ? INT_MAX : (int)len, 0);
-#else
-    return (long)recv(s, buf, len, 0);
-#endif
-}
-
-static long sock_send(mcp__sock s, const void *buf, size_t len)
-{
-#if defined(_WIN32)
-    return send(s, buf, len > INT_MAX ? INT_MAX : (int)len, 0);
-#else
-    return (long)send(s, buf, len, MCP__SEND_FLAGS);
-#endif
-}
-
-/* A connected pair for waking the loop (pipe on POSIX, loopback TCP on Windows). */
-static bool wake_pair(mcp__sock *r, mcp__sock *w)
-{
-#if defined(_WIN32)
-    *r = *w = MCP__BAD_SOCK;
-    mcp__sock l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (l == MCP__BAD_SOCK) {
-        return false;
-    }
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    int alen = (int)sizeof a;
-    bool ok = bind(l, (struct sockaddr *)&a, alen) == 0 && listen(l, 1) == 0 &&
-              getsockname(l, (struct sockaddr *)&a, &alen) == 0;
-    if (ok) {
-        *w = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        ok = *w != MCP__BAD_SOCK && connect(*w, (struct sockaddr *)&a, alen) == 0;
-    }
-    if (ok) {
-        *r = accept(l, NULL, NULL);
-        ok = *r != MCP__BAD_SOCK;
-    }
-    sock_close(l);
-    if (ok && sock_nonblocking(*r) && sock_nonblocking(*w)) {
-        return true;
-    }
-    sock_close(*r);
-    sock_close(*w);
-    *r = *w = MCP__BAD_SOCK;
-    return false;
-#else
-    int fds[2];
-    if (pipe(fds) != 0) {
-        return false;
-    }
-    *r = fds[0];
-    *w = fds[1];
-    if (!sock_nonblocking(*r) || !sock_nonblocking(*w)) {
-        close(fds[0]);
-        close(fds[1]);
-        return false;
-    }
-    return true;
-#endif
-}
 
 /* ------------------------------------------------------------------------- */
 /* State                                                                     */
@@ -274,13 +132,7 @@ struct mcp_http_server {
 
 static void wake(mcp_http_server *hs)
 {
-    char b = 1;
-#if defined(_WIN32)
-    (void)send(hs->wake_w, &b, 1, 0);
-#else
-    ssize_t r = write(hs->wake_w, &b, 1); /* async-signal-safe; full pipe: already woken */
-    (void)r;
-#endif
+    mcp__wake_send(hs->wake_w); /* async-signal-safe on POSIX */
 }
 
 /* ------------------------------------------------------------------------- */
@@ -593,7 +445,7 @@ static void conn_free(hconn *c)
 #else
     (void)shutdown(c->fd, SHUT_WR);
 #endif
-    sock_close(c->fd);
+    mcp__sock_close(c->fd);
     mcp__mutex_dispose(&c->mu);
     mcp__free(c->hs->alloc, c->in);
     mcp__free(c->hs->alloc, c->out);
@@ -711,7 +563,7 @@ static bool conn_read(mcp_http_server *hs, hconn *c)
             c->in = p;
             c->in_cap = cap;
         }
-        long n = sock_recv(c->fd, c->in + c->in_len, c->in_cap - c->in_len);
+        long n = mcp__sock_recv(c->fd, c->in + c->in_len, c->in_cap - c->in_len);
         if (n > 0) {
             c->in_len += (size_t)n;
             continue;
@@ -719,7 +571,7 @@ static bool conn_read(mcp_http_server *hs, hconn *c)
         if (n == 0) {
             return false;
         }
-        return sock_would_block();
+        return mcp__sock_would_block();
     }
 }
 
@@ -729,12 +581,12 @@ static bool conn_flush(hconn *c)
     mcp__mutex_lock(&c->mu);
     bool ok = true;
     while (c->out_off < c->out_len) {
-        long n = sock_send(c->fd, c->out + c->out_off, c->out_len - c->out_off);
+        long n = mcp__sock_send(c->fd, c->out + c->out_off, c->out_len - c->out_off);
         if (n > 0) {
             c->out_off += (size_t)n;
             continue;
         }
-        ok = n < 0 && sock_would_block();
+        ok = n < 0 && mcp__sock_would_block();
         break;
     }
     if (c->out_off == c->out_len) {
@@ -895,7 +747,7 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
         st = hs->wsa ? MCP_OK : MCP_ERR_IO;
     }
 #endif
-    if (st == MCP_OK && !wake_pair(&hs->wake_r, &hs->wake_w)) {
+    if (st == MCP_OK && !mcp__wake_pair(&hs->wake_r, &hs->wake_w)) {
         st = MCP_ERR_IO;
     }
     if (st == MCP_OK) {
@@ -922,11 +774,11 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
             (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 #endif
             if (bind(s, ai->ai_addr, (mcp__socklen)ai->ai_addrlen) == 0 && listen(s, 128) == 0 &&
-                sock_nonblocking(s)) {
+                mcp__sock_nonblocking(s)) {
                 hs->lfd = s;
                 break;
             }
-            sock_close(s);
+            mcp__sock_close(s);
         }
         if (res != NULL) {
             freeaddrinfo(res);
@@ -973,9 +825,9 @@ void mcp_http_server_destroy(mcp_http_server *hs)
         return;
     }
     MCP__ASSERT(mcp__atomic_load(&hs->running) == 0 && "mcp_http_server_destroy while running");
-    sock_close(hs->lfd);
-    sock_close(hs->wake_r);
-    sock_close(hs->wake_w);
+    mcp__sock_close(hs->lfd);
+    mcp__sock_close(hs->wake_r);
+    mcp__sock_close(hs->wake_w);
     mcp_http_endpoint_destroy(hs->ep);
 #if defined(_WIN32)
     if (hs->wsa) {
@@ -999,9 +851,9 @@ static void accept_all(mcp_http_server *hs, uint64_t now)
         }
         int one = 1;
         (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
-        hconn *c = sock_nonblocking(s) ? conn_new(hs, s, now) : NULL;
+        hconn *c = mcp__sock_nonblocking(s) ? conn_new(hs, s, now) : NULL;
         if (c == NULL) {
-            sock_close(s);
+            mcp__sock_close(s);
             continue;
         }
         hs->conns[hs->nconns++] = c;
@@ -1010,15 +862,7 @@ static void accept_all(mcp_http_server *hs, uint64_t now)
 
 static void drain_wake(mcp_http_server *hs)
 {
-    char buf[64];
-#if defined(_WIN32)
-    while (sock_recv(hs->wake_r, buf, sizeof buf) > 0) {
-    }
-#else
-    /* A pipe: recv() would fail with ENOTSOCK, leave it readable and spin the loop. */
-    while (read(hs->wake_r, buf, sizeof buf) > 0) {
-    }
-#endif
+    mcp__wake_drain(hs->wake_r);
 }
 
 static void remove_conn(mcp_http_server *hs, size_t i)
@@ -1078,7 +922,7 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
         if (!stopping && mcp__atomic_load(&hs->stop)) {
             stopping = true;
             drain_deadline = now + hs->drain_timeout;
-            sock_close(hs->lfd);
+            mcp__sock_close(hs->lfd);
             hs->lfd = MCP__BAD_SOCK;
         }
         if (stopping) {
@@ -1158,7 +1002,7 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
 #else
         int r = mcp__poll(pfds, (nfds_t)n, timeout);
 #endif
-        if (r < 0 && !sock_would_block()) {
+        if (r < 0 && !mcp__sock_would_block()) {
             break;
         }
         now = mcp__mono_ms();

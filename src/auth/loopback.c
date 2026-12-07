@@ -1,0 +1,702 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * The loopback redirect helper of native OAuth clients (RFC 8252 §7.3), and
+ * a launcher for the system browser.
+ *
+ * The helper listens at 127.0.0.1 from creation to destruction. A wait polls
+ * the listener, a wake-up pair (for cancellation) and up to LB_MAX_CONNS
+ * connections at once, so that a browser's idle speculative connections, or
+ * another local process, cannot hold it up. Each connection carries one
+ * request and is closed after the answer.
+ */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#  define _DARWIN_C_SOURCE
+#endif
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#endif
+
+#include "mcp/oauth.h"
+
+#include "atomic.h"
+#include "http_parser.h"
+#include "internal.h"
+#include "sock.h"
+#include "sys.h"
+
+#include <stdio.h>
+
+#if defined(_WIN32)
+#  include <objbase.h>
+#  include <shellapi.h>
+#else
+#  include <signal.h>
+#  include <spawn.h>
+#  include <sys/wait.h>
+#  if defined(__APPLE__)
+#    include <crt_externs.h>
+#    define LB_ENVIRON (*_NSGetEnviron())
+#  else
+extern char **environ;
+#    define LB_ENVIRON environ
+#  endif
+#endif
+
+#define LB_MAX_CONNS 8
+#define LB_HEAD_MAX 8192u             /* one request head */
+#define LB_CONN_TIMEOUT_MS 10000u     /* a connection that sends no complete request */
+#define LB_SEND_TIMEOUT_MS 2000u      /* writing the answer */
+#define LB_DEFAULT_TIMEOUT_MS 300000u /* the whole wait: 5 minutes */
+#define LB_MAX_PATH 256u
+#define LB_MAX_URL ((size_t)64 * 1024) /* mcp_oauth_open_browser() */
+
+typedef struct lb_conn {
+    mcp__sock s;
+    uint64_t deadline;
+    size_t len;
+    char buf[LB_HEAD_MAX];
+} lb_conn;
+
+struct mcp_oauth_loopback {
+    const mcp_allocator *alloc;
+    mcp__sock lfd;
+    mcp__sock wake_r;
+    mcp__sock wake_w;
+    bool wsa;
+    mcp__atomic cancelled;
+    uint32_t timeout_ms;
+    mcp_status (*open_url)(void *user, const char *url);
+    void *user;
+    char host[24]; /* "127.0.0.1:<port>", the expected Host */
+    char *path;    /* "/callback" */
+    char *redirect_uri;
+    lb_conn conns[LB_MAX_CONNS];
+};
+
+/* ---- Queries --------------------------------------------------------------------------- */
+
+/* The query of a URL or request target: after the first '?', up to a '#'. */
+static mcp_str query_of(mcp_str s)
+{
+    size_t q = 0;
+    while (q < s.len && s.ptr[q] != '?' && s.ptr[q] != '#') {
+        q++;
+    }
+    if (q == s.len || s.ptr[q] != '?') {
+        return (mcp_str){s.ptr + s.len, 0};
+    }
+    size_t end = q + 1;
+    while (end < s.len && s.ptr[end] != '#') {
+        end++;
+    }
+    return (mcp_str){s.ptr + q + 1, end - q - 1};
+}
+
+/* The first value of parameter @p name in @p query, still encoded. */
+static bool query_value(mcp_str query, const char *name, mcp_str *value)
+{
+    mcp_str want = mcp_str_from_cstr(name);
+    size_t i = 0;
+    while (i < query.len) {
+        size_t amp = i;
+        while (amp < query.len && query.ptr[amp] != '&') {
+            amp++;
+        }
+        size_t eq = i;
+        while (eq < amp && query.ptr[eq] != '=') {
+            eq++;
+        }
+        if (mcp_str_eq((mcp_str){query.ptr + i, eq - i}, want)) {
+            *value = eq < amp ? (mcp_str){query.ptr + eq + 1, amp - eq - 1}
+                              : (mcp_str){query.ptr + amp, 0};
+            return true;
+        }
+        i = amp + 1;
+    }
+    return false;
+}
+
+static int hex(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+/* The next decoded byte of a form-encoded value; -1 for a malformed escape. */
+static int next_byte(mcp_str s, size_t *i)
+{
+    char c = s.ptr[(*i)++];
+    if (c == '+') {
+        return ' ';
+    }
+    if (c != '%') {
+        return (unsigned char)c;
+    }
+    if (*i + 2 > s.len) {
+        return -1;
+    }
+    int hi = hex(s.ptr[*i]);
+    int lo = hex(s.ptr[*i + 1]);
+    *i += 2;
+    return hi < 0 || lo < 0 ? -1 : hi * 16 + lo;
+}
+
+/* Whether two form-encoded values decode to the same bytes. */
+static bool decoded_eq(mcp_str a, mcp_str b)
+{
+    size_t i = 0;
+    size_t j = 0;
+    while (i < a.len && j < b.len) {
+        int x = next_byte(a, &i);
+        int y = next_byte(b, &j);
+        if (x < 0 || x != y) {
+            return false;
+        }
+    }
+    return i == a.len && j == b.len;
+}
+
+/* ---- Answers --------------------------------------------------------------------------- */
+
+static void send_all(mcp__sock s, const char *data, size_t len)
+{
+    uint64_t deadline = mcp__mono_ms() + LB_SEND_TIMEOUT_MS;
+    while (len != 0) {
+        long n = mcp__sock_send(s, data, len);
+        if (n > 0) {
+            data += n;
+            len -= (size_t)n;
+            continue;
+        }
+        uint64_t now = mcp__mono_ms();
+        if (n == 0 || !mcp__sock_would_block() || now >= deadline) {
+            return;
+        }
+        mcp__pollfd p = {.fd = s, .events = POLLOUT};
+        (void)mcp__poll(&p, 1, (int)(deadline - now));
+    }
+}
+
+/* Answers with a small HTML page; the connection is closed afterwards. */
+static void answer(mcp__sock s, int status, const char *extra, const char *title, const char *text)
+{
+    char body[512];
+    int bl = snprintf(body, sizeof body,
+                      "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+                      "<title>%s</title></head>\n<body><h1>%s</h1><p>%s</p></body></html>\n",
+                      title, title, text);
+    char head[640];
+    int hl = snprintf(head, sizeof head,
+                      "HTTP/1.1 %d %s\r\nContent-Type: text/html; charset=utf-8\r\n"
+                      "Content-Length: %d\r\nCache-Control: no-store\r\n"
+                      "Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n"
+                      "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
+                      "%sConnection: close\r\n\r\n",
+                      status, mcp__http_reason(status), bl, extra);
+    if (bl < 0 || (size_t)bl >= sizeof body || hl < 0 || (size_t)hl >= sizeof head) {
+        return;
+    }
+    send_all(s, head, (size_t)hl);
+    send_all(s, body, (size_t)bl);
+}
+
+static void conn_close(lb_conn *c)
+{
+    if (c->s == MCP__BAD_SOCK) {
+        return;
+    }
+#if defined(_WIN32)
+    (void)shutdown(c->s, SD_SEND);
+#else
+    (void)shutdown(c->s, SHUT_WR);
+#endif
+    mcp__sock_close(c->s);
+    c->s = MCP__BAD_SOCK;
+    c->len = 0;
+}
+
+/*
+ * Answers one complete request. Returns true when it ends the wait, with the
+ * result in *result: the authorization response (or one too long for @p out).
+ */
+static bool serve(const mcp_oauth_loopback *lb, const lb_conn *c, const mcp__http_request_head *h,
+                  mcp_str state, char *out, size_t cap, mcp_status *result)
+{
+    if (!mcp_str_eq(h->method, MCP_STR("GET"))) {
+        answer(c->s, 405, "Allow: GET\r\n", "Method not allowed", "Use GET.");
+        return false;
+    }
+    if (!mcp_str_eq(h->path, mcp_str_from_cstr(lb->path))) {
+        answer(c->s, 404, "", "Not found", "Nothing here.");
+        return false;
+    }
+    const mcp_header *host = mcp__http_find(h->headers, h->header_count, MCP_STR("Host"));
+    if (host == NULL || !mcp__http_ieq(host->value, mcp_str_from_cstr(lb->host))) {
+        answer(c->s, 400, "", "Bad request", "This request was not sent to this redirect URI.");
+        return false;
+    }
+    mcp_str q = query_of(h->target);
+    mcp_str got;
+    if (!query_value(q, "state", &got) || !decoded_eq(got, state)) {
+        answer(c->s, 400, "", "Unexpected request",
+               "This is not the authorization response the application is waiting for.");
+        return false;
+    }
+    /* "http://" + host + target: the redirect URI's base, then the query. */
+    size_t hl = strlen(lb->host);
+    if (7 + hl + h->target.len >= cap) {
+        answer(c->s, 500, "", "Authorization failed",
+               "The authorization response is too long for the application.");
+        *result = MCP_ERR_BUFFER_TOO_SMALL;
+        return true;
+    }
+    memcpy(out, "http://", 7);
+    memcpy(out + 7, lb->host, hl);
+    memcpy(out + 7 + hl, h->target.ptr, h->target.len);
+    out[7 + hl + h->target.len] = '\0';
+    mcp_str ignored;
+    if (query_value(q, "error", &ignored)) {
+        answer(c->s, 200, "", "Authorization not granted",
+               "Access was not granted. You can close this window and return to the "
+               "application.");
+    } else {
+        answer(c->s, 200, "", "Authorization complete",
+               "You can close this window and return to the application.");
+    }
+    *result = MCP_OK;
+    return true;
+}
+
+/* Reads what a connection has sent; true when it ends the wait. */
+static bool on_readable(const mcp_oauth_loopback *lb, lb_conn *c, mcp_str state, char *out,
+                        size_t cap, mcp_status *result)
+{
+    for (;;) {
+        if (c->len == sizeof c->buf) {
+            answer(c->s, 431, "", "Request too large", "The request is too large.");
+            conn_close(c);
+            return false;
+        }
+        long n = mcp__sock_recv(c->s, c->buf + c->len, sizeof c->buf - c->len);
+        if (n < 0 && mcp__sock_would_block()) {
+            break;
+        }
+        if (n <= 0) {
+            conn_close(c);
+            return false;
+        }
+        c->len += (size_t)n;
+    }
+    static const mcp__http_limits limits = {
+        .max_head_bytes = LB_HEAD_MAX, .max_headers = 64, .max_target_bytes = LB_HEAD_MAX};
+    mcp__http_request_head h;
+    mcp__http_parse r = mcp__http_parse_head(c->buf, c->len, &limits, &h);
+    if (r == MCP__HTTP_NEED_MORE) {
+        return false;
+    }
+    bool done = false;
+    if (r == MCP__HTTP_ERROR) {
+        answer(c->s, h.status, "", "Bad request", h.reason != NULL ? h.reason : "Malformed.");
+    } else {
+        done = serve(lb, c, &h, state, out, cap, result);
+    }
+    conn_close(c);
+    return done;
+}
+
+static bool take_cancel(mcp_oauth_loopback *lb)
+{
+    if (mcp__atomic_exchange(&lb->cancelled, 0) == 0) {
+        return false;
+    }
+    mcp__wake_drain(lb->wake_r);
+    return true;
+}
+
+/* ---- Public API ------------------------------------------------------------------------- */
+
+static bool path_valid(const char *p)
+{
+    size_t n = strlen(p);
+    if (n == 0 || n > LB_MAX_PATH || p[0] != '/') {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = p[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '-' || c == '.' || c == '_' || c == '~' || c == '/';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static char *dup_cstr(const mcp_allocator *a, const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *d = mcp__malloc(a, n);
+    if (d != NULL) {
+        memcpy(d, s, n);
+    }
+    return d;
+}
+
+static mcp__sock listen_at(uint16_t port, uint16_t *bound)
+{
+    mcp__sock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == MCP__BAD_SOCK) {
+        return MCP__BAD_SOCK;
+    }
+    int one = 1;
+#if defined(_WIN32)
+    (void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
+#else
+    if (port != 0) { /* a fixed port may still have connections in TIME_WAIT from the last run */
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    }
+#endif
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    mcp__socklen len = (mcp__socklen)sizeof a;
+    if (bind(s, (struct sockaddr *)&a, len) != 0 || listen(s, 16) != 0 ||
+        !mcp__sock_nonblocking(s) || getsockname(s, (struct sockaddr *)&a, &len) != 0) {
+        mcp__sock_close(s);
+        return MCP__BAD_SOCK;
+    }
+    *bound = ntohs(a.sin_port);
+    return s;
+}
+
+mcp_status mcp_oauth_loopback_create(const mcp_oauth_loopback_options *options,
+                                     mcp_oauth_loopback **out)
+{
+    if (out == NULL) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    *out = NULL;
+    mcp_oauth_loopback_options o = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+    if (options != NULL) {
+        if (!MCP__OPTS_VALID(options, mcp_oauth_loopback_options)) {
+            return MCP_ERR_INVALID_ARGUMENT;
+        }
+        memcpy(&o, options, options->struct_size);
+    }
+    const char *path = o.path != NULL ? o.path : "/callback";
+    if (!path_valid(path)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    const mcp_allocator *a = mcp_allocator_default();
+    mcp_oauth_loopback *lb = mcp__calloc(a, 1, sizeof *lb);
+    if (lb == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    lb->alloc = a;
+    lb->lfd = lb->wake_r = lb->wake_w = MCP__BAD_SOCK;
+    for (size_t i = 0; i < LB_MAX_CONNS; i++) {
+        lb->conns[i].s = MCP__BAD_SOCK;
+    }
+    mcp__atomic_store(&lb->cancelled, 0);
+    lb->timeout_ms = o.timeout_ms != 0 ? o.timeout_ms : LB_DEFAULT_TIMEOUT_MS;
+    lb->open_url = o.open_url;
+    lb->user = o.user;
+    mcp_status st = MCP_OK;
+#if defined(_WIN32)
+    WSADATA wsa;
+    lb->wsa = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    st = lb->wsa ? MCP_OK : MCP_ERR_IO;
+#endif
+    uint16_t port = 0;
+    if (st == MCP_OK && !mcp__wake_pair(&lb->wake_r, &lb->wake_w)) {
+        st = MCP_ERR_IO;
+    }
+    if (st == MCP_OK) {
+        lb->lfd = listen_at(o.port, &port);
+        st = lb->lfd != MCP__BAD_SOCK ? MCP_OK : MCP_ERR_IO;
+    }
+    if (st == MCP_OK) {
+        (void)snprintf(lb->host, sizeof lb->host, "127.0.0.1:%u", (unsigned)port);
+        lb->path = dup_cstr(a, path);
+        size_t n = 7 + strlen(lb->host) + strlen(path) + 1;
+        lb->redirect_uri = mcp__malloc(a, n);
+        if (lb->path == NULL || lb->redirect_uri == NULL) {
+            st = MCP_ERR_NO_MEMORY;
+        } else {
+            (void)snprintf(lb->redirect_uri, n, "http://%s%s", lb->host, path);
+        }
+    }
+    if (st != MCP_OK) {
+        mcp_oauth_loopback_destroy(lb);
+        return st;
+    }
+    *out = lb;
+    return MCP_OK;
+}
+
+void mcp_oauth_loopback_destroy(mcp_oauth_loopback *lb)
+{
+    if (lb == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < LB_MAX_CONNS; i++) {
+        mcp__sock_close(lb->conns[i].s);
+    }
+    mcp__sock_close(lb->lfd);
+    mcp__sock_close(lb->wake_r);
+    mcp__sock_close(lb->wake_w);
+#if defined(_WIN32)
+    if (lb->wsa) {
+        WSACleanup();
+    }
+#endif
+    mcp__free(lb->alloc, lb->path);
+    mcp__free(lb->alloc, lb->redirect_uri);
+    mcp__free(lb->alloc, lb);
+}
+
+const char *mcp_oauth_loopback_redirect_uri(const mcp_oauth_loopback *lb)
+{
+    return lb != NULL ? lb->redirect_uri : NULL;
+}
+
+void mcp_oauth_loopback_cancel(mcp_oauth_loopback *lb)
+{
+    if (lb == NULL) {
+        return;
+    }
+    mcp__atomic_store(&lb->cancelled, 1); /* before the wake-up, which the wait drains */
+    mcp__wake_send(lb->wake_w);
+}
+
+mcp_status mcp_oauth_loopback_authorize(void *loopback, const char *url, const char *redirect_uri,
+                                        char *out, size_t cap)
+{
+    mcp_oauth_loopback *lb = loopback;
+    if (lb == NULL || url == NULL || redirect_uri == NULL || out == NULL || cap == 0) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    out[0] = '\0';
+    mcp_str state;
+    if (strcmp(redirect_uri, lb->redirect_uri) != 0 ||
+        !query_value(query_of(mcp_str_from_cstr(url)), "state", &state) || state.len == 0) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (take_cancel(lb)) {
+        return MCP_ERR_CANCELLED;
+    }
+    mcp_status st =
+        lb->open_url != NULL ? lb->open_url(lb->user, url) : mcp_oauth_open_browser(url);
+    if (st != MCP_OK) {
+        return st;
+    }
+    uint64_t deadline = mcp__mono_ms() + lb->timeout_ms;
+    st = MCP_ERR_TIMEOUT;
+    bool done = false;
+    while (!done) {
+        if (take_cancel(lb)) {
+            st = MCP_ERR_CANCELLED;
+            break;
+        }
+        uint64_t now = mcp__mono_ms();
+        if (now >= deadline) {
+            break;
+        }
+        uint64_t wake_at = deadline;
+        mcp__pollfd p[2 + LB_MAX_CONNS];
+        size_t which[2 + LB_MAX_CONNS];
+        size_t n = 0;
+        bool full = true;
+        p[n++] = (mcp__pollfd){.fd = lb->wake_r, .events = POLLIN};
+        for (size_t i = 0; i < LB_MAX_CONNS; i++) {
+            lb_conn *c = &lb->conns[i];
+            if (c->s != MCP__BAD_SOCK && now >= c->deadline) {
+                conn_close(c); /* idle, or a request that never completes */
+            }
+            if (c->s == MCP__BAD_SOCK) {
+                full = false;
+                continue;
+            }
+            wake_at = c->deadline < wake_at ? c->deadline : wake_at;
+            which[n] = i;
+            p[n++] = (mcp__pollfd){.fd = c->s, .events = POLLIN};
+        }
+        size_t lidx = SIZE_MAX;
+        if (!full) {
+            lidx = n;
+            p[n++] = (mcp__pollfd){.fd = lb->lfd, .events = POLLIN};
+        }
+        uint64_t wait = wake_at - now;
+        int r = mcp__poll(p, (unsigned)n, wait > INT_MAX ? INT_MAX : (int)wait);
+        if (r < 0) {
+            if (mcp__sock_would_block()) { /* EINTR */
+                continue;
+            }
+            st = MCP_ERR_IO;
+            break;
+        }
+        if ((p[0].revents & POLLIN) != 0) {
+            mcp__wake_drain(lb->wake_r); /* a cancellation: seen at the top */
+        }
+        for (size_t k = 1; k < n && !done; k++) {
+            if (k == lidx || p[k].revents == 0) {
+                continue;
+            }
+            done = on_readable(lb, &lb->conns[which[k]], state, out, cap, &st);
+        }
+        if (!done && lidx != SIZE_MAX && (p[lidx].revents & POLLIN) != 0) {
+            for (size_t i = 0; i < LB_MAX_CONNS; i++) {
+                lb_conn *c = &lb->conns[i];
+                if (c->s != MCP__BAD_SOCK) {
+                    continue;
+                }
+                mcp__sock s = accept(lb->lfd, NULL, NULL);
+                if (s == MCP__BAD_SOCK) {
+                    break;
+                }
+                if (!mcp__sock_nonblocking(s)) {
+                    mcp__sock_close(s);
+                    continue;
+                }
+                c->s = s;
+                c->len = 0;
+                c->deadline = mcp__mono_ms() + LB_CONN_TIMEOUT_MS;
+            }
+        }
+    }
+    for (size_t i = 0; i < LB_MAX_CONNS; i++) {
+        conn_close(&lb->conns[i]);
+    }
+    if (st != MCP_OK) {
+        out[0] = '\0';
+    }
+    return st;
+}
+
+/* ---- The system browser ---------------------------------------------------------------- */
+
+static bool browser_url_valid(const char *url)
+{
+    size_t n = strnlen(url, LB_MAX_URL + 1);
+    if (n > LB_MAX_URL) {
+        return false;
+    }
+    size_t scheme = 0;
+    if (n > 8 && mcp__http_ieq((mcp_str){url, 8}, MCP_STR("https://"))) {
+        scheme = 8;
+    } else if (n > 7 && mcp__http_ieq((mcp_str){url, 7}, MCP_STR("http://"))) {
+        scheme = 7;
+    } else {
+        return false;
+    }
+    /*
+     * Only the characters RFC 3986 allows in a URI: no space, control, quote,
+     * backslash or non-ASCII byte that a launcher or a browser's command line
+     * (`"browser" "%1"` on Windows) could split or reinterpret.
+     */
+    static const char other[] = "-._~:/?#[]@!$&'()*+,;=%";
+    for (size_t i = scheme; i < n; i++) {
+        char c = url[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  (c != '\0' && strchr(other, c) != NULL);
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+mcp_status mcp_oauth_open_browser(const char *url)
+{
+    if (url == NULL || !browser_url_valid(url)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+#if defined(_WIN32)
+    int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, NULL, 0);
+    if (wn <= 0) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    const mcp_allocator *a = mcp_allocator_default();
+    wchar_t *w = mcp__malloc(a, (size_t)wn * sizeof *w);
+    if (w == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    (void)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, w, wn);
+    /* Some protocol handlers use COM; ShellExecute should run with it initialized. */
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    HINSTANCE h = ShellExecuteW(NULL, L"open", w, NULL, NULL, SW_SHOWNORMAL);
+    if (SUCCEEDED(co)) {
+        CoUninitialize();
+    }
+    mcp__free(a, w);
+    return (INT_PTR)h > 32 ? MCP_OK : MCP_ERR_IO;
+#else
+    /*
+     * A shell starts the launcher in the background and exits at once, so the
+     * browser, which xdg-open may wait for, is never this process's child to
+     * reap. The URL is a positional parameter: the shell does not parse it.
+     */
+#  if defined(__APPLE__)
+    static const char launcher[] = "/usr/bin/open";
+#  else
+    static const char launcher[] = "xdg-open";
+#  endif
+    static const char script[] = "command -v \"$0\" >/dev/null 2>&1 || exit 127; "
+                                 "\"$0\" \"$1\" </dev/null >/dev/null 2>&1 &";
+    const char *args[] = {"sh", "-c", script, launcher, url, NULL};
+    const char *const *ap = args;
+    char *const *argv = NULL;
+    memcpy((void *)&argv, (const void *)&ap, sizeof argv); /* posix_spawn does not write it */
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    sigset_t def;
+    sigset_t none;
+    sigemptyset(&def);
+    sigaddset(&def, SIGPIPE);
+    sigemptyset(&none);
+    int e = posix_spawnattr_setsigdefault(&attr, &def);
+    e = e != 0 ? e : posix_spawnattr_setsigmask(&attr, &none);
+    e = e != 0 ? e
+               : posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
+    pid_t pid = 0;
+    e = e != 0 ? e : posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, LB_ENVIRON);
+    posix_spawnattr_destroy(&attr);
+    if (e != 0) {
+        return MCP_ERR_IO;
+    }
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w < 0) {
+        return errno == ECHILD ? MCP_OK : MCP_ERR_IO; /* SIGCHLD ignored: reaped already */
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return MCP_OK;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 127 ? MCP_ERR_UNSUPPORTED : MCP_ERR_IO;
+#endif
+}

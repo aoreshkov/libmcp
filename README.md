@@ -7,7 +7,8 @@
 
 > [!IMPORTANT]
 > **Status: pre-alpha, no release yet.** Phases P0 to P4 of the [roadmap](docs/PLAN.md#9-phased-roadmap)
-> are done; authorization (P5) and the Tasks extension (P6) come next. Community implementation of the
+> are done. Authorization (P5) is implemented and awaits a third-party review; the Tasks extension
+> (P6) comes next. Community implementation of the
 > [Model Context Protocol](https://modelcontextprotocol.io). Not an official MCP SDK.
 > APIs will change until 1.0.
 
@@ -34,17 +35,17 @@ Design goals (see [docs/PLAN.md](docs/PLAN.md)):
 | Client engine: `_meta`, version retry, multi round-trip input callbacks, cache, `x-mcp-header`, subscriptions, cancellation; in-memory and stdio (process spawn) transports | `mcp/client.h`, `mcp/stdio.h` | done (P3) |
 | Streamable HTTP client on libcurl (optional) | `mcp/http_client.h` | done (P3) |
 | 2025-11-25 peers: server sessions (stdio, HTTP `Mcp-Session-Id`, GET stream), input requests as server-to-client requests, client era probe and `initialize` fallback, SSE resumption | `mcp/server.h`, `mcp/client.h`, `mcp/http.h` | done (P4) |
-| OAuth, Tasks extension | | P5, P6 |
+| Authorization: resource server (Protected Resource Metadata, Bearer challenges, a verify callback); OAuth 2.1 client (discovery, PKCE, CIMD, Dynamic Client Registration, step-up, refresh, token store callbacks) on libcurl; loopback redirect helper and browser launcher | `mcp/auth.h`, `mcp/oauth.h` | done (P5), review pending |
+| Tasks extension | | P6 |
 
 Conformance with the [MCP conformance suite](https://github.com/modelcontextprotocol/conformance)
 (`tests/conformance/`, CI jobs `conformance` and `conformance-client`):
 
 - Server, `--requirements 2026-07-28`: everything passes except the Tasks extension (P6).
 - Server, `--requirements 2025-11-25`: all 33 scenarios pass.
-- Client: all non-authorization scenarios of both revisions pass with
-  `examples/everything_client` (7 for 2026-07-28, 4 for 2025-11-25).
-
-Authorization arrives in P5.
+- Client: with `examples/everything_client`, all 11 core scenarios of both revisions pass (7 for
+  2026-07-28, 4 for 2025-11-25), and so do the 39 authorization scenarios outside the extensions
+  (25 for 2026-07-28, 14 for 2025-11-25).
 
 ## Building
 

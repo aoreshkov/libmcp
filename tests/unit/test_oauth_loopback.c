@@ -1,0 +1,432 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * The loopback redirect helper (RFC 8252 §7.3), against a scripted browser
+ * on another thread, and the system browser launcher.
+ */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "mcp/oauth.h"
+#include "sys.h"
+#include "utest.h"
+
+#if defined(_WIN32)
+typedef SOCKET tsock;
+#  define TBAD INVALID_SOCKET
+static void tclose(tsock s)
+{
+    closesocket(s);
+}
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+typedef int tsock;
+#  define TBAD (-1)
+static void tclose(tsock s)
+{
+    close(s);
+}
+#endif
+
+static void sleep_ms(unsigned ms)
+{
+#if defined(_WIN32)
+    Sleep(ms);
+#else
+    struct timespec ts = {(time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L};
+    (void)nanosleep(&ts, NULL);
+#endif
+}
+
+static uint16_t port_of(const char *redirect_uri)
+{
+    return (uint16_t)strtoul(redirect_uri + strlen("http://127.0.0.1:"), NULL, 10);
+}
+
+static tsock tconnect(uint16_t port)
+{
+    tsock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == TBAD) {
+        return TBAD;
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) {
+        tclose(s);
+        return TBAD;
+    }
+    return s;
+}
+
+/* Sends one request and reads the answer until the server closes. Returns its status. */
+static int request(uint16_t port, const char *req, char *resp, size_t cap)
+{
+    resp[0] = '\0';
+    tsock s = tconnect(port);
+    if (s == TBAD) {
+        return -1;
+    }
+    (void)send(s, req, (int)strlen(req), 0);
+    size_t len = 0;
+    for (;;) {
+        long n = (long)recv(s, resp + len, (int)(cap - 1 - len), 0);
+        if (n <= 0) {
+            break;
+        }
+        len += (size_t)n;
+        if (len + 1 == cap) {
+            break;
+        }
+    }
+    resp[len] = '\0';
+    tclose(s);
+    int status = -1;
+    return sscanf(resp, "HTTP/1.1 %d", &status) == 1 ? status : -1;
+}
+
+/* ---- A scripted browser ---------------------------------------------------------------- */
+
+enum browser_mode {
+    BROWSER_NONE,     /* the user never comes back */
+    BROWSER_STRAYS,   /* stray requests first, then the redirect */
+    BROWSER_REDIRECT, /* only the redirect */
+    BROWSER_CANCEL    /* the application gives up */
+};
+
+typedef struct browser {
+    enum browser_mode mode;
+    mcp_oauth_loopback *lb;
+    uint16_t port;
+    const char *query; /* the redirect's query */
+    int opened;
+    mcp_status open_result;
+    int status[6];
+    char page[2048]; /* the redirect's answer */
+    mcp__thread th;
+    bool running;
+} browser;
+
+static browser g_br;
+
+static void browse(void *arg)
+{
+    browser *b = arg;
+    char req[1024];
+    char resp[2048];
+    if (b->mode == BROWSER_CANCEL) {
+        sleep_ms(50);
+        mcp_oauth_loopback_cancel(b->lb);
+        return;
+    }
+    tsock idle = TBAD;
+    if (b->mode == BROWSER_STRAYS) {
+        idle = tconnect(b->port); /* a speculative connection that never sends anything */
+        (void)snprintf(req, sizeof req, "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+                       (unsigned)b->port);
+        b->status[0] = request(b->port, req, resp, sizeof resp);
+        (void)snprintf(
+            req, sizeof req,
+            "GET /callback?code=forged&state=other HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+            (unsigned)b->port);
+        b->status[1] = request(b->port, req, resp, sizeof resp);
+        (void)snprintf(req, sizeof req,
+                       "GET /callback?%s HTTP/1.1\r\nHost: attacker.example:%u\r\n\r\n", b->query,
+                       (unsigned)b->port);
+        b->status[2] = request(b->port, req, resp, sizeof resp);
+        (void)snprintf(
+            req, sizeof req,
+            "POST /callback?%s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 0\r\n\r\n",
+            b->query, (unsigned)b->port);
+        b->status[3] = request(b->port, req, resp, sizeof resp);
+        b->status[4] =
+            request(b->port, "GET /callback HTTP/1.1\r\nHost\r\n\r\n", resp, sizeof resp);
+    }
+    (void)snprintf(req, sizeof req, "GET /callback?%s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+                   b->query, (unsigned)b->port);
+    b->status[5] = request(b->port, req, b->page, sizeof b->page);
+    if (idle != TBAD) {
+        tclose(idle);
+    }
+}
+
+static mcp_status open_url(void *user, const char *url)
+{
+    browser *b = user;
+    b->opened++;
+    if (strncmp(url, "https://as.example/authorize?", 29) != 0 || b->open_result != MCP_OK) {
+        return b->open_result != MCP_OK ? b->open_result : MCP_ERR_PROTOCOL;
+    }
+    if (b->mode != BROWSER_NONE) {
+        b->running = mcp__thread_create(&b->th, browse, b) == MCP_OK;
+    }
+    return MCP_OK;
+}
+
+static void browser_join(browser *b)
+{
+    if (b->running) {
+        mcp__thread_join(&b->th);
+        b->running = false;
+    }
+}
+
+static mcp_oauth_loopback *make_loopback(uint32_t timeout_ms)
+{
+    memset(&g_br, 0, sizeof g_br);
+    mcp_oauth_loopback_options o = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+    o.timeout_ms = timeout_ms;
+    o.open_url = open_url;
+    o.user = &g_br;
+    mcp_oauth_loopback *lb = NULL;
+    if (mcp_oauth_loopback_create(&o, &lb) != MCP_OK) {
+        return NULL;
+    }
+    g_br.lb = lb;
+    g_br.port = port_of(mcp_oauth_loopback_redirect_uri(lb));
+    return lb;
+}
+
+/* ---- Tests ----------------------------------------------------------------------------- */
+
+UTEST(oauth_loopback, options_are_validated)
+{
+    mcp_oauth_loopback *lb = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_loopback_create(NULL, NULL));
+    static const char *const bad_paths[] = {"",     "callback", "/a b",        "/a?x",
+                                            "/a#x", "/a%20",    "/caf\xc3\xa9"};
+    for (size_t i = 0; i < sizeof bad_paths / sizeof bad_paths[0]; i++) {
+        mcp_oauth_loopback_options o = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+        o.path = bad_paths[i];
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_loopback_create(&o, &lb));
+        EXPECT_TRUE(lb == NULL);
+    }
+    mcp_oauth_loopback_options o = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+    o.struct_size = 0;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_loopback_create(&o, &lb));
+
+    /* The defaults: a port the system chose, "/callback". */
+    ASSERT_EQ(MCP_OK, mcp_oauth_loopback_create(NULL, &lb));
+    const char *uri = mcp_oauth_loopback_redirect_uri(lb);
+    EXPECT_EQ(0, strncmp(uri, "http://127.0.0.1:", 17));
+    uint16_t port = port_of(uri);
+    EXPECT_NE(0, port);
+    char want[64];
+    (void)snprintf(want, sizeof want, "http://127.0.0.1:%u/callback", (unsigned)port);
+    EXPECT_STREQ(want, uri);
+
+    /* What authorize refuses before showing anything. */
+    char out[256];
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+              mcp_oauth_loopback_authorize(lb, "https://as.example/a?state=s",
+                                           "http://127.0.0.1:1/callback", out, sizeof out));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+              mcp_oauth_loopback_authorize(lb, "https://as.example/a?x=1", uri, out, sizeof out));
+    EXPECT_EQ(
+        MCP_ERR_INVALID_ARGUMENT,
+        mcp_oauth_loopback_authorize(lb, "https://as.example/a?state=", uri, out, sizeof out));
+    EXPECT_EQ(
+        MCP_ERR_INVALID_ARGUMENT,
+        mcp_oauth_loopback_authorize(lb, "https://as.example/a#?state=s", uri, out, sizeof out));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+              mcp_oauth_loopback_authorize(lb, "https://as.example/a?state=s", uri, NULL, 0));
+    EXPECT_EQ(
+        MCP_ERR_INVALID_ARGUMENT,
+        mcp_oauth_loopback_authorize(NULL, "https://as.example/a?state=s", uri, out, sizeof out));
+    mcp_oauth_loopback_destroy(lb);
+
+    /* A fixed port and path; the port can be taken again once it is free, not before. */
+    o = (mcp_oauth_loopback_options)MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+    o.port = port;
+    o.path = "/oauth/cb-1.x_~";
+    ASSERT_EQ(MCP_OK, mcp_oauth_loopback_create(&o, &lb));
+    (void)snprintf(want, sizeof want, "http://127.0.0.1:%u/oauth/cb-1.x_~", (unsigned)port);
+    EXPECT_STREQ(want, mcp_oauth_loopback_redirect_uri(lb));
+    mcp_oauth_loopback *second = NULL;
+    EXPECT_EQ(MCP_ERR_IO, mcp_oauth_loopback_create(&o, &second));
+    EXPECT_TRUE(second == NULL);
+    mcp_oauth_loopback_destroy(lb);
+
+    EXPECT_TRUE(mcp_oauth_loopback_redirect_uri(NULL) == NULL);
+    mcp_oauth_loopback_cancel(NULL);
+    mcp_oauth_loopback_destroy(NULL);
+}
+
+UTEST(oauth_loopback, captures_the_redirect)
+{
+    mcp_oauth_loopback *lb = make_loopback(10000);
+    ASSERT_TRUE(lb != NULL);
+    const char *uri = mcp_oauth_loopback_redirect_uri(lb);
+
+    /*
+     * Stray requests are refused and the wait goes on: another path, a forged
+     * state, another Host (DNS rebinding), another method, a malformed head,
+     * and an idle connection. The state matches after decoding.
+     */
+    g_br.mode = BROWSER_STRAYS;
+    g_br.query = "code=abc&state=a%2bb%2f&iss=https%3A%2F%2Fas.example";
+    char out[512];
+    EXPECT_EQ(MCP_OK, mcp_oauth_loopback_authorize(
+                          lb, "https://as.example/authorize?client_id=c&state=a%2Bb%2F&x=1", uri,
+                          out, sizeof out));
+    browser_join(&g_br);
+    EXPECT_EQ(1, g_br.opened);
+    EXPECT_EQ(404, g_br.status[0]);
+    EXPECT_EQ(400, g_br.status[1]);
+    EXPECT_EQ(400, g_br.status[2]);
+    EXPECT_EQ(405, g_br.status[3]);
+    EXPECT_EQ(400, g_br.status[4]);
+    EXPECT_EQ(200, g_br.status[5]);
+    char want[512];
+    (void)snprintf(want, sizeof want, "%s?%s", uri, g_br.query);
+    EXPECT_STREQ(want, out);
+    EXPECT_TRUE(strstr(g_br.page, "Content-Type: text/html; charset=utf-8\r\n") != NULL);
+    EXPECT_TRUE(strstr(g_br.page, "Cache-Control: no-store\r\n") != NULL);
+    EXPECT_TRUE(strstr(g_br.page, "Referrer-Policy: no-referrer\r\n") != NULL);
+    EXPECT_TRUE(strstr(g_br.page, "Authorization complete") != NULL);
+
+    /* The same helper, again: a denial is passed on for the OAuth client to report. */
+    g_br.mode = BROWSER_REDIRECT;
+    g_br.query = "error=access_denied&state=s2";
+    EXPECT_EQ(MCP_OK, mcp_oauth_loopback_authorize(lb, "https://as.example/authorize?state=s2", uri,
+                                                   out, sizeof out));
+    browser_join(&g_br);
+    (void)snprintf(want, sizeof want, "%s?%s", uri, g_br.query);
+    EXPECT_STREQ(want, out);
+    EXPECT_TRUE(strstr(g_br.page, "not granted") != NULL);
+
+    /* A redirect URL longer than the buffer. */
+    g_br.query = "code=abc&state=s3";
+    EXPECT_EQ(MCP_ERR_BUFFER_TOO_SMALL,
+              mcp_oauth_loopback_authorize(lb, "https://as.example/authorize?state=s3", uri, out,
+                                           strlen(uri) + 4));
+    browser_join(&g_br);
+    EXPECT_EQ(500, g_br.status[5]);
+    EXPECT_STREQ("", out);
+    mcp_oauth_loopback_destroy(lb);
+}
+
+UTEST(oauth_loopback, times_out_and_cancels)
+{
+    mcp_oauth_loopback *lb = make_loopback(200);
+    ASSERT_TRUE(lb != NULL);
+    const char *uri = mcp_oauth_loopback_redirect_uri(lb);
+    const char *url = "https://as.example/authorize?state=s";
+    char out[256];
+
+    /* Nobody comes back. */
+    uint64_t t0 = mcp__mono_ms();
+    EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
+    EXPECT_GE(mcp__mono_ms() - t0, (uint64_t)190);
+    EXPECT_EQ(1, g_br.opened);
+
+    /* Cancelled before the wait: the URL is not shown, and the next wait is not cancelled. */
+    mcp_oauth_loopback_cancel(lb);
+    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
+    EXPECT_EQ(1, g_br.opened);
+    EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
+    EXPECT_EQ(2, g_br.opened);
+
+    /* Cancelled from another thread during the wait. */
+    g_br.mode = BROWSER_CANCEL;
+    t0 = mcp__mono_ms();
+    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
+    browser_join(&g_br);
+    EXPECT_LT(mcp__mono_ms() - t0, (uint64_t)190);
+
+    /* The URL could not be shown: its status is returned. */
+    g_br.mode = BROWSER_NONE;
+    g_br.open_result = MCP_ERR_UNSUPPORTED;
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
+    mcp_oauth_loopback_destroy(lb);
+}
+
+UTEST(oauth_loopback, opens_only_web_urls)
+{
+    static const char *const bad[] = {
+        "file:///etc/passwd",      "javascript:alert(1)",
+        "ftp://a.example/",        "https://",
+        "https://a.example/ b",    "https://a.example/\n",
+        "https://a.example/\"x\"", "https://a.example/caf\xc3\xa9",
+        "-https://a.example/",     "mailto:a@example.com",
+        "https://a.example/a|b",   "https://a.example/<x>",
+        "https://a.example/a\\b",  "https://a.example/`id`",
+        "https://a.example/{x}",   "https://a.example/a^b",
+    };
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_open_browser(NULL));
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_open_browser(bad[i]));
+    }
+}
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+/* xdg-open, replaced by a script that records its argument. */
+UTEST(oauth_loopback, launches_xdg_open)
+{
+    char dir[] = "/tmp/mcp-xdg-XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char script[64];
+    char opened[64];
+    char tmp[64];
+    (void)snprintf(script, sizeof script, "%s/xdg-open", dir);
+    (void)snprintf(opened, sizeof opened, "%s/opened", dir);
+    (void)snprintf(tmp, sizeof tmp, "%s/opened.tmp", dir);
+    FILE *f = fopen(script, "w");
+    ASSERT_TRUE(f != NULL);
+    (void)fprintf(f, "#!/bin/sh\nprintf '%%s' \"$1\" > '%s' && mv '%s' '%s'\n", tmp, tmp, opened);
+    (void)fclose(f);
+    ASSERT_EQ(0, chmod(script, 0700));
+
+    const char *old = getenv("PATH");
+    char *saved = old != NULL ? strdup(old) : NULL;
+    char path[128];
+    (void)snprintf(path, sizeof path, "%s:/usr/bin:/bin", dir);
+    ASSERT_EQ(0, setenv("PATH", path, 1));
+    const char *url = "https://as.example/authorize?a=1&b=$(id);c='x'&d=%22";
+    EXPECT_EQ(MCP_OK, mcp_oauth_open_browser(url));
+    char got[256] = "";
+    for (int i = 0; i < 500 && got[0] == '\0'; i++) { /* it runs in the background */
+        f = fopen(opened, "r");
+        if (f != NULL) {
+            size_t n = fread(got, 1, sizeof got - 1, f);
+            got[n] = '\0';
+            (void)fclose(f);
+        } else {
+            sleep_ms(10);
+        }
+    }
+    EXPECT_STREQ(url, got);
+
+    /* No xdg-open on PATH. */
+    (void)snprintf(path, sizeof path, "%s/none", dir);
+    ASSERT_EQ(0, setenv("PATH", path, 1));
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_open_browser(url));
+
+    if (saved != NULL) {
+        (void)setenv("PATH", saved, 1);
+        free(saved);
+    } else {
+        (void)unsetenv("PATH");
+    }
+    (void)unlink(opened);
+    (void)unlink(script);
+    (void)rmdir(dir);
+}
+#endif

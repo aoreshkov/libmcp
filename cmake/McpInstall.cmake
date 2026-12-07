@@ -41,7 +41,7 @@ install(FILES
   DESTINATION ${MCP_CMAKE_DIR})
 
 if(WIN32)
-  set(MCP_PC_LIBS_PRIVATE "-lbcrypt -lws2_32")
+  set(MCP_PC_LIBS_PRIVATE "-lbcrypt -lws2_32 -lshell32 -lole32")
 else()
   set(MCP_PC_LIBS_PRIVATE "-lm -pthread")
 endif()

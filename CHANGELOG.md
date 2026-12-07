@@ -49,7 +49,10 @@ Nothing has been released yet. The first release will be 0.1.0.
   refresh token is used after fetching only the issuer's metadata. Tokens are dropped, and the
   store told, when they are refused or the server names another issuer or resource.
   `mcp_oauth_credentials` has a `token_endpoint_auth_method` field, so initialize it with
-  designated initializers.
+  designated initializers. For native applications, `mcp_oauth_loopback` supplies the redirect
+  URI and the `authorize` callback: it listens at `127.0.0.1` (RFC 8252), opens the system browser
+  (`mcp_oauth_open_browser()`), and captures the redirect that carries the request's `state`. It
+  works without libcurl.
 - Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
   GET stream), input requests sent as server-to-client requests, a client era probe with
   `initialize` fallback, and SSE resumption.
