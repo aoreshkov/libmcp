@@ -1,6 +1,6 @@
 # MCP C SDK: Implementation Plan
 
-Status: draft v2, 2026-12-05 (owner decisions recorded in §11). Progress (§12) updated 2026-12-06: P0–P4 verified in CI, P5 next.
+Status: draft v2, 2026-12-05 (owner decisions recorded in §11). Progress (§12) updated 2026-12-07: P0–P4 verified in CI, P5 next.
 Project: repo `libmcp` (github.com/aoreshkov/libmcp), library `libmcp`, CMake package `mcp`, licence Apache-2.0. Community implementation and candidate official SDK
 Target spec: **MCP 2026-07-28** (current), with dual-era support for **2025-11-25** (legacy)
 Target quality bar: **SEP-1730 Tier 2 at 1.0, then Tier 1**
@@ -533,7 +533,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 - **Tests per platform**:
   - macOS dev, macOS ASan and MinGW run all 13 CTest entries: unit, schema checks, wire goldens for both revisions, the freestanding check and the seven fuzz seed replays.
   - The release presets, MSVC and clang-cl run the same set without the seed replays (6 entries).
-  - The built-in HTTP server's loopback tests run on every platform. The stdio client tests are compiled out on Windows, where the client is still unsupported.
+  - The built-in HTTP server's loopback tests run on every platform. The stdio client tests run on every platform since `6bdce3f` (run `47762422540`, all 22 jobs green).
   - The libcurl HTTP client is built and tested on Linux, macOS and MinGW. MSVC and clang-cl build without it, since those runners have no libcurl.
 - **Conformance**: CI runs both requirement sets.
   - Server: 2026-07-28, with only the `tasks-*` scenarios in the baseline, and 2025-11-25 at 80/80 checks.
@@ -554,7 +554,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 
 ### Next (as of 2026-12-06)
 
-1. **Windows stdio client**: implemented 2026-12-07, pending Windows CI.
+1. **Windows stdio client**: done 2026-12-07 (`6bdce3f`). MinGW, MSVC and clang-cl CI pass (run `47762422540`), and the tests also passed on a Windows 11 host from a local MinGW cross build.
    - `CreateProcessW` with an explicit handle list, started suspended and placed in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
    - Overlapped named pipes on the client's side, ordinary synchronous handles on the server's side, and `WaitForMultipleObjects` in `poll`.
    - Arguments quoted for the Microsoft C runtime's parser. PATH lookup like `posix_spawnp`: `.exe` is tried first, and the current directory is not searched.
