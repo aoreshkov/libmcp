@@ -9,7 +9,8 @@
 # stdio directly, except:
 #   - files named platform_*.c / platform_*.h (the platform layer),
 #   - files in _exempt (replaceable backends that wrap third-party code), and
-#   - files under _hosted_dirs (transports).
+#   - files under _hosted_paths (transports, and the OAuth client, which
+#     makes its own HTTP requests).
 #
 # Together with the mcp_freestanding_check CMake target (-ffreestanding), this
 # keeps a future freestanding/RTOS port possible.
@@ -25,8 +26,9 @@ set(_allowed
   intrin.h) # MSVC compiler intrinsics (atomics), no OS calls
 set(_exempt
   core/json_yyjson.c) # JSON backend: includes yyjson.c, math.h, stdio.h, stdlib.h
-set(_hosted_dirs
-  transport/) # transports drive the engine with OS I/O by design
+set(_hosted_paths
+  transport/ # transports drive the engine with OS I/O by design
+  auth/oauth_client.c) # discovery, registration and token requests on libcurl
 set(_forbidden "malloc|calloc|realloc|free|printf|fprintf|abort|exit")
 
 # Removes /* */ and // comments, scanning left to right like a C lexer would
@@ -83,7 +85,7 @@ foreach(rel IN LISTS _files)
     continue()
   endif()
   set(hosted FALSE)
-  foreach(dir IN LISTS _hosted_dirs)
+  foreach(dir IN LISTS _hosted_paths)
     string(FIND "${rel}" "${dir}" at)
     if(at EQUAL 0)
       set(hosted TRUE)

@@ -185,7 +185,7 @@ jobs:
       - name: Install the pinned conformance suite (no lifecycle scripts)
         working-directory: tests/conformance
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Run the core client conformance scenarios
+      - name: Run the core and authorization client conformance scenarios
         env:
           MCP_CONFORMANCE_OUT: conformance-client-results
         run: tests/conformance/run_client.sh build/dev/examples/everything_client

@@ -36,6 +36,7 @@ add_executable(mcp_unit_tests
   unit/test_stdio.c
   unit/test_stdio_client.c
   unit/test_http_client.c
+  unit/test_oauth.c
   unit/test_uritemplate.c
   unit/test_utf8.c)
 target_link_libraries(mcp_unit_tests PRIVATE mcp_testlib)

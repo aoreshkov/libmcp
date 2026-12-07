@@ -1020,7 +1020,7 @@ static void probe_done(mcp_client_request *rq)
     }
     /* Not a legacy signal: the connection failed, or the application gave up. */
     bool failed = st == MCP_ERR_CANCELLED || st == MCP_ERR_NO_MEMORY ||
-                  st == MCP_ERR_INVALID_ARGUMENT ||
+                  st == MCP_ERR_INVALID_ARGUMENT || st == MCP_ERR_UNAUTHORIZED ||
                   ((st == MCP_ERR_IO || st == MCP_ERR_TIMEOUT) && c->http &&
                    (rq->http_status == 0 || rq->http_status >= 500)) ||
                   (st == MCP_ERR_IO && !c->http);

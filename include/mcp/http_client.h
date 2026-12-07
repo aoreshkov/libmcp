@@ -14,6 +14,7 @@
 
 #include "mcp/client.h"
 #include "mcp/config.h"
+#include "mcp/oauth.h"
 
 MCP_BEGIN_DECLS
 
@@ -31,6 +32,13 @@ typedef struct mcp_http_client_options {
      */
     void (*configure)(void *user, void *curl_easy);
     void *user;
+    /**
+     * Authorization (mcp/oauth.h): sends its token for this server and
+     * authorizes when the server answers 401 or 403. Not owned: it must
+     * outlive the transport. NULL: a 401 or 403 fails the request with
+     * #MCP_ERR_UNAUTHORIZED.
+     */
+    mcp_oauth_client *oauth;
 } mcp_http_client_options;
 
 #define MCP_HTTP_CLIENT_OPTIONS_INIT {.struct_size = (uint32_t)sizeof(mcp_http_client_options)}

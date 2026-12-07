@@ -1,0 +1,603 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * The OAuth client: its parsers, and the whole flow over loopback against the
+ * library's own resource server and a minimal authorization server.
+ */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#endif
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "mcp/client.h"
+#include "mcp/http.h"
+#include "mcp/http_client.h"
+#include "mcp/oauth.h"
+#include "mcp/server.h"
+#include "oauth_internal.h"
+#include "sys.h"
+#include "utest.h"
+
+#if !defined(_WIN32)
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
+
+/* ---- Parsers -------------------------------------------------------------------------- */
+
+static bool view_is(mcp_str v, const char *want)
+{
+    return mcp_str_eq(v, mcp_str_from_cstr(want));
+}
+
+UTEST(oauth, parses_bearer_challenges)
+{
+    mcp__bearer_challenge ch;
+    mcp__oauth_parse_challenge(
+        MCP_STR("Bearer resource_metadata=\"https://a.example/.well-known/x\", scope=\"a b\""),
+        &ch);
+    EXPECT_TRUE(ch.found);
+    EXPECT_TRUE(view_is(ch.resource_metadata, "https://a.example/.well-known/x"));
+    EXPECT_TRUE(view_is(ch.scope, "a b"));
+    EXPECT_EQ((size_t)0, ch.error.len);
+
+    /* Another scheme first (with token68), case-insensitive names, a token value. */
+    mcp__oauth_parse_challenge(
+        MCP_STR("Basic YWxhZGRpbjpvcGVuc2VzYW1l==, bearer Error=insufficient_scope ,SCOPE=\"x\""),
+        &ch);
+    EXPECT_TRUE(ch.found);
+    EXPECT_TRUE(view_is(ch.error, "insufficient_scope"));
+    EXPECT_TRUE(view_is(ch.scope, "x"));
+
+    /* Parameters of a later challenge are not the Bearer one's. */
+    mcp__oauth_parse_challenge(MCP_STR("Bearer realm=\"r\", DPoP scope=\"other\""), &ch);
+    EXPECT_TRUE(ch.found);
+    EXPECT_EQ((size_t)0, ch.scope.len);
+
+    /* An escaped value is ignored; the first occurrence wins. */
+    mcp__oauth_parse_challenge(MCP_STR("Bearer scope=\"a\\\"b\", scope=\"c\", scope=\"d\""), &ch);
+    EXPECT_TRUE(view_is(ch.scope, "c"));
+
+    mcp__oauth_parse_challenge(MCP_STR("Basic realm=\"x\""), &ch);
+    EXPECT_FALSE(ch.found);
+    mcp__oauth_parse_challenge(MCP_STR("Bearer scope=\"unterminated"), &ch);
+    EXPECT_TRUE(ch.found);
+    EXPECT_EQ((size_t)0, ch.scope.len);
+    mcp__oauth_parse_challenge(MCP_STR(""), &ch);
+    EXPECT_FALSE(ch.found);
+}
+
+UTEST(oauth, resource_must_name_the_server)
+{
+    static const struct {
+        const char *resource, *server;
+        bool ok;
+    } cases[] = {
+        {"https://a.example/mcp", "https://a.example/mcp", true},
+        {"https://a.example", "https://a.example/mcp", true},
+        {"https://a.example/", "https://a.example/mcp", true},
+        {"HTTPS://A.EXAMPLE:443/mcp", "https://a.example/mcp", true},
+        {"https://a.example/mcp", "https://a.example/mcp/sub", true},
+        {"https://a.example/mc", "https://a.example/mcp", false},
+        {"https://a.example/mcp/sub", "https://a.example/mcp", false},
+        {"https://evil.example/mcp", "https://a.example/mcp", false},
+        {"http://a.example/mcp", "https://a.example/mcp", false},
+        {"https://a.example:8443/mcp", "https://a.example/mcp", false},
+        {"https://a.example/mcp#f", "https://a.example/mcp", false},
+        {"https://a.example/mcp?t=1", "https://a.example/mcp", false},
+        {"https://a.example/mcp?t=1", "https://a.example/mcp?t=1", true},
+        {"https://u@a.example/mcp", "https://a.example/mcp", false},
+        {"mcp", "https://a.example/mcp", false},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        EXPECT_EQ(cases[i].ok, mcp__oauth_resource_covers(mcp_str_from_cstr(cases[i].resource),
+                                                          mcp_str_from_cstr(cases[i].server)));
+    }
+}
+
+#if !MCP_HAS_HTTP_CLIENT
+
+UTEST(oauth, unavailable_without_libcurl)
+{
+    mcp_oauth_client_options o = MCP_OAUTH_CLIENT_OPTIONS_INIT;
+    mcp_oauth_client *oc = NULL;
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_client_create(&o, &oc));
+}
+
+#else
+
+/* ---- A minimal authorization server ----------------------------------------------------- */
+
+#  if defined(_WIN32)
+typedef SOCKET tsock;
+#    define TBAD INVALID_SOCKET
+static void tclose(tsock s)
+{
+    closesocket(s);
+}
+#  else
+typedef int tsock;
+#    define TBAD (-1)
+static void tclose(tsock s)
+{
+    close(s);
+}
+#  endif
+
+typedef struct as_state {
+    tsock listener;
+    uint16_t port;
+    atomic_int stop;
+    atomic_int registrations;
+    atomic_int code_grants;
+    atomic_int refresh_grants;
+    atomic_int bad_requests; /* token requests without PKCE or resource */
+} as_state;
+
+static as_state g_as;
+static char g_resource[96]; /* the MCP server's resource identifier */
+
+static tsock listen_loopback(uint16_t *port)
+{
+    tsock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == TBAD) {
+        return TBAD;
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof a;
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, 8) != 0 ||
+        getsockname(s, (struct sockaddr *)&a, &len) != 0) {
+        tclose(s);
+        return TBAD;
+    }
+    *port = ntohs(a.sin_port);
+    return s;
+}
+
+/* Wakes the accept() of serve_as() so that it sees the stop flag. */
+static void wake(uint16_t port)
+{
+    tsock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == TBAD) {
+        return;
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    (void)connect(s, (struct sockaddr *)&a, sizeof a);
+    tclose(s);
+}
+
+static void reply(tsock s, int status, const char *json)
+{
+    char head[256];
+    int n = snprintf(head, sizeof head,
+                     "HTTP/1.1 %d X\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                     status, strlen(json));
+    (void)send(s, head, n, 0);
+    (void)send(s, json, (int)strlen(json), 0);
+}
+
+/* Reads one request (head and Content-Length body) into buf. */
+static bool read_request(tsock s, char *buf, size_t cap)
+{
+    size_t len = 0;
+    buf[0] = '\0';
+    char *body = NULL;
+    size_t want = 0;
+    for (;;) {
+        if (body == NULL && (body = strstr(buf, "\r\n\r\n")) != NULL) {
+            body += 4;
+            const char *cl = strstr(buf, "Content-Length: ");
+            want = cl != NULL ? (size_t)strtoul(cl + 16, NULL, 10) : 0;
+        }
+        if (body != NULL && len - (size_t)(body - buf) >= want) {
+            return true;
+        }
+        if (len + 1 >= cap) {
+            return false;
+        }
+        long n = (long)recv(s, buf + len, (int)(cap - 1 - len), 0);
+        if (n <= 0) {
+            return false;
+        }
+        len += (size_t)n;
+        buf[len] = '\0';
+    }
+}
+
+static void serve_as(void *arg)
+{
+    (void)arg;
+    static char req[8192];
+    char json[1024];
+    char issuer[64];
+    (void)snprintf(issuer, sizeof issuer, "http://127.0.0.1:%u", (unsigned)g_as.port);
+    while (!atomic_load(&g_as.stop)) {
+        tsock s = accept(g_as.listener, NULL, NULL);
+        if (s == TBAD) {
+            break;
+        }
+        if (atomic_load(&g_as.stop) || !read_request(s, req, sizeof req)) {
+            tclose(s);
+            continue;
+        }
+        if (strncmp(req, "GET /.well-known/oauth-authorization-server ", 44) == 0) {
+            (void)snprintf(json, sizeof json,
+                           "{\"issuer\":\"%s\",\"authorization_endpoint\":\"%s/authorize\","
+                           "\"token_endpoint\":\"%s/token\",\"registration_endpoint\":\"%s/"
+                           "register\",\"code_challenge_methods_supported\":[\"S256\"],"
+                           "\"token_endpoint_auth_methods_supported\":[\"none\"],"
+                           "\"authorization_response_iss_parameter_supported\":true}",
+                           issuer, issuer, issuer, issuer);
+            reply(s, 200, json);
+        } else if (strncmp(req, "POST /register ", 15) == 0) {
+            atomic_fetch_add(&g_as.registrations, 1);
+            reply(s, 201, "{\"client_id\":\"dyn-1\",\"token_endpoint_auth_method\":\"none\"}");
+        } else if (strncmp(req, "POST /token ", 12) == 0 &&
+                   strstr(req, "grant_type=authorization_code") != NULL) {
+            if (strstr(req, "code=the-code") == NULL || strstr(req, "code_verifier=") == NULL ||
+                strstr(req, "client_id=dyn-1") == NULL || strstr(req, "resource=") == NULL) {
+                atomic_fetch_add(&g_as.bad_requests, 1);
+                reply(s, 400, "{\"error\":\"invalid_grant\"}");
+            } else if (atomic_fetch_add(&g_as.code_grants, 1) == 0) {
+                reply(s, 200,
+                      "{\"access_token\":\"tok-1\",\"token_type\":\"Bearer\","
+                      "\"refresh_token\":\"ref-1\",\"expires_in\":3600}");
+            } else {
+                reply(s, 200, "{\"access_token\":\"tok-3\",\"token_type\":\"Bearer\"}");
+            }
+        } else if (strncmp(req, "POST /token ", 12) == 0 &&
+                   strstr(req, "grant_type=refresh_token&refresh_token=ref-1") != NULL) {
+            atomic_fetch_add(&g_as.refresh_grants, 1);
+            reply(s, 200, "{\"access_token\":\"tok-2\",\"token_type\":\"bearer\"}");
+        } else {
+            reply(s, 404, "{\"error\":\"not_found\"}");
+        }
+        tclose(s);
+    }
+}
+
+/* ---- The protected MCP server ------------------------------------------------------------ */
+
+static atomic_int g_revoked; /* tok-1 no longer accepted */
+
+static mcp_status verify(void *ctx, mcp_str token, mcp_auth_grant *g)
+{
+    (void)ctx;
+    const char *scopes = NULL;
+    if (mcp_str_eq(token, MCP_STR("tok-1")) && !atomic_load(&g_revoked)) {
+        scopes = "mcp:tools";
+    } else if (mcp_str_eq(token, MCP_STR("tok-2"))) {
+        scopes = "mcp:tools";
+    } else if (mcp_str_eq(token, MCP_STR("tok-3"))) {
+        scopes = "mcp:tools mcp:admin";
+    }
+    if (scopes == NULL) {
+        return MCP_ERR_NOT_FOUND;
+    }
+    if (mcp_auth_grant_set_subject(g, MCP_STR("alice")) != MCP_OK ||
+        mcp_auth_grant_add_audience(g, mcp_str_from_cstr(g_resource)) != MCP_OK ||
+        mcp_auth_grant_add_scopes(g, mcp_str_from_cstr(scopes)) != MCP_OK) {
+        return MCP_ERR_INTERNAL;
+    }
+    return MCP_OK;
+}
+
+static mcp_status op_scopes(void *ctx, mcp_str method, mcp_str name, const mcp_str **scopes,
+                            size_t *count)
+{
+    (void)ctx;
+    static const mcp_str admin[] = {MCP_STR_INIT("mcp:admin")};
+    if (mcp_str_eq(method, MCP_STR("tools/call")) && mcp_str_eq(name, MCP_STR("admin"))) {
+        *scopes = admin;
+        *count = 1;
+    }
+    return MCP_OK;
+}
+
+static mcp_status h_whoami(mcp_call *call, void *user)
+{
+    (void)user;
+    return mcp_call_add_text(call, mcp_call_principal(call));
+}
+
+static mcp_status h_admin(mcp_call *call, void *user)
+{
+    (void)user;
+    return mcp_call_add_text(call, mcp_call_has_scope(call, MCP_STR("mcp:admin"))
+                                       ? MCP_STR("admin")
+                                       : MCP_STR("not admin"));
+}
+
+static mcp_server *make_server(void)
+{
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.info.name = MCP_STR("protected");
+    o.info.version = MCP_STR("1");
+    mcp_server *srv = NULL;
+    if (mcp_server_create(&o, &srv) != MCP_OK) {
+        return NULL;
+    }
+    mcp_tool_def t = MCP_TOOL_DEF_INIT;
+    t.name = MCP_STR("whoami");
+    t.fn = h_whoami;
+    mcp_status st = mcp_server_add_tool(srv, &t);
+    t.name = MCP_STR("admin");
+    t.fn = h_admin;
+    if (st == MCP_OK) {
+        st = mcp_server_add_tool(srv, &t);
+    }
+    if (st == MCP_OK) {
+        st = mcp_server_start(srv);
+    }
+    if (st != MCP_OK) {
+        mcp_server_destroy(srv);
+        return NULL;
+    }
+    return srv;
+}
+
+static void run_server(void *arg)
+{
+    if (mcp_http_server_run(arg) != MCP_OK) {
+        return;
+    }
+}
+
+/* ---- The client side ----------------------------------------------------------------------- */
+
+static int g_authorizations;
+static char g_last_scope[128];
+static mcp_status g_authorize_result;
+
+/* The value of query parameter @p name in @p url (still percent-encoded). */
+static bool query_param(const char *url, const char *name, char *out, size_t cap)
+{
+    size_t nl = strlen(name);
+    for (const char *p = strchr(url, '?'); p != NULL; p = strchr(p + 1, '&')) {
+        if (strncmp(p + 1, name, nl) == 0 && p[1 + nl] == '=') {
+            size_t vl = strcspn(p + 2 + nl, "&#");
+            if (vl >= cap) {
+                return false;
+            }
+            memcpy(out, p + 2 + nl, vl);
+            out[vl] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The user approves at once: the authorization server's redirect, built here. */
+static mcp_status approve(void *user, const char *url, const char *redirect_uri, char *out,
+                          size_t cap)
+{
+    (void)user;
+    g_authorizations++;
+    char state[64], method[16], resource[128];
+    if (!query_param(url, "state", state, sizeof state) ||
+        !query_param(url, "code_challenge_method", method, sizeof method) ||
+        strcmp(method, "S256") != 0 || !query_param(url, "code_challenge", out, cap) ||
+        !query_param(url, "resource", resource, sizeof resource)) {
+        return MCP_ERR_PROTOCOL;
+    }
+    if (!query_param(url, "scope", g_last_scope, sizeof g_last_scope)) {
+        g_last_scope[0] = '\0';
+    }
+    if (g_authorize_result != MCP_OK) {
+        return g_authorize_result;
+    }
+    int n = snprintf(out, cap, "%s?code=the-code&state=%s&iss=http%%3A%%2F%%2F127.0.0.1%%3A%u",
+                     redirect_uri, state, (unsigned)g_as.port);
+    return n > 0 && (size_t)n < cap ? MCP_OK : MCP_ERR_BUFFER_TOO_SMALL;
+}
+
+static char g_log[512];
+
+static void on_log(void *user, const char *message)
+{
+    (void)user;
+    (void)snprintf(g_log, sizeof g_log, "%s", message);
+}
+
+static mcp_client *connect_with(const char *url, mcp_oauth_client *oc)
+{
+    mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    ho.url = url;
+    ho.connect_timeout_ms = 2000;
+    ho.oauth = oc;
+    mcp_client_transport tr;
+    if (mcp_http_client_transport_create(&ho, &tr) != MCP_OK) {
+        return NULL;
+    }
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("oauth-test");
+    o.info.version = MCP_STR("1");
+    o.request_timeout_ms = 10000;
+    mcp_client *c = NULL;
+    return mcp_client_create(&o, &tr, &c) == MCP_OK ? c : NULL;
+}
+
+static mcp_status call(mcp_client *c, const char *tool, const char *want_text, int *http)
+{
+    mcp_client_request *rq = NULL;
+    mcp_status st = mcp_client_call_tool(c, mcp_str_from_cstr(tool), MCP_STR(""), NULL, &rq);
+    if (st != MCP_OK) {
+        return st;
+    }
+    st = mcp_client_wait(rq);
+    if (http != NULL) {
+        *http = mcp_client_request_http_status(rq);
+    }
+    if (st == MCP_OK && want_text != NULL) {
+        const mcp_json *content =
+            mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("content"));
+        mcp_str t = {NULL, 0};
+        if (mcp_json_get_string(mcp_json_obj_get(mcp_json_arr_get(content, 0), MCP_STR("text")),
+                                &t) != MCP_OK ||
+            !mcp_str_eq(t, mcp_str_from_cstr(want_text))) {
+            st = MCP_ERR_PROTOCOL;
+        }
+    }
+    mcp_client_request_free(rq);
+    return st;
+}
+
+UTEST(oauth, options_are_validated)
+{
+    mcp_oauth_client *oc = NULL;
+    mcp_oauth_client_options o = MCP_OAUTH_CLIENT_OPTIONS_INIT;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(NULL, &oc));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc)); /* no redirect */
+    o.redirect_uri = "http://127.0.0.1:8765/callback";
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc)); /* no authorize */
+    o.authorize = approve;
+    o.client_metadata_url = "http://client.example/metadata.json"; /* not https */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    o.client_metadata_url = NULL;
+    o.redirect_uri = "http://127.0.0.1/callback#frag";
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    o.redirect_uri = "http://127.0.0.1:8765/callback";
+    mcp_oauth_credentials bad = {"https://as.example", NULL, NULL};
+    o.credentials = &bad;
+    o.credential_count = 1;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    mcp_oauth_credentials good = {"https://as.example", "id", "secret"};
+    o.credentials = &good;
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&o, &oc));
+    /* Nothing listens on port 1: no metadata, no token. */
+    o.log = on_log;
+    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_oauth_client_authorize(oc, "http://127.0.0.1:1/mcp"));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_authorize(oc, NULL));
+    mcp_oauth_client_destroy(oc);
+    mcp_oauth_client_destroy(NULL);
+}
+
+UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
+{
+    /* The MCP server's port is part of its resource identifier: find a free one first. */
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_server_options so = MCP_HTTP_SERVER_OPTIONS_INIT;
+    so.workers = 2;
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &so, &hs));
+    uint16_t port = mcp_http_server_port(hs);
+    mcp_http_server_destroy(hs);
+
+    memset(&g_as, 0, sizeof g_as);
+    g_as.listener = listen_loopback(&g_as.port);
+    ASSERT_TRUE(g_as.listener != TBAD);
+    char issuer[64];
+    (void)snprintf(issuer, sizeof issuer, "http://127.0.0.1:%u", (unsigned)g_as.port);
+    (void)snprintf(g_resource, sizeof g_resource, "http://127.0.0.1:%u/mcp", (unsigned)port);
+    mcp_str servers[] = {mcp_str_from_cstr(issuer)};
+    static const mcp_str supported[] = {MCP_STR_INIT("mcp:tools")};
+    mcp_auth_resource_options a = MCP_AUTH_RESOURCE_OPTIONS_INIT;
+    a.resource = mcp_str_from_cstr(g_resource);
+    a.authorization_servers = servers;
+    a.authorization_server_count = 1;
+    a.scopes_supported = supported;
+    a.scopes_supported_count = 1;
+    a.verify = verify;
+    a.operation_scopes = op_scopes;
+    so.port = port;
+    so.http.auth = &a;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &so, &hs));
+    mcp__thread th, as_th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&as_th, serve_as, NULL));
+
+    /* Without authorization: refused, and no fallback to the legacy handshake. */
+    mcp_client *plain = connect_with(g_resource, NULL);
+    ASSERT_TRUE(plain != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_discover(plain, NULL, &rq));
+    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_client_wait(rq));
+    EXPECT_EQ(401, mcp_client_request_http_status(rq));
+    mcp_client_request_free(rq);
+    int http = 0;
+    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, call(plain, "whoami", NULL, &http)); /* never sent */
+    mcp_client_destroy(plain);
+
+    mcp_oauth_client_options oo = MCP_OAUTH_CLIENT_OPTIONS_INIT;
+    oo.redirect_uri = "http://127.0.0.1:8765/callback";
+    oo.authorize = approve;
+    oo.log = on_log;
+    mcp_oauth_client *oc = NULL;
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    mcp_client *c = connect_with(g_resource, oc);
+    ASSERT_TRUE(c != NULL);
+
+    /* 401: discovery, registration, the code flow; the request is sent again. */
+    g_authorizations = 0;
+    g_authorize_result = MCP_OK;
+    EXPECT_EQ(MCP_OK, call(c, "whoami", "alice", NULL));
+    EXPECT_EQ(1, g_authorizations);
+    EXPECT_STREQ("mcp%3Atools", g_last_scope); /* scopes_supported: no scope in the challenge */
+    EXPECT_EQ(1, atomic_load(&g_as.registrations));
+    EXPECT_EQ(1, atomic_load(&g_as.code_grants));
+    EXPECT_EQ(0, atomic_load(&g_as.bad_requests));
+
+    /* The token is revoked: the refresh token gets another, without the user. */
+    atomic_store(&g_revoked, 1);
+    EXPECT_EQ(MCP_OK, call(c, "whoami", "alice", NULL));
+    EXPECT_EQ(1, g_authorizations);
+    EXPECT_EQ(1, atomic_load(&g_as.refresh_grants));
+
+    /* 403 insufficient_scope: authorized again for the union of scopes. */
+    EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(2, g_authorizations);
+    EXPECT_STREQ("mcp%3Atools%20mcp%3Aadmin", g_last_scope);
+    EXPECT_EQ(1, atomic_load(&g_as.registrations)); /* the registration is kept per issuer */
+    mcp_client_destroy(c);
+
+    /* Another client, same OAuth client: the token is reused. */
+    c = connect_with(g_resource, oc);
+    ASSERT_TRUE(c != NULL);
+    EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(2, g_authorizations);
+    mcp_client_destroy(c);
+    mcp_oauth_client_destroy(oc);
+
+    /* The user declines: the request fails, and the reason is logged. */
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    c = connect_with(g_resource, oc);
+    ASSERT_TRUE(c != NULL);
+    g_authorize_result = MCP_ERR_CANCELLED;
+    g_log[0] = '\0';
+    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, call(c, "whoami", NULL, &http));
+    EXPECT_TRUE(strstr(g_log, "abandoned") != NULL);
+    mcp_client_destroy(c);
+    mcp_oauth_client_destroy(oc);
+
+    atomic_store(&g_as.stop, 1);
+    wake(g_as.port);
+    mcp__thread_join(&as_th);
+    tclose(g_as.listener);
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}
+
+#endif /* MCP_HAS_HTTP_CLIENT */

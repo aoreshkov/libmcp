@@ -34,6 +34,15 @@ Nothing has been released yet. The first release will be 0.1.0.
   through a `verify` callback, then enforces audience, expiry, required scopes and per-operation
   scopes. Handlers get the subject from `mcp_call_principal()` and the scopes from
   `mcp_call_has_scope()`. HTTP sessions are now bound to the principal that started them.
+- Authorization for clients (`mcp/oauth.h`, with libcurl): set `mcp_http_client_options.oauth`
+  and the transport sends a Bearer token, authorizing when the server answers `401` or `403`.
+  It discovers the Protected Resource Metadata and the authorization server metadata (RFC 9728,
+  RFC 8414, OpenID Connect) and checks that both name the server and issuer exactly. It identifies
+  the client by pre-registration, a Client ID Metadata Document or Dynamic Client Registration,
+  and runs the authorization code grant with PKCE S256, `resource` (RFC 8707) and the RFC 9207
+  `iss` check. It also handles scope step-up, refresh tokens and authorization server changes.
+  The application supplies the callback that shows the authorization URL to the user. Tokens and
+  secrets are wiped when freed. A refused request fails with the new `MCP_ERR_UNAUTHORIZED`.
 - Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
   GET stream), input requests sent as server-to-client requests, a client era probe with
   `initialize` fallback, and SSE resumption.

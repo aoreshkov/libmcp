@@ -15,7 +15,7 @@
 
 UTEST(status, every_code_has_a_name)
 {
-    for (int s = MCP_OK; s <= MCP_ERR_TIMEOUT; s++) {
+    for (int s = MCP_OK; s <= MCP_ERR_UNAUTHORIZED; s++) {
         const char *name = mcp_status_str((mcp_status)s);
         ASSERT_TRUE(name != NULL);
         ASSERT_NE(0, strcmp(name, "unknown status"));

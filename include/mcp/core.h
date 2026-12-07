@@ -52,9 +52,10 @@ typedef enum mcp_status {
     MCP_PENDING = 15,        /**< The handler deferred; it will call mcp_call_complete() later. */
     MCP_INPUT_REQUIRED = 16, /**< The handler needs client input (multi round-trip request). */
     /* Client request outcomes (see mcp/client.h). */
-    MCP_ERR_RPC = 17,       /**< The peer answered with a JSON-RPC error. */
-    MCP_ERR_CANCELLED = 18, /**< The request was cancelled before it completed. */
-    MCP_ERR_TIMEOUT = 19    /**< The request did not complete in time. */
+    MCP_ERR_RPC = 17,         /**< The peer answered with a JSON-RPC error. */
+    MCP_ERR_CANCELLED = 18,   /**< The request was cancelled before it completed. */
+    MCP_ERR_TIMEOUT = 19,     /**< The request did not complete in time. */
+    MCP_ERR_UNAUTHORIZED = 20 /**< The server refused the request, and authorization failed. */
 } mcp_status;
 
 /** Returns a static, human-readable name for @p status (never NULL). */

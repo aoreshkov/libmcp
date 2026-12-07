@@ -8,6 +8,7 @@ set(MCP_CORE_SOURCES
   core/base64.c
   core/buf.c
   core/crypto_monocypher.c
+  core/sha256.c
   core/sort.c
   core/status.c
   core/str.c
@@ -36,6 +37,7 @@ set(MCP_PLATFORM_SOURCES
 
 # Transports: hosted drivers around the sans-I/O engine.
 set(MCP_TRANSPORT_SOURCES
+  auth/oauth_client.c # a stub without libcurl, like the HTTP client
   transport/http.c
   transport/http_server.c
   transport/memory.c

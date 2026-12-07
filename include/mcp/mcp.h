@@ -14,6 +14,7 @@
 #include "mcp/http.h"
 #include "mcp/http_client.h"
 #include "mcp/json.h"
+#include "mcp/oauth.h"
 #include "mcp/protocol.h"
 #include "mcp/server.h"
 #include "mcp/stdio.h"

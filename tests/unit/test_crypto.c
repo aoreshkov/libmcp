@@ -77,6 +77,30 @@ UTEST(crypto, xchacha20_poly1305_vector_and_tamper)
     ASSERT_FALSE(mcp__aead_open(back, tag, key, nonce, ad, sizeof ad, ct, n));
 }
 
+/* FIPS 180-4 examples, both padding cases and a multi-block message. */
+UTEST(crypto, sha256_vectors)
+{
+    static const struct {
+        const char *msg;
+        const char *hex;
+    } v[] = {
+        {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+        {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+        {"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrl"
+         "m"
+         "nopqrsmnopqrstnopqrstu",
+         "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"},
+    };
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) {
+        uint8_t want[32], got[32];
+        hex_decode(v[i].hex, want, 32);
+        mcp__sha256(v[i].msg, strlen(v[i].msg), got);
+        ASSERT_EQ(0, memcmp(want, got, 32));
+    }
+}
+
 UTEST(crypto, ct_equal_and_wipe)
 {
     uint8_t a[5] = {1, 2, 3, 4, 5};

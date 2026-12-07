@@ -574,7 +574,17 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
      - Scope hierarchies are expressed by having `verify` add the implied scopes.
      - The subject becomes the principal, which is already bound into `requestState`. Legacy HTTP sessions are now bound to the principal too (`404` for any other caller).
      - The conformance suite has no server auth scenarios, so the unit tests cover this.
-   - Next: the OAuth client (discovery, PKCE, CIMD, pre-registration, DCR, RFC 8707, RFC 9207, step-up, token store, loopback redirect helper), driven by the 25 `auth/*` client scenarios.
+   - OAuth client: done 2026-12-07. `mcp/oauth.h` (needs libcurl), set through `mcp_http_client_options.oauth`.
+     - All 39 non-extension `auth/*` client scenario runs pass: 25 for 2026-07-28 and 14 for 2025-11-25. They are now in `run_client.sh`'s default list, so CI runs them, and they also pass against the ASan/UBSan build.
+     - The flow runs inside `mcp_client_poll()` and blocks it, and so does the `authorize` callback. `mcp_oauth_client_authorize()` lets an application authorize first, for example on a worker thread. A non-blocking flow on the curl multi handle is possible later without changing the API, except that the callback would need a deferred form.
+     - Step-up re-authorizes only when the union of scopes grows. The transport caps each request at 3 authorizations, and a `401` tries the refresh token once before a full flow.
+     - The PRM `resource` must have the server's origin and a path prefix of its URL. It is sent verbatim.
+     - Not included: the 2025-03-26 back-compat scenarios (no PRM, and fallback endpoints), and the extension scenarios (client credentials, enterprise-managed authorization, DPoP, workload identity).
+     - A unit test runs the client against the library's own resource server and a minimal authorization server: discovery, registration, the code flow, refresh, step-up and a declined authorization.
+   - Next in P5:
+     - A token store interface: tokens and registrations are in memory only for now.
+     - The loopback redirect helper, which listens on `127.0.0.1`, opens the browser and captures the redirect.
+     - The third-party review of the auth module.
 5. **Upstream reports**: checked 2026-12-07; both are already filed by others, so no new issues.
    - §10 item 9 (ending a subscription): [modelcontextprotocol#3348](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/3348), open. libmcp matches its proposed fix. Optional: a short comment there adding libmcp as another implementation that follows `subscriptions.mdx`.
    - TS SDK ordering of notifications against responses: [typescript-sdk#3018](https://github.com/modelcontextprotocol/typescript-sdk/issues/3018), open, fix PRs #3023 and #2967. Nothing to add.

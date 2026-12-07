@@ -30,13 +30,17 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
 #  include <string.h>
 
 #  include "buf.h"
+#  include "crypto.h"
 #  include "internal.h"
+#  include "oauth_internal.h"
 #  include "platform.h"
 #  include "sse.h"
 
 #  define HC_DEFAULT_RETRY_MS 1000   /* reconnection delay without a `retry` field */
 #  define HC_MAX_RESUMES 16          /* resumptions of one exchange */
 #  define HC_DELETE_TIMEOUT_MS 2000L /* ending the session on destroy */
+#  define HC_MAX_AUTH 3              /* authorizations for one request */
+#  define HC_MAX_CHALLENGE 8192      /* WWW-Authenticate values kept */
 
 typedef struct hc_event {
     uint64_t exchange;
@@ -73,6 +77,7 @@ typedef struct hx {
     bool delivered; /* a message arrived on it */
     CURL *easy;
     struct curl_slist *headers;
+    struct curl_slist *sent; /* headers plus Authorization, as sent; NULL: headers */
     char *body;
     bool head_done;
     bool sse;
@@ -80,6 +85,12 @@ typedef struct hx {
     mcp__buf buf; /* JSON body */
     mcp__sse parser;
     mcp_status err; /* why the transfer was aborted */
+    /* Authorization (t->o.oauth). */
+    mcp__buf challenge; /* WWW-Authenticate values of the response */
+    uint64_t auth_gen;  /* the token generation sent (0: none) */
+    unsigned auth_attempts;
+    int auth_http;   /* the refusal awaiting authorization: 401 or 403 */
+    bool await_auth; /* refused: authorize, then start again */
     struct hx *next;
 } hx;
 
@@ -200,6 +211,24 @@ static size_t on_header(char *data, size_t size, size_t n, void *user)
         }
         return len;
     }
+    if (starts_with_ci(data, len, "www-authenticate:")) {
+        const char *v = data + 17;
+        size_t vl = len - 17;
+        while (vl != 0 && (*v == ' ' || *v == '\t')) {
+            v++;
+            vl--;
+        }
+        while (vl != 0 && (v[vl - 1] == '\r' || v[vl - 1] == '\n' || v[vl - 1] == ' ')) {
+            vl--;
+        }
+        if (vl != 0 && x->challenge.len + vl + 2 <= HC_MAX_CHALLENGE) {
+            if (x->challenge.len != 0) {
+                (void)mcp__buf_append(&x->challenge, ", ", 2); /* best effort */
+            }
+            (void)mcp__buf_append(&x->challenge, v, vl);
+        }
+        return len;
+    }
     if (starts_with_ci(data, len, "content-type:")) {
         const char *v = data + 13;
         size_t vl = len - 13;
@@ -212,6 +241,7 @@ static size_t on_header(char *data, size_t size, size_t n, void *user)
     } else if (len > 5 && memcmp(data, "HTTP/", 5) == 0) {
         x->sse = false; /* a new header block starts */
         x->json = false;
+        mcp__buf_clear(&x->challenge);
     }
     return len;
 }
@@ -249,6 +279,15 @@ static size_t on_write(char *data, size_t size, size_t n, void *user)
 
 /* ---- Exchanges ---------------------------------------------------------------- */
 
+/* Frees a header list that may carry a token. */
+static void free_wiped(struct curl_slist *list)
+{
+    for (struct curl_slist *l = list; l != NULL; l = l->next) {
+        mcp__wipe(l->data, strlen(l->data));
+    }
+    curl_slist_free_all(list);
+}
+
 static void hx_free(hc *t, hx *x)
 {
     if (x->easy != NULL) {
@@ -256,8 +295,10 @@ static void hx_free(hc *t, hx *x)
         curl_easy_cleanup(x->easy);
     }
     curl_slist_free_all(x->headers);
+    free_wiped(x->sent);
     mcp__free(t->alloc, x->body);
     mcp__buf_dispose(&x->buf);
+    mcp__buf_dispose(&x->challenge);
     mcp__sse_dispose(&x->parser);
     mcp__free(t->alloc, x);
 }
@@ -282,6 +323,7 @@ static hx *hx_new(hc *t, hx_kind kind, uint64_t exchange)
     x->kind = kind;
     x->exchange = exchange;
     mcp__buf_init(&x->buf, t->alloc, t->max);
+    mcp__buf_init(&x->challenge, t->alloc, HC_MAX_CHALLENGE);
     mcp__sse_init(&x->parser, t->alloc, t->max);
     return x;
 }
@@ -372,7 +414,7 @@ static mcp_status setup_easy(hc *t, hx *x, const char *custom)
     if (custom != NULL) {
         SET(CURLOPT_CUSTOMREQUEST, custom);
     }
-    SET(CURLOPT_HTTPHEADER, x->headers);
+    SET(CURLOPT_HTTPHEADER, x->sent != NULL ? x->sent : x->headers);
     SET(CURLOPT_HEADERFUNCTION, on_header);
     SET(CURLOPT_HEADERDATA, x);
     SET(CURLOPT_WRITEFUNCTION, on_write);
@@ -400,12 +442,47 @@ static mcp_status setup_easy(hc *t, hx *x, const char *custom)
     return MCP_OK;
 }
 
+/* x->sent: x->headers plus the access token held, if any. */
+static mcp_status auth_headers(hc *t, hx *x)
+{
+    free_wiped(x->sent);
+    x->sent = NULL;
+    x->auth_gen = 0;
+    if (t->o.oauth == NULL) {
+        return MCP_OK;
+    }
+    const char *token = mcp__oauth_token(t->o.oauth, t->url, &x->auth_gen);
+    if (token == NULL) {
+        return MCP_OK;
+    }
+    mcp_status st = MCP_OK;
+    for (struct curl_slist *l = x->headers; st == MCP_OK && l != NULL; l = l->next) {
+        st = add_raw(&x->sent, l->data);
+    }
+    size_t tl = strlen(token);
+    char *line = st == MCP_OK ? mcp__malloc(t->alloc, tl + 23) : NULL;
+    if (line != NULL) {
+        memcpy(line, "Authorization: Bearer ", 22);
+        memcpy(line + 22, token, tl);
+        line[22 + tl] = '\0';
+        st = add_raw(&x->sent, line);
+        mcp__wipe(line, tl + 22);
+        mcp__free(t->alloc, line);
+    } else if (st == MCP_OK) {
+        st = MCP_ERR_NO_MEMORY;
+    }
+    return st;
+}
+
 /* Starts the transfer: x is on t->xs either way; on failure it is freed. */
 static mcp_status hx_start(hc *t, hx *x)
 {
     x->start_at = 0;
     x->easy = curl_easy_init();
-    mcp_status st = x->easy != NULL ? setup_easy(t, x, NULL) : MCP_ERR_NO_MEMORY;
+    mcp_status st = x->easy != NULL ? auth_headers(t, x) : MCP_ERR_NO_MEMORY;
+    if (st == MCP_OK) {
+        st = setup_easy(t, x, NULL);
+    }
     if (st == MCP_OK && curl_multi_add_handle(t->multi, x->easy) != CURLM_OK) {
         st = MCP_ERR_IO;
     }
@@ -497,6 +574,25 @@ static bool answers_request(mcp_str body)
     return yes;
 }
 
+/* A POST the server refused: kept, without its transfer, until poll authorizes. */
+static void park(hc *t, hx *x, int http)
+{
+    curl_multi_remove_handle(t->multi, x->easy);
+    curl_easy_cleanup(x->easy);
+    x->easy = NULL;
+    mcp__buf_clear(&x->buf);
+    mcp__sse_dispose(&x->parser);
+    mcp__sse_init(&x->parser, t->alloc, t->max);
+    x->head_done = false;
+    x->sse = false;
+    x->json = false;
+    x->err = MCP_OK;
+    x->sid_len = 0;
+    x->delivered = false;
+    x->auth_http = http;
+    x->await_auth = true;
+}
+
 /* The transfer finished: queue its message (JSON body) and its end. */
 static void finalize(hc *t, hx *x, CURLcode res)
 {
@@ -504,6 +600,14 @@ static void finalize(hc *t, hx *x, CURLcode res)
     curl_easy_getinfo(x->easy, CURLINFO_RESPONSE_CODE, &code);
     int http = code > 0 && code < 1000 ? (int)code : 0;
     mcp_status st = MCP_OK;
+    /* 401, or 403 with a Bearer challenge: authorize and send it again. */
+    if (res == CURLE_OK && x->kind == HX_POST && t->o.oauth != NULL &&
+        x->auth_attempts < HC_MAX_AUTH && (http == 401 || (http == 403 && x->challenge.len != 0))) {
+        park(t, x, http);
+        return;
+    }
+    bool refused = (http == 401 || http == 403) &&
+                   !(x->json && answers_request((mcp_str){x->buf.data, x->buf.len}));
     /* 404 for the session: expired, unless the body answers this request (a JSON-RPC error). */
     bool expired = http == 404 && x->sent_session && t->session_id != NULL &&
                    !(x->json && answers_request((mcp_str){x->buf.data, x->buf.len}));
@@ -518,6 +622,8 @@ static void finalize(hc *t, hx *x, CURLcode res)
              : res == CURLE_UNSUPPORTED_PROTOCOL ? MCP_ERR_UNSUPPORTED
              : res == CURLE_OUT_OF_MEMORY        ? MCP_ERR_NO_MEMORY
                                                  : MCP_ERR_IO;
+    } else if (refused) {
+        st = MCP_ERR_UNAUTHORIZED; /* the body is no JSON-RPC message */
     } else if (!expired && x->json && x->buf.len != 0 && x->exchange != 0) {
         queue(t, x->exchange, false, MCP_OK, 0, (mcp_str){x->buf.data, x->buf.len});
     } else if (expired || (!x->sse && http != 202)) {
@@ -718,11 +824,43 @@ static int start_due(hc *t)
     return next;
 }
 
+/* Authorizes for each refused request, then starts it again (or ends its exchange). */
+static void run_auth(hc *t)
+{
+    hx *x = t->xs;
+    while (x != NULL) {
+        if (!x->await_auth) {
+            x = x->next;
+            continue;
+        }
+        x->await_auth = false;
+        unsigned attempt = x->auth_attempts++;
+        uint64_t exchange = x->exchange;
+        int http = x->auth_http;
+        mcp_status st = mcp__oauth_challenge(t->o.oauth, t->url, http,
+                                             (mcp_str){x->challenge.data, x->challenge.len},
+                                             x->auth_gen, attempt);
+        mcp__buf_clear(&x->challenge);
+        if (st == MCP_OK) {
+            st = hx_start(t, x); /* on failure x is freed */
+        } else {
+            unlink_hx(t, x);
+            hx_free(t, x);
+        }
+        if (st != MCP_OK && exchange != 0) {
+            queue(t, exchange, true, st == MCP_ERR_NO_MEMORY ? st : MCP_ERR_UNAUTHORIZED, http,
+                  (mcp_str){NULL, 0});
+        }
+        x = t->xs; /* the list may have changed */
+    }
+}
+
 static mcp_status h_poll(void *ctx, int timeout_ms)
 {
     hc *t = ctx;
     int timer = start_due(t);
     drive(t);
+    run_auth(t);
     if (t->head == NULL && timeout_ms != 0 && t->xs != NULL) {
         int wait = timeout_ms < 0 ? INT_MAX : timeout_ms;
         if (timer >= 0 && timer < wait) {
@@ -731,6 +869,7 @@ static mcp_status h_poll(void *ctx, int timeout_ms)
         (void)curl_multi_poll(t->multi, NULL, 0, wait, NULL);
         (void)start_due(t);
         drive(t);
+        run_auth(t);
     }
     mcp_status st = t->failed;
     t->failed = MCP_OK;
@@ -779,7 +918,7 @@ static void end_session(hc *t)
         st = add_common(t, x, false);
     }
     x->easy = st == MCP_OK ? curl_easy_init() : NULL;
-    if (x->easy != NULL && setup_easy(t, x, "DELETE") == MCP_OK &&
+    if (x->easy != NULL && auth_headers(t, x) == MCP_OK && setup_easy(t, x, "DELETE") == MCP_OK &&
         curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS, HC_DELETE_TIMEOUT_MS) == CURLE_OK) {
         (void)curl_easy_perform(x->easy); /* the server may refuse (405): nothing to do */
     }

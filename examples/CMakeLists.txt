@@ -9,4 +9,7 @@ mcp_target_warnings(everything_server)
 
 add_executable(everything_client everything_client/main.c)
 target_link_libraries(everything_client PRIVATE mcp::mcp)
+if(MCP_HAS_HTTP_CLIENT)
+  target_link_libraries(everything_client PRIVATE CURL::libcurl) # the headless authorization
+endif()
 mcp_target_warnings(everything_client)

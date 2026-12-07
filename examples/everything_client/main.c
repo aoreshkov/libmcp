@@ -16,12 +16,23 @@
  * schema's defaults, sampling gets a canned answer and roots an empty list.
  * Progress goes to stderr; the exit status is 0 unless the server could not
  * be reached.
+ *
+ * Over HTTP it authorizes when the server asks (mcp/oauth.h). The suite's
+ * authorization servers approve at once, so "showing" the authorization URL
+ * is a GET whose redirect is taken from the Location header. The client
+ * offers the suite's Client ID Metadata Document URL, and uses the
+ * pre-registered credentials of MCP_CONFORMANCE_CONTEXT ("client_id",
+ * "client_secret", "issuer") when present.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "mcp/mcp.h"
+
+#if MCP_HAS_HTTP_CLIENT
+#  include <curl/curl.h>
+#endif
 
 /* ---- Small JSON helpers ------------------------------------------------------ */
 
@@ -300,6 +311,65 @@ static void exercise_prompts(mcp_client *c)
     mcp_client_request_free(rq);
 }
 
+/* ---- Authorization ---------------------------------------------------------------- */
+
+#if MCP_HAS_HTTP_CLIENT
+static size_t discard(char *data, size_t size, size_t n, void *user)
+{
+    (void)data;
+    (void)user;
+    return size * n;
+}
+
+static mcp_status headless_authorize(void *user, const char *url, const char *redirect_uri,
+                                     char *out, size_t cap)
+{
+    (void)user;
+    (void)redirect_uri;
+    fprintf(stderr, "authorize: %s\n", url);
+    CURL *e = curl_easy_init();
+    if (e == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    mcp_status st = MCP_ERR_IO;
+    char *location = NULL;
+    if (curl_easy_setopt(e, CURLOPT_URL, url) == CURLE_OK &&
+        curl_easy_setopt(e, CURLOPT_FOLLOWLOCATION, 0L) == CURLE_OK &&
+        curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, discard) == CURLE_OK &&
+        curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, 10000L) == CURLE_OK &&
+        curl_easy_perform(e) == CURLE_OK &&
+        curl_easy_getinfo(e, CURLINFO_REDIRECT_URL, &location) == CURLE_OK && location != NULL) {
+        size_t n = strlen(location);
+        st = n < cap ? MCP_OK : MCP_ERR_BUFFER_TOO_SMALL;
+        if (st == MCP_OK) {
+            memcpy(out, location, n + 1);
+        }
+    }
+    curl_easy_cleanup(e);
+    return st;
+}
+
+static void on_oauth_log(void *user, const char *message)
+{
+    (void)user;
+    fprintf(stderr, "oauth: %s\n", message);
+}
+
+/* NUL-terminated copies of a context member (string), or NULL. */
+static char *context_string(const mcp_json_doc *ctx, const char *key)
+{
+    mcp_str s = str_of(mcp_json_obj_get(mcp_json_doc_root(ctx), mcp_str_from_cstr(key)));
+    if (s.ptr == NULL) {
+        return NULL;
+    }
+    char *p = malloc(s.len + 1);
+    if (p != NULL) {
+        memcpy(p, s.ptr, s.len + 1);
+    }
+    return p;
+}
+#endif
+
 /* ---- main ----------------------------------------------------------------------- */
 
 int main(int argc, char **argv)
@@ -315,8 +385,17 @@ int main(int argc, char **argv)
                 argv[0]);
         return 2;
     }
+    const char *scenario = getenv("MCP_CONFORMANCE_SCENARIO");
+    const char *context = getenv("MCP_CONFORMANCE_CONTEXT");
+    fprintf(stderr, "scenario: %s\n", scenario != NULL ? scenario : "(none)");
+    mcp_json_doc *ctx = NULL;
+    if (context != NULL &&
+        mcp_json_parse(context, strlen(context), NULL, NULL, &ctx, NULL) != MCP_OK) {
+        ctx = NULL;
+    }
     mcp_client_transport tr;
     mcp_status st;
+    mcp_oauth_client *oauth = NULL;
     if (strcmp(argv[1], "--stdio") == 0) {
         if (argc < 3) {
             fprintf(stderr, "--stdio needs a command\n");
@@ -328,6 +407,32 @@ int main(int argc, char **argv)
     } else {
         mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
         ho.url = argv[argc - 1];
+#if MCP_HAS_HTTP_CLIENT
+        char *id = context_string(ctx, "client_id");
+        char *secret = context_string(ctx, "client_secret");
+        char *issuer = context_string(ctx, "issuer");
+        mcp_oauth_credentials pre = {issuer, id, secret};
+        mcp_oauth_client_options oo = MCP_OAUTH_CLIENT_OPTIONS_INIT;
+        oo.redirect_uri = "http://localhost:3000/callback";
+        oo.authorize = headless_authorize;
+        oo.client_name = "libmcp-everything-client";
+        oo.client_metadata_url = "https://conformance-test.local/client-metadata.json";
+        oo.offline_access = true;
+        oo.log = on_oauth_log;
+        if (id != NULL && issuer != NULL) {
+            oo.credentials = &pre;
+            oo.credential_count = 1;
+        }
+        st = mcp_oauth_client_create(&oo, &oauth);
+        free(id);
+        free(secret);
+        free(issuer);
+        if (st != MCP_OK) {
+            fprintf(stderr, "cannot create the OAuth client: %s\n", mcp_status_str(st));
+            return 1;
+        }
+        ho.oauth = oauth;
+#endif
         st = mcp_http_client_transport_create(&ho, &tr);
     }
     if (st != MCP_OK) {
@@ -351,15 +456,6 @@ int main(int argc, char **argv)
         fprintf(stderr, "cannot create the client: %s\n", mcp_status_str(st));
         return 1;
     }
-    const char *scenario = getenv("MCP_CONFORMANCE_SCENARIO");
-    const char *context = getenv("MCP_CONFORMANCE_CONTEXT");
-    fprintf(stderr, "scenario: %s\n", scenario != NULL ? scenario : "(none)");
-    mcp_json_doc *ctx = NULL;
-    if (context != NULL &&
-        mcp_json_parse(context, strlen(context), NULL, NULL, &ctx, NULL) != MCP_OK) {
-        ctx = NULL;
-    }
-
     /*
      * Probe the server: modern servers MUST implement server/discover. For a
      * legacy server it fails with MCP_ERR_UNSUPPORTED and the engine has run
@@ -381,7 +477,7 @@ int main(int argc, char **argv)
     mcp_str version = mcp_client_protocol_version(c);
     fprintf(stderr, "protocol version: %.*s\n", (int)version.len, version.ptr);
     const mcp_json *caps = mcp_client_server_capabilities(c);
-    int code = st == MCP_ERR_IO || st == MCP_ERR_TIMEOUT ? 1 : 0;
+    int code = st == MCP_ERR_IO || st == MCP_ERR_TIMEOUT || st == MCP_ERR_UNAUTHORIZED ? 1 : 0;
     if (code == 0) {
         if (caps == NULL || mcp_json_obj_get(caps, MCP_STR("tools")) != NULL) {
             exercise_tools(c, mcp_json_obj_get(mcp_json_doc_root(ctx), MCP_STR("toolCalls")));
@@ -396,5 +492,6 @@ int main(int argc, char **argv)
     mcp_client_request_free(rq);
     mcp_json_doc_free(ctx);
     mcp_client_destroy(c);
+    mcp_oauth_client_destroy(oauth);
     return code;
 }

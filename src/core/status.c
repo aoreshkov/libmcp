@@ -44,6 +44,8 @@ const char *mcp_status_str(mcp_status status)
         return "cancelled";
     case MCP_ERR_TIMEOUT:
         return "timed out";
+    case MCP_ERR_UNAUTHORIZED:
+        return "unauthorized";
     }
     return "unknown status";
 }

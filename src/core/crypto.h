@@ -35,6 +35,11 @@ MCP__HIDDEN void mcp__blake2b_update(mcp__blake2b *ctx, const void *data, size_t
 /* Writes hash_size bytes and wipes the context. */
 MCP__HIDDEN void mcp__blake2b_final(mcp__blake2b *ctx, uint8_t *hash);
 
+#define MCP__SHA256_BYTES 32
+
+/* SHA-256 (FIPS 180-4) of data. */
+MCP__HIDDEN void mcp__sha256(const void *data, size_t len, uint8_t out[MCP__SHA256_BYTES]);
+
 /* Overwrites a secret in a way the compiler may not elide. */
 MCP__HIDDEN void mcp__wipe(void *secret, size_t len);
 
