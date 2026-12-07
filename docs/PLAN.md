@@ -1,6 +1,6 @@
 # MCP C SDK: Implementation Plan
 
-Status: draft v2, 2026-12-05 (owner decisions recorded in §11). Progress (§12) updated 2026-12-07: P0–P4 verified in CI, P5 next.
+Status: draft v2, 2026-12-05 (owner decisions recorded in §11). Progress (§12) updated 2026-12-07: P0–P4 verified in CI; P5 in progress (resource server and OAuth client done, token store, loopback helper and third-party review remaining).
 Project: repo `libmcp` (github.com/aoreshkov/libmcp), library `libmcp`, CMake package `mcp`, licence Apache-2.0. Community implementation and candidate official SDK
 Target spec: **MCP 2026-07-28** (current), with dual-era support for **2025-11-25** (legacy)
 Target quality bar: **SEP-1730 Tier 2 at 1.0, then Tier 1**
