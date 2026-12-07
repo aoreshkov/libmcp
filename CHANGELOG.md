@@ -24,8 +24,9 @@ Nothing has been released yet. The first release will be 0.1.0.
 - Streamable HTTP (`mcp/http.h`): a framework-neutral adapter and a built-in HTTP/1.1 server with
   a hardened request parser.
 - Client engine (`mcp/client.h`): `_meta` injection, version negotiation, multi round-trip input
-  callbacks, list caching, `x-mcp-header`, subscriptions, cancellation, blocking wrappers, and an
-  in-memory transport.
+  callbacks, list caching, `x-mcp-header` (with a `tools/list` refresh and one retry of
+  `tools/call` after a HeaderMismatch error), subscriptions, cancellation, blocking wrappers, and
+  an in-memory transport.
 - Optional Streamable HTTP client on libcurl (`mcp/http_client.h`).
 - Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
   GET stream), input requests sent as server-to-client requests, a client era probe with

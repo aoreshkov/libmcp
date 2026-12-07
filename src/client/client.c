@@ -333,6 +333,12 @@ static void rq_destroy(mcp_client_request *rq)
     if (c->handshake == rq) {
         c->handshake = NULL;
     }
+    if (rq->refresh != NULL) {
+        rq->refresh->owner = NULL;
+    }
+    if (rq->owner != NULL) {
+        rq->owner->refresh = NULL;
+    }
     for (mcp_client_input *in = c->server_inputs; in != NULL; in = in->next) {
         if (in->rq == rq) {
             in->rq = NULL;
@@ -365,6 +371,19 @@ static bool rq_leave(mcp_client_request *rq)
 static void handshake_done(mcp_client_request *rq);
 static bool era_ready(const mcp_client *c);
 static void begin_handshake(mcp_client *c, mcp_client_request *first);
+static void refresh_done(mcp_client_request *refresh);
+
+/* Stops the tools/list refresh that a tools/call waits for, if any. */
+static void drop_refresh(mcp_client_request *rq)
+{
+    mcp_client_request *r = rq->refresh;
+    if (r == NULL) {
+        return;
+    }
+    rq->refresh = NULL;
+    r->owner = NULL;
+    mcp_client_request_cancel(r); /* the engine's own: freed */
+}
 
 /* Completes the request. The request may be freed when this returns. */
 static void finish(mcp_client_request *rq, mcp_status st)
@@ -378,6 +397,7 @@ static void finish(mcp_client_request *rq, mcp_status st)
     if (!rq->asking) {
         release_inputs(rq);
     }
+    drop_refresh(rq);
     if (c->handshake == rq) {
         c->handshake = NULL;
         rq_enter(rq);
@@ -385,6 +405,11 @@ static void finish(mcp_client_request *rq, mcp_status st)
         if (!rq_leave(rq)) {
             return;
         }
+    }
+    if (rq->kind == MCP__RQ_REFRESH) {
+        rq_enter(rq);
+        refresh_done(rq);
+        (void)rq_leave(rq);
     }
     if (rq->kind != MCP__RQ_USER) {
         mcp_client_request_free(rq); /* the engine's own */
@@ -464,6 +489,7 @@ void mcp_client_request_free(mcp_client_request *rq)
     }
     if (rq->state != MCP__RQ_DONE) {
         abandon_round(rq);
+        drop_refresh(rq);
         rq->state = MCP__RQ_DONE;
         rq->status = MCP_ERR_CANCELLED;
     }
@@ -1433,6 +1459,79 @@ static void handle_input(mcp_client_request *rq, mcp_json_doc *doc, const mcp_js
     (void)rq_leave(rq);
 }
 
+/* ------------------------------------------------------------------------- */
+/* HeaderMismatch: refresh the tool list, then retry tools/call once         */
+/* ------------------------------------------------------------------------- */
+
+/* Pages of tools/list fetched while looking for the tool. */
+#define MCP__REFRESH_PAGES 32u
+
+/* Fetches a tools/list page for @p owner. On failure the HeaderMismatch error stands. */
+static void start_refresh(mcp_client_request *owner, mcp_str cursor)
+{
+    mcp_client *c = owner->c;
+    mcp_json_builder *b = NULL;
+    char *text = NULL;
+    size_t len = 0;
+    mcp_status st = mcp_json_builder_create(c->alloc, &b);
+    if (st == MCP_OK) {
+        mcp_json_mut *params = mcp_json_mut_object(b);
+        if (cursor.len != 0) {
+            st = mcp_json_mut_obj_put(b, params, MCP_STR("cursor"), mcp_json_mut_string(b, cursor));
+        }
+        if (st == MCP_OK) {
+            st = mcp_json_mut_write(b, params, c->alloc, &text, &len);
+        }
+        mcp_json_builder_free(b);
+    }
+    mcp_client_request *r = NULL;
+    if (st == MCP_OK) {
+        st = rq_create(c, MCP_STR(MCP_METHOD_TOOLS_LIST), (mcp_str){text, len}, NULL, &r);
+    }
+    mcp__free(c->alloc, text);
+    if (st != MCP_OK) {
+        finish(owner, MCP_ERR_RPC);
+        return;
+    }
+    r->kind = MCP__RQ_REFRESH;
+    r->cacheable = false;
+    r->owner = owner;
+    owner->refresh = r;
+    owner->refresh_pages++;
+    rq_enter(r);
+    send_round(r); /* a failure finishes it, which finishes the owner */
+    (void)rq_leave(r);
+}
+
+/* A refresh page completed: fetch the next one, or retry the tools/call. */
+static void refresh_done(mcp_client_request *refresh)
+{
+    mcp_client_request *owner = refresh->owner;
+    if (owner == NULL) {
+        return;
+    }
+    mcp_client *c = owner->c;
+    refresh->owner = NULL;
+    owner->refresh = NULL;
+    rq_enter(owner);
+    if (refresh->status != MCP_OK) {
+        finish(owner, MCP_ERR_RPC);
+    } else {
+        mcp_str cursor = json_str(mcp_json_obj_get(refresh->result, MCP_STR("nextCursor")));
+        if (cursor.len != 0 && mcp__tools_find(c, owner->name) == NULL &&
+            owner->refresh_pages < MCP__REFRESH_PAGES) {
+            start_refresh(owner, cursor);
+        } else {
+            mcp_json_doc_free(owner->doc);
+            owner->doc = NULL;
+            owner->error = NULL;
+            owner->error_code = 0;
+            send_round(owner);
+        }
+    }
+    (void)rq_leave(owner);
+}
+
 /* A response to the request's current round. Takes doc. */
 static void handle_response(mcp_client_request *rq, mcp_json_doc *doc, const mcp__rpc_msg *m)
 {
@@ -1452,9 +1551,20 @@ static void handle_response(mcp_client_request *rq, mcp_json_doc *doc, const mcp
             send_round(rq);
             return;
         }
+        mcp_json_doc_free(rq->doc);
         rq->doc = doc;
         rq->error = m->error;
         rq->error_code = code;
+        if (code == MCP_RPC_HEADER_MISMATCH && c->http && !rq->legacy && rq->kind == MCP__RQ_USER &&
+            !rq->header_retried && str_is(rq->method, MCP_METHOD_TOOLS_CALL)) {
+            /* The tool's x-mcp-header parameters may have changed (spec SHOULD). */
+            rq->header_retried = true;
+            rq->exchange = 0;
+            rq->state = MCP__RQ_REFRESHING;
+            mcp__cache_invalidate(c, MCP_STR(MCP_METHOD_TOOLS_LIST), MCP_STR(""));
+            start_refresh(rq, MCP_STR(""));
+            return;
+        }
         finish(rq, MCP_ERR_RPC);
         return;
     }

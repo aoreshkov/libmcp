@@ -31,9 +31,10 @@ typedef struct mcp__centry {
 } mcp__centry;
 
 typedef enum mcp__rq_state {
-    MCP__RQ_QUEUED, /* waits for the era probe or the initialize handshake */
-    MCP__RQ_SENT,   /* a round is on the wire */
-    MCP__RQ_INPUT,  /* waiting for input responses */
+    MCP__RQ_QUEUED,     /* waits for the era probe or the initialize handshake */
+    MCP__RQ_SENT,       /* a round is on the wire */
+    MCP__RQ_INPUT,      /* waiting for input responses */
+    MCP__RQ_REFRESHING, /* tools/call after HeaderMismatch: waits for tools/list */
     MCP__RQ_DONE
 } mcp__rq_state;
 
@@ -64,8 +65,9 @@ typedef enum mcp__era {
 
 typedef enum mcp__rq_kind {
     MCP__RQ_USER,
-    MCP__RQ_PROBE, /* the engine's own server/discover probe */
-    MCP__RQ_INIT   /* the engine's initialize */
+    MCP__RQ_PROBE,  /* the engine's own server/discover probe */
+    MCP__RQ_INIT,   /* the engine's initialize */
+    MCP__RQ_REFRESH /* the engine's tools/list for a tools/call after HeaderMismatch */
 } mcp__rq_kind;
 
 struct mcp_client_request {
@@ -89,7 +91,12 @@ struct mcp_client_request {
     int64_t id;
     unsigned rounds;
     unsigned version_retries;
-    uint64_t deadline; /* 0: none */
+    /* HeaderMismatch (-32020) on tools/call: refresh the tool list, then retry once. */
+    bool header_retried;
+    unsigned refresh_pages;
+    mcp_client_request *refresh; /* tools/call: the tools/list page in flight */
+    mcp_client_request *owner;   /* the refresh: the tools/call waiting for it */
+    uint64_t deadline;           /* 0: none */
     /* Multi round-trip state. */
     char *input_responses; /* JSON object text, or NULL */
     size_t input_responses_len;

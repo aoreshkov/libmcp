@@ -482,7 +482,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 - **Tests**: client engine via scripted transports (15), SSE at every split point, stdio client against `tests/stdio_peer.c` (concurrency, MRTR, progress, cancellation reaching the server, server exit, SIGKILL escalation, launch errors), HTTP client over loopback against the built-in server (SSE and JSON responses, base64 header values, MRTR, JSON-RPC errors, cancellation seen by the server, destroy with a request in flight, connection refused, header injection rejected). dev, release, shared, ASan+UBSan and TSan (HTTP client tests repeated 15×) are clean with libcurl 8.18; MSan builds without libcurl; clang-tidy and clang-format clean; line coverage 89% (`http_client.c` 87%).
 - **Fix in P2 code**: a release-only GCC `-Wnull-dereference` false positive in `http_parser.c` (Content-Length lookup) broke `-Werror` release builds.
 - **Fuzzing**: `fuzz_sse` (chunking invariance) and `fuzz_client` (scripted deliveries, cancels, timeouts; result/error invariants, header values visible ASCII). Short local runs: 10.5 M and 2.1 M executions, no findings. Both are added to the nightly `fuzz` workflow.
-- **Open**: refresh-and-retry on `-32020` for `tools/call` (spec SHOULD); Windows stdio client.
+- **Open at the time**: refresh-and-retry on `-32020` for `tools/call` (spec SHOULD) and the Windows stdio client. Both done 2026-12-07, see Next.
 
 ### P4 (2026-12-05): exit criteria met, verified in CI 2026-12-06
 
@@ -524,7 +524,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
   - The 2024-11-05 HTTP+SSE client fallback (no requirement set tests it).
   - `mcp_loop` / fd export for external event loops (blocking `mcp_client_wait` / `mcp_client_poll` remain the integration points).
   - Server-side resumability of legacy SSE streams (event replay).
-  - Refresh-and-retry on `-32020`, and the Windows stdio client, still open from P3.
+  - Refresh-and-retry on `-32020`, and the Windows stdio client, still open from P3 (both done 2026-12-07).
 
 ### CI (2026-12-06): every job green, P0 exit criteria met
 
@@ -561,7 +561,10 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
    - Batch files are refused with `MCP_ERR_UNSUPPORTED`, because `cmd.exe` would parse their arguments again. Descriptor mode stays POSIX only.
    - Shutdown: close stdin, wait, then terminate the job (there is no SIGTERM step).
    - The tests no longer need `sh`. The test peer has modes for exiting after one line and for ignoring EOF. New tests cover argument quoting, `cwd`, `envp`, messages larger than a pipe buffer, a program missing from PATH, and on Windows the refusal of batch files and of descriptor mode.
-2. **`-32020` handling**: refresh the tool list and retry `tools/call` (spec SHOULD).
+2. **`-32020` handling**: done 2026-12-07. Over Streamable HTTP, a `tools/call` answered with HeaderMismatch fetches `tools/list` again (following `nextCursor` until the tool is found, at most 32 pages) and is retried once with the refreshed headers.
+   - The retry is unconditional, as the spec words it, so an unchanged schema costs one extra round trip before the error is reported.
+   - A failed refresh reports the original `-32020`. Cancelling, freeing or timing out the call stops the refresh.
+   - The cached `tools/list` results are dropped. There is no retry over stdio or in the legacy era.
 3. **HTTP parser fuzzing**: about 20 of the 24 CPU-hours remain, to come from the nightly `fuzz` workflow. Check its first run.
 4. **P5 Authorization**: the next phase on the critical path.
 5. **Upstream reports**:

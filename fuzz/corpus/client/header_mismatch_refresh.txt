@@ -1,0 +1,12 @@
+0{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}
+0{"jsonrpc":"2.0","id":2,"error":{"code":-32020,"message":"Header mismatch"}}
+0{"jsonrpc":"2.0","id":3,"error":{"code":-32020,"message":"Header mismatch"}}
+0{"jsonrpc":"2.0","id":4,"error":{"code":-32020,"message":"Header mismatch"}}
+0{"jsonrpc":"2.0","id":5,"result":{"tools":[{"name":"other","inputSchema":{"type":"object"}}],"nextCursor":"p2"}}
+0{"jsonrpc":"2.0","id":6,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}}]}}
+s
+0{"jsonrpc":"2.0","id":7,"error":{"code":-32020,"message":"Header mismatch"}}
+0{"jsonrpc":"2.0","id":8,"error":{"code":-32020,"message":"Header mismatch"}}
+t
+c1
+0{"jsonrpc":"2.0","id":9,"error":{"code":-32020,"message":"Header mismatch"}}

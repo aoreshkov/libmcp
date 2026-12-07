@@ -712,6 +712,161 @@ UTEST(client, invalid_tool_headers_are_excluded)
     script_free(&s);
 }
 
+/* HeaderMismatch (-32020) on tools/call: refresh tools/list, then retry once. */
+static const char mismatch[] =
+    "\"error\":{\"code\":-32020,\"message\":\"Header mismatch: Mcp-Param-Region missing\"}";
+static const char geo_old[] =
+    "\"result\":{\"ttlMs\":60000,\"tools\":[{\"name\":\"geo\",\"inputSchema\":"
+    "{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"string\"}}}}]}";
+static const char geo_new[] =
+    "\"result\":{\"tools\":[{\"name\":\"geo\",\"inputSchema\":{\"type\":\"object\","
+    "\"properties\":{\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"}}}}]}";
+
+/* Calls geo and answers HeaderMismatch: *out is pending, with the refresh on the wire. */
+static void call_geo_mismatch(int *utest_result, script *s, mcp_client_request **out)
+{
+    size_t at = s->count;
+    *out = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(s->client, MCP_STR("geo"),
+                                           MCP_STR("{\"region\":\"eu\"}"), NULL, out));
+    EXPECT_EQ(at + 1, s->count);
+    EXPECT_EQ(MCP_OK, reply(s, at, mismatch));
+    EXPECT_FALSE(mcp_client_request_done(*out));
+    EXPECT_EQ(at + 2, s->count);
+}
+
+UTEST(client, header_mismatch_refreshes_tools_and_retries_once)
+{
+    script s;
+    mcp_client *c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 0, geo_old));
+    mcp_client_request_free(rq);
+
+    /* The old schema has no x-mcp-header: no Mcp-Param-Region. */
+    call_geo_mismatch(utest_result, &s, &rq);
+    ASSERT_TRUE(rq != NULL);
+    EXPECT_TRUE(hdr_of(&s.msgs[1], "Mcp-Param-Region") == NULL);
+    const sent *x = &s.msgs[2];
+    EXPECT_TRUE(has(x->body, "\"method\":\"tools/list\""));
+    EXPECT_FALSE(has(x->body, "cursor"));
+    EXPECT_STREQ("tools/list", hdr_of(x, "Mcp-Method"));
+    /* The tool is not on the first page: the next page is fetched. */
+    EXPECT_EQ(MCP_OK, reply(&s, 2,
+                            "\"result\":{\"tools\":[{\"name\":\"other\",\"inputSchema\":"
+                            "{\"type\":\"object\"}}],\"nextCursor\":\"p2\"}"));
+    ASSERT_EQ(4u, s.count);
+    EXPECT_TRUE(has(s.msgs[3].body, "\"cursor\":\"p2\""));
+    EXPECT_FALSE(mcp_client_request_done(rq));
+    /* Found, with a new header: the call is sent again with a new id. */
+    EXPECT_EQ(MCP_OK, reply(&s, 3, geo_new));
+    ASSERT_EQ(5u, s.count);
+    x = &s.msgs[4];
+    EXPECT_TRUE(has(x->body, "\"method\":\"tools/call\""));
+    EXPECT_STREQ("eu", hdr_of(x, "Mcp-Param-Region"));
+    EXPECT_NE(id_of(&s.msgs[1]), id_of(x));
+    EXPECT_NE(s.msgs[1].exchange, x->exchange);
+    EXPECT_EQ(MCP_OK, reply(&s, 4, "\"result\":{\"content\":[]}"));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+
+    /* The cached tools/list was dropped: the application's next list goes to the server. */
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(6u, s.count);
+    EXPECT_FALSE(mcp_client_request_cached(rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 5, geo_new));
+    mcp_client_request_free(rq);
+
+    /* A second HeaderMismatch is surfaced: one retry only. */
+    call_geo_mismatch(utest_result, &s, &rq);
+    ASSERT_TRUE(rq != NULL);
+    EXPECT_STREQ("eu", hdr_of(&s.msgs[6], "Mcp-Param-Region"));
+    EXPECT_EQ(MCP_OK, reply(&s, 7, geo_new));
+    ASSERT_EQ(9u, s.count);
+    EXPECT_EQ(MCP_OK, reply(&s, 8, mismatch));
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_request_status(rq));
+    EXPECT_EQ(-32020, mcp_client_request_error_code(rq));
+    EXPECT_EQ(9u, s.count);
+    mcp_client_request_free(rq);
+
+    /* A failed refresh leaves the HeaderMismatch error. */
+    call_geo_mismatch(utest_result, &s, &rq);
+    ASSERT_TRUE(rq != NULL);
+    EXPECT_EQ(MCP_OK, reply(&s, 10, "\"error\":{\"code\":-32603,\"message\":\"boom\"}"));
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_request_status(rq));
+    EXPECT_EQ(-32020, mcp_client_request_error_code(rq));
+    EXPECT_EQ(11u, s.count);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, header_mismatch_refresh_ends_with_the_call)
+{
+    script s;
+    mcp_client *c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, false);
+    ASSERT_TRUE(c != NULL);
+    /* Cancelling the call stops the refresh; its late answer is ignored. */
+    mcp_client_request *rq = NULL;
+    call_geo_mismatch(utest_result, &s, &rq);
+    ASSERT_TRUE(rq != NULL);
+    mcp_client_request_cancel(rq);
+    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_request_status(rq));
+    ASSERT_EQ(1u, s.cancel_count);
+    EXPECT_EQ(s.msgs[1].exchange, s.cancelled[0]);
+    EXPECT_EQ(MCP_OK, reply(&s, 1, geo_new));
+    EXPECT_EQ(2u, s.count);
+    mcp_client_request_free(rq);
+
+    /* Freeing it does the same. */
+    call_geo_mismatch(utest_result, &s, &rq);
+    ASSERT_TRUE(rq != NULL);
+    mcp_client_request_free(rq);
+    ASSERT_EQ(2u, s.cancel_count);
+    EXPECT_EQ(s.msgs[3].exchange, s.cancelled[1]);
+    EXPECT_EQ(MCP_OK, reply(&s, 3, geo_new));
+    EXPECT_EQ(4u, s.count);
+
+    /* So does its timeout. */
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.timeout_ms = 100;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("geo"), MCP_STR("{}"), &o, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 4, mismatch));
+    ASSERT_EQ(6u, s.count);
+    g_now += 1000;
+    EXPECT_EQ(MCP_OK, mcp_client_poll(c, 0));
+    EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_client_request_status(rq));
+    EXPECT_EQ(3u, s.cancel_count);
+    mcp_client_request_free(rq);
+
+    /* A closed transport fails the call with the HeaderMismatch error. */
+    call_geo_mismatch(utest_result, &s, &rq);
+    ASSERT_TRUE(rq != NULL);
+    mcp_client_transport_closed(c, MCP_ERR_IO);
+    EXPECT_TRUE(mcp_client_request_done(rq));
+    EXPECT_EQ(-32020, mcp_client_request_error_code(rq));
+    mcp_client_request_free(rq);
+
+    /* Destroying the client mid-refresh frees both. */
+    call_geo_mismatch(utest_result, &s, &rq);
+    ASSERT_TRUE(rq != NULL);
+    mcp_client_destroy(c);
+    script_free(&s);
+
+    /* Over stdio there are no headers to fix: no refresh. */
+    c = make_client(&s, 0, false);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("geo"), MCP_STR("{}"), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 0, mismatch));
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_request_status(rq));
+    EXPECT_EQ(1u, s.count);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
 UTEST(client, argument_validation)
 {
     script s;
@@ -915,6 +1070,36 @@ UTEST(client_e2e, http)
 UTEST(client_e2e, stdio)
 {
     e2e_run(utest_result, false);
+}
+
+/* The server adds an x-mcp-header after the client listed the tool: refresh, then retry. */
+UTEST(client_e2e, header_mismatch_after_a_schema_change)
+{
+    mcp_server *srv = e2e_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_tool_def t = MCP_TOOL_DEF_INIT;
+    t.name = MCP_STR("geo");
+    t.input_schema = MCP_STR("{\"type\":\"object\",\"properties\":{\"region\":{\"type\":"
+                             "\"string\"}}}");
+    t.fn = h_echo;
+    ASSERT_EQ(MCP_OK, mcp_server_add_tool(srv, &t));
+    mcp_client *c = e2e_client(srv, true, NULL);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_server_remove_tool(srv, MCP_STR("geo")));
+    t.input_schema = MCP_STR("{\"type\":\"object\",\"properties\":{\"region\":{\"type\":"
+                             "\"string\",\"x-mcp-header\":\"Region\"}}}");
+    ASSERT_EQ(MCP_OK, mcp_server_add_tool(srv, &t));
+    ASSERT_EQ(MCP_OK,
+              mcp_client_call_tool(c, MCP_STR("geo"), MCP_STR("{\"region\":\"eu\"}"), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_TRUE(text_is(rq, "eu"));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    mcp_server_destroy(srv);
 }
 
 UTEST(client_e2e, oom_sweep)

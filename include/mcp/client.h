@@ -33,6 +33,11 @@
  *    `Mcp-Name` and the `Mcp-Param-*` headers of the tool's `x-mcp-header`
  *    parameters, and excludes tools with invalid annotations from
  *    `tools/list` results;
+ *  - over Streamable HTTP, on `-32020` (HeaderMismatch) for `tools/call`
+ *    fetches `tools/list` again (following `nextCursor` until the tool is
+ *    found), then retries the call once with the headers of the refreshed
+ *    schema. If the refresh fails, the call fails with the original error.
+ *    Cancelling, freeing or timing out the call stops the refresh;
  *  - serves cacheable results (`ttlMs`, `cacheScope`) from a small cache
  *    while they are fresh.
  *
