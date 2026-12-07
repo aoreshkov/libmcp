@@ -38,6 +38,15 @@
  * to the user and wait for the redirect. To authorize before connecting, for
  * example from a worker thread, call mcp_oauth_client_authorize().
  *
+ * Tokens and registrations live in memory. To keep them across runs, save
+ * what ::mcp_oauth_client_options.save_tokens and
+ * ::mcp_oauth_client_options.save_registration report, and give it back with
+ * mcp_oauth_client_set_tokens() and mcp_oauth_client_set_registration() after
+ * creating the next client. libmcp writes nothing to disk itself: access
+ * tokens, refresh tokens and client secrets are credentials, so keep them
+ * where only the user can read them, such as the platform's keychain or a
+ * file with owner-only permissions.
+ *
  * An ::mcp_oauth_client is not thread-safe. It may serve several transports
  * of one thread; their servers are told apart by URL. Tokens and client
  * secrets are wiped from memory when they are freed.
@@ -52,12 +61,39 @@ MCP_BEGIN_DECLS
 
 typedef struct mcp_oauth_client mcp_oauth_client;
 
-/** A client registered with an authorization server beforehand. */
+/**
+ * This client's identity at one authorization server: registered beforehand
+ * (::mcp_oauth_client_options.credentials), or by Dynamic Client Registration
+ * (::mcp_oauth_client_options.save_registration).
+ */
 typedef struct mcp_oauth_credentials {
     const char *issuer;        /**< The authorization server's issuer identifier, exactly. */
     const char *client_id;     /**< Required. */
     const char *client_secret; /**< NULL: a public client. */
+    /**
+     * `none`, or with a secret `client_secret_basic` or `client_secret_post`.
+     * NULL: chosen from the authorization server's
+     * `token_endpoint_auth_methods_supported`.
+     */
+    const char *token_endpoint_auth_method;
 } mcp_oauth_credentials;
+
+/**
+ * The tokens held for one MCP server: reported by
+ * ::mcp_oauth_client_options.save_tokens, given back with
+ * mcp_oauth_client_set_tokens().
+ */
+typedef struct mcp_oauth_tokens {
+    /** The MCP server's URL, exactly as the transport was given it. Required. */
+    const char *server_url;
+    const char *resource;      /**< Its protected resource identifier (RFC 8707). */
+    const char *issuer;        /**< The authorization server that issued the tokens. */
+    const char *scope;         /**< The scopes requested, space-separated. NULL: none. */
+    const char *access_token;  /**< NULL: none. */
+    const char *refresh_token; /**< NULL: none. */
+    /** When the access token expires, in seconds since the Unix epoch. 0: not known. */
+    int64_t expires_at;
+} mcp_oauth_tokens;
 
 /**
  * Shows @p url, the authorization request, to the user (typically by opening
@@ -103,6 +139,21 @@ typedef struct mcp_oauth_client_options {
     void (*configure)(void *user, void *curl_easy);
     /** Why an authorization failed, in English, for diagnostics. Optional. */
     void (*log)(void *user, const char *message);
+    /**
+     * Called whenever the tokens held for a server change: after an
+     * authorization or a refresh, and when they are dropped (a refused
+     * refresh, or a server that names another authorization server or
+     * resource). @p tokens has `access_token` and `refresh_token` both NULL
+     * when the server's tokens are to be forgotten. @p tokens and its strings
+     * are valid only during the call. Optional.
+     */
+    void (*save_tokens)(void *user, const mcp_oauth_tokens *tokens);
+    /**
+     * Called after Dynamic Client Registration with the new registration,
+     * which is valid only during the call. Without it saved and given back, a
+     * new ::mcp_oauth_client registers again. Optional.
+     */
+    void (*save_registration)(void *user, const mcp_oauth_credentials *registration);
 } mcp_oauth_client_options;
 
 #define MCP_OAUTH_CLIENT_OPTIONS_INIT {.struct_size = (uint32_t)sizeof(mcp_oauth_client_options)}
@@ -126,6 +177,34 @@ MCP_API void mcp_oauth_client_destroy(mcp_oauth_client *client);
  */
 MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_authorize(mcp_oauth_client *client,
                                                             const char *server_url);
+
+/**
+ * Gives the client tokens saved earlier for @p tokens->server_url, replacing
+ * any it holds for that URL; with `access_token` and `refresh_token` both
+ * NULL, forgets them. Copied. The tokens are used as they are: the first
+ * request sends the access token, and a `401` tries the refresh token (after
+ * fetching the issuer's metadata) before a new authorization. A server whose
+ * protected resource metadata later names another issuer or resource makes
+ * the client drop them.
+ *
+ * Fails with #MCP_ERR_INVALID_ARGUMENT when `server_url` is missing, or when a
+ * token is given without `resource` and `issuer`, `resource` does not name
+ * the server (the same origin, and a path prefix of its URL), `issuer` is not
+ * an https URL (http only for loopback hosts), or a token or `scope` holds
+ * characters a token or scope cannot.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *client,
+                                                             const mcp_oauth_tokens *tokens);
+
+/**
+ * Gives the client a registration saved earlier, replacing any it holds for
+ * @p registration->issuer (pre-registered credentials included). Copied.
+ * Fails with #MCP_ERR_INVALID_ARGUMENT when `issuer` or `client_id` is missing
+ * or empty, or `token_endpoint_auth_method` is not one of those listed for it
+ * (a secret method without `client_secret` included).
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_set_registration(
+    mcp_oauth_client *client, const mcp_oauth_credentials *registration);
 
 MCP_END_DECLS
 

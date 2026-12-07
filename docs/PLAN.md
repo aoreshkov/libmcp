@@ -1,6 +1,6 @@
 # MCP C SDK: Implementation Plan
 
-Status: draft v2, 2026-12-05 (owner decisions recorded in §11). Progress (§12) updated 2026-12-07: P0–P4 verified in CI; P5 in progress (resource server and OAuth client done, token store, loopback helper and third-party review remaining).
+Status: draft v2, 2026-12-05 (owner decisions recorded in §11). Progress (§12) updated 2026-12-07: P0–P4 verified in CI; P5 in progress (resource server, OAuth client and token store done, loopback helper and third-party review remaining).
 Project: repo `libmcp` (github.com/aoreshkov/libmcp), library `libmcp`, CMake package `mcp`, licence Apache-2.0. Community implementation and candidate official SDK
 Target spec: **MCP 2026-07-28** (current), with dual-era support for **2025-11-25** (legacy)
 Target quality bar: **SEP-1730 Tier 2 at 1.0, then Tier 1**
@@ -581,8 +581,15 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
      - The PRM `resource` must have the server's origin and a path prefix of its URL. It is sent verbatim.
      - Not included: the 2025-03-26 back-compat scenarios (no PRM, and fallback endpoints), and the extension scenarios (client credentials, enterprise-managed authorization, DPoP, workload identity).
      - A unit test runs the client against the library's own resource server and a minimal authorization server: discovery, registration, the code flow, refresh, step-up and a declined authorization.
+   - Token store: done 2026-12-07. The application persists; libmcp never writes to disk.
+     - `save_tokens` reports the tokens held for a server URL after each authorization or refresh, and reports a forget (both tokens NULL) when they are dropped. The record carries the server URL, resource, issuer, scope, both tokens and `expires_at`, taken from `expires_in`.
+     - `save_registration` reports each Dynamic Client Registration. Pre-registered and CIMD identities are not reported, because they come from the options.
+     - `mcp_oauth_client_set_tokens()` and `mcp_oauth_client_set_registration()` restore them. They check what they are given in the same way as discovery does: the resource must name the server, the issuer must be https (or loopback), and tokens and scopes must contain only valid characters.
+     - A restored token is sent as is. After a `401`, the refresh token is used once the issuer's metadata has been fetched, without fetching the PRM again.
+     - Tokens are now dropped when a refresh is refused, because the access token was refused too. They are also dropped when the PRM names another issuer or resource. Before this change a refresh token could reach a new issuer.
+     - `mcp_oauth_credentials` gained `token_endpoint_auth_method`, which is validated. A secret method without a secret is refused.
+     - `expires_at` is only recorded. Refreshing before expiry is possible later.
    - Next in P5:
-     - A token store interface: tokens and registrations are in memory only for now.
      - The loopback redirect helper, which listens on `127.0.0.1`, opens the browser and captures the redirect.
      - The third-party review of the auth module.
 5. **Upstream reports**: checked 2026-12-07; both are already filed by others, so no new issues.

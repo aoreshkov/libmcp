@@ -411,7 +411,7 @@ int main(int argc, char **argv)
         char *id = context_string(ctx, "client_id");
         char *secret = context_string(ctx, "client_secret");
         char *issuer = context_string(ctx, "issuer");
-        mcp_oauth_credentials pre = {issuer, id, secret};
+        mcp_oauth_credentials pre = {.issuer = issuer, .client_id = id, .client_secret = secret};
         mcp_oauth_client_options oo = MCP_OAUTH_CLIENT_OPTIONS_INIT;
         oo.redirect_uri = "http://localhost:3000/callback";
         oo.authorize = headless_authorize;

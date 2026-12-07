@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "mcp/client.h"
 #include "mcp/http.h"
@@ -269,6 +270,12 @@ static void serve_as(void *arg)
                    strstr(req, "grant_type=refresh_token&refresh_token=ref-1") != NULL) {
             atomic_fetch_add(&g_as.refresh_grants, 1);
             reply(s, 200, "{\"access_token\":\"tok-2\",\"token_type\":\"bearer\"}");
+        } else if (strncmp(req, "POST /token ", 12) == 0 &&
+                   strstr(req, "refresh_token=ref-busy") != NULL) {
+            reply(s, 503, "{}"); /* a transient failure */
+        } else if (strncmp(req, "POST /token ", 12) == 0 &&
+                   strstr(req, "grant_type=refresh_token") != NULL) {
+            reply(s, 400, "{\"error\":\"invalid_grant\"}");
         } else {
             reply(s, 404, "{\"error\":\"not_found\"}");
         }
@@ -419,6 +426,72 @@ static void on_log(void *user, const char *message)
     (void)snprintf(g_log, sizeof g_log, "%s", message);
 }
 
+/* What the save callbacks were last given: the application's token store. */
+typedef struct saved_state {
+    int token_saves;
+    int forgets;
+    int registration_saves;
+    char server_url[96], resource[96], issuer[64], scope[64], access[32], refresh[32];
+    int64_t expires_at;
+    char reg_issuer[64], client_id[32], method[32];
+    bool reg_has_secret;
+} saved_state;
+
+static saved_state g_saved;
+
+static void copy_opt(char *dst, size_t cap, const char *src)
+{
+    (void)snprintf(dst, cap, "%s", src != NULL ? src : "");
+}
+
+static void save_tokens(void *user, const mcp_oauth_tokens *t)
+{
+    (void)user;
+    g_saved.token_saves++;
+    if (t->access_token == NULL && t->refresh_token == NULL) {
+        g_saved.forgets++;
+    }
+    copy_opt(g_saved.server_url, sizeof g_saved.server_url, t->server_url);
+    copy_opt(g_saved.resource, sizeof g_saved.resource, t->resource);
+    copy_opt(g_saved.issuer, sizeof g_saved.issuer, t->issuer);
+    copy_opt(g_saved.scope, sizeof g_saved.scope, t->scope);
+    copy_opt(g_saved.access, sizeof g_saved.access, t->access_token);
+    copy_opt(g_saved.refresh, sizeof g_saved.refresh, t->refresh_token);
+    g_saved.expires_at = t->expires_at;
+}
+
+static void save_registration(void *user, const mcp_oauth_credentials *r)
+{
+    (void)user;
+    g_saved.registration_saves++;
+    copy_opt(g_saved.reg_issuer, sizeof g_saved.reg_issuer, r->issuer);
+    copy_opt(g_saved.client_id, sizeof g_saved.client_id, r->client_id);
+    copy_opt(g_saved.method, sizeof g_saved.method, r->token_endpoint_auth_method);
+    g_saved.reg_has_secret = r->client_secret != NULL;
+}
+
+/* The saved tokens, with the access and refresh token replaced when given. */
+static mcp_oauth_tokens saved_tokens(const char *access, const char *refresh)
+{
+    mcp_oauth_tokens t = {
+        .server_url = g_saved.server_url,
+        .resource = g_saved.resource,
+        .issuer = g_saved.issuer,
+        .scope = g_saved.scope[0] != '\0' ? g_saved.scope : NULL,
+        .access_token = access != NULL ? access : g_saved.access,
+        .refresh_token = refresh != NULL ? refresh : g_saved.refresh,
+        .expires_at = g_saved.expires_at,
+    };
+    return t;
+}
+
+static mcp_oauth_credentials saved_registration(void)
+{
+    mcp_oauth_credentials r = {g_saved.reg_issuer, g_saved.client_id, NULL,
+                               g_saved.method[0] != '\0' ? g_saved.method : NULL};
+    return r;
+}
+
 static mcp_client *connect_with(const char *url, mcp_oauth_client *oc)
 {
     mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
@@ -477,13 +550,56 @@ UTEST(oauth, options_are_validated)
     o.redirect_uri = "http://127.0.0.1/callback#frag";
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
     o.redirect_uri = "http://127.0.0.1:8765/callback";
-    mcp_oauth_credentials bad = {"https://as.example", NULL, NULL};
+    mcp_oauth_credentials bad = {"https://as.example", NULL, NULL, NULL};
     o.credentials = &bad;
     o.credential_count = 1;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
-    mcp_oauth_credentials good = {"https://as.example", "id", "secret"};
+    mcp_oauth_credentials no_secret = {"https://as.example", "id", NULL, "client_secret_post"};
+    o.credentials = &no_secret;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    mcp_oauth_credentials unknown = {"https://as.example", "id", "secret", "private_key_jwt"};
+    o.credentials = &unknown;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    mcp_oauth_credentials good = {"https://as.example", "id", "secret", NULL};
     o.credentials = &good;
     ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&o, &oc));
+
+    /* Restored state is checked the same way. */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(oc, &bad));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(oc, &no_secret));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(NULL, &good));
+    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &good));
+    mcp_oauth_tokens t = {
+        .server_url = "https://mcp.example/api/mcp",
+        .resource = "https://mcp.example/api",
+        .issuer = "https://as.example",
+        .scope = "mcp:tools",
+        .access_token = "at",
+        .refresh_token = "rt",
+    };
+    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &t));
+    t.resource = "https://mcp.example/other"; /* not a prefix of the server's path */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    t.resource = "https://mcp.example.evil/api"; /* another origin */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    t.resource = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    t.resource = "https://mcp.example/api";
+    t.issuer = "http://as.example"; /* http off loopback */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    t.issuer = "https://as.example";
+    t.access_token = "a b";
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    t.access_token = NULL; /* a refresh token alone is kept */
+    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &t));
+    t.scope = "bad\"scope";
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    t.server_url = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    mcp_oauth_tokens none = {.server_url = "https://mcp.example/api/mcp"};
+    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &none)); /* forgets */
+    none.server_url = "https://unknown.example/mcp";
+    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &none));
     /* Nothing listens on port 1: no metadata, no token. */
     o.log = on_log;
     EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_oauth_client_authorize(oc, "http://127.0.0.1:1/mcp"));
@@ -543,6 +659,9 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     oo.redirect_uri = "http://127.0.0.1:8765/callback";
     oo.authorize = approve;
     oo.log = on_log;
+    oo.save_tokens = save_tokens;
+    oo.save_registration = save_registration;
+    memset(&g_saved, 0, sizeof g_saved);
     mcp_oauth_client *oc = NULL;
     ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
     mcp_client *c = connect_with(g_resource, oc);
@@ -557,18 +676,38 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     EXPECT_EQ(1, atomic_load(&g_as.registrations));
     EXPECT_EQ(1, atomic_load(&g_as.code_grants));
     EXPECT_EQ(0, atomic_load(&g_as.bad_requests));
+    /* The store was given the registration and the tokens. */
+    EXPECT_EQ(1, g_saved.registration_saves);
+    EXPECT_STREQ(issuer, g_saved.reg_issuer);
+    EXPECT_STREQ("dyn-1", g_saved.client_id);
+    EXPECT_STREQ("none", g_saved.method);
+    EXPECT_FALSE(g_saved.reg_has_secret);
+    EXPECT_EQ(1, g_saved.token_saves);
+    EXPECT_STREQ(g_resource, g_saved.server_url);
+    EXPECT_STREQ(g_resource, g_saved.resource);
+    EXPECT_STREQ(issuer, g_saved.issuer);
+    EXPECT_STREQ("mcp:tools", g_saved.scope);
+    EXPECT_STREQ("tok-1", g_saved.access);
+    EXPECT_STREQ("ref-1", g_saved.refresh);
+    EXPECT_TRUE(g_saved.expires_at > (int64_t)time(NULL) + 3000);
 
     /* The token is revoked: the refresh token gets another, without the user. */
     atomic_store(&g_revoked, 1);
     EXPECT_EQ(MCP_OK, call(c, "whoami", "alice", NULL));
     EXPECT_EQ(1, g_authorizations);
     EXPECT_EQ(1, atomic_load(&g_as.refresh_grants));
+    EXPECT_STREQ("tok-2", g_saved.access);
+    EXPECT_STREQ("ref-1", g_saved.refresh); /* no new one issued: the old one is kept */
+    EXPECT_EQ(0, g_saved.expires_at);
 
     /* 403 insufficient_scope: authorized again for the union of scopes. */
     EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
     EXPECT_EQ(2, g_authorizations);
     EXPECT_STREQ("mcp%3Atools%20mcp%3Aadmin", g_last_scope);
     EXPECT_EQ(1, atomic_load(&g_as.registrations)); /* the registration is kept per issuer */
+    EXPECT_STREQ("tok-3", g_saved.access);
+    EXPECT_STREQ("mcp:tools mcp:admin", g_saved.scope);
+    EXPECT_EQ(0, g_saved.forgets);
     mcp_client_destroy(c);
 
     /* Another client, same OAuth client: the token is reused. */
@@ -576,6 +715,69 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     ASSERT_TRUE(c != NULL);
     EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
     EXPECT_EQ(2, g_authorizations);
+    mcp_client_destroy(c);
+    mcp_oauth_client_destroy(oc);
+
+    /* A new OAuth client, as in the next run: the saved state is restored and used as is. */
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    mcp_oauth_credentials reg = saved_registration();
+    mcp_oauth_tokens restored = saved_tokens(NULL, NULL);
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &reg));
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &restored));
+    c = connect_with(g_resource, oc);
+    ASSERT_TRUE(c != NULL);
+    EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(2, g_authorizations);
+    mcp_client_destroy(c);
+    mcp_oauth_client_destroy(oc);
+
+    /*
+     * A restored access token that was revoked: the restored refresh token,
+     * after fetching only the issuer's metadata, and with the restored
+     * registration (no new registration, no user).
+     */
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    restored = saved_tokens("tok-1", "ref-1");
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &reg));
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &restored));
+    c = connect_with(g_resource, oc);
+    ASSERT_TRUE(c != NULL);
+    EXPECT_EQ(MCP_OK, call(c, "whoami", "alice", NULL));
+    EXPECT_EQ(2, g_authorizations);
+    EXPECT_EQ(2, atomic_load(&g_as.refresh_grants));
+    EXPECT_EQ(1, atomic_load(&g_as.registrations));
+    EXPECT_STREQ("tok-2", g_saved.access);
+    mcp_client_destroy(c);
+    mcp_oauth_client_destroy(oc);
+
+    /* Both restored tokens refused: the store is told to forget them, then the user is asked. */
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    restored = saved_tokens("tok-x", "ref-x");
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &reg));
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &restored));
+    c = connect_with(g_resource, oc);
+    ASSERT_TRUE(c != NULL);
+    EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(1, g_saved.forgets);
+    EXPECT_EQ(3, g_authorizations);
+    EXPECT_EQ(1, atomic_load(&g_as.registrations));
+    EXPECT_STREQ("tok-3", g_saved.access);
+    EXPECT_STREQ("mcp:tools mcp:admin", g_saved.scope); /* the restored scope was asked again */
+    mcp_client_destroy(c);
+    mcp_oauth_client_destroy(oc);
+
+    /* The token endpoint fails (503): the refresh token is kept, not forgotten. */
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    restored = saved_tokens("tok-x", "ref-busy");
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &reg));
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &restored));
+    c = connect_with(g_resource, oc);
+    ASSERT_TRUE(c != NULL);
+    EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(1, g_saved.forgets);
+    EXPECT_EQ(4, g_authorizations);
+    EXPECT_STREQ("tok-3", g_saved.access);
+    EXPECT_STREQ("ref-busy", g_saved.refresh);
     mcp_client_destroy(c);
     mcp_oauth_client_destroy(oc);
 

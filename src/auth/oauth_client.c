@@ -273,6 +273,21 @@ mcp_status mcp_oauth_client_authorize(mcp_oauth_client *client, const char *serv
     return MCP_ERR_UNSUPPORTED;
 }
 
+mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *client, const mcp_oauth_tokens *tokens)
+{
+    (void)client;
+    (void)tokens;
+    return MCP_ERR_UNSUPPORTED;
+}
+
+mcp_status mcp_oauth_client_set_registration(mcp_oauth_client *client,
+                                             const mcp_oauth_credentials *registration)
+{
+    (void)client;
+    (void)registration;
+    return MCP_ERR_UNSUPPORTED;
+}
+
 const char *mcp__oauth_token(mcp_oauth_client *oc, const char *server_url, uint64_t *gen)
 {
     (void)oc;
@@ -298,6 +313,7 @@ mcp_status mcp__oauth_challenge(mcp_oauth_client *oc, const char *server_url, in
 #  include <curl/curl.h>
 #  include <stdarg.h>
 #  include <stdio.h>
+#  include <time.h>
 
 #  include "base64.h"
 #  include "buf.h"
@@ -389,6 +405,7 @@ typedef struct oc_bind { /* the authorization state for one server URL */
     char *scope; /* requested for the token held; NULL: none */
     char *token;
     char *refresh;
+    int64_t expires; /* the access token's, in Unix seconds; 0: not known */
     uint64_t gen;
 } oc_bind;
 
@@ -515,6 +532,54 @@ static oc_reg *find_reg(oc *c, const char *issuer)
         }
     }
     return NULL;
+}
+
+/* Reports the tokens held for @p b to the application's store, if it has one. */
+static void persist(oc *c, const oc_bind *b)
+{
+    if (c->o.save_tokens == NULL) {
+        return;
+    }
+    mcp_oauth_tokens t = {
+        .server_url = b->server,
+        .resource = b->resource,
+        .issuer = b->issuer,
+        .scope = b->scope,
+        .access_token = b->token,
+        .refresh_token = b->refresh,
+        .expires_at = b->token != NULL ? b->expires : 0,
+    };
+    c->o.save_tokens(c->o.user, &t);
+}
+
+/*
+ * Drops the tokens held for @p b, and tells the store if there were any. The
+ * scope stays: a new authorization asks for it again.
+ */
+static void forget(oc *c, oc_bind *b)
+{
+    bool held = b->token != NULL || b->refresh != NULL;
+    drop(c, &b->token);
+    drop(c, &b->refresh);
+    b->expires = 0;
+    if (held) {
+        persist(c, b);
+    }
+}
+
+/* Whether @p k is complete: a client_id, and a method this client supports for its secret. */
+static bool credentials_valid(const mcp_oauth_credentials *k)
+{
+    const char *m = k->token_endpoint_auth_method;
+    if (k->issuer == NULL || k->issuer[0] == '\0' || k->client_id == NULL ||
+        k->client_id[0] == '\0') {
+        return false;
+    }
+    if (m == NULL || strcmp(m, "none") == 0) {
+        return true;
+    }
+    return k->client_secret != NULL &&
+           (strcmp(m, "client_secret_basic") == 0 || strcmp(m, "client_secret_post") == 0);
 }
 
 /* ---- Strings ------------------------------------------------------------------------ */
@@ -885,12 +950,17 @@ static mcp_status take_prm(oc *c, oc_bind *b, const char *url, const mcp_json *r
         mcp__free(c->alloc, scopes);
         return MCP_ERR_NO_MEMORY;
     }
+    bool moved_as = b->issuer != NULL && strcmp(b->issuer, iss) != 0;
+    if (moved_as || (b->resource != NULL && strcmp(b->resource, res) != 0)) {
+        /* Tokens are bound to the issuer and resource they were obtained for. */
+        if (moved_as) {
+            as_clear(c, &b->as); /* forget the old authorization server's metadata */
+            drop(c, &b->scope);  /* and the scopes it granted */
+        }
+        forget(c, b);
+    }
     drop(c, &b->resource);
     drop(c, &b->prm_scopes);
-    if (b->issuer != NULL && strcmp(b->issuer, iss) != 0) {
-        as_clear(c, &b->as); /* another authorization server: forget the old one's metadata */
-        drop(c, &b->scope);
-    }
     drop(c, &b->issuer);
     b->resource = res;
     b->issuer = iss;
@@ -1190,6 +1260,11 @@ static mcp_status register_client(oc *c, oc_bind *b, oc_reg **out)
             st = add_reg(c, b->as.issuer, id, secret.len != 0 ? secret : (mcp_str){NULL, 0}, mbuf,
                          out);
         }
+        if (st == MCP_OK && c->o.save_registration != NULL) {
+            const oc_reg *r = *out;
+            mcp_oauth_credentials saved = {r->issuer, r->client_id, r->client_secret, r->method};
+            c->o.save_registration(c->o.user, &saved);
+        }
     }
     mcp_json_doc_free(doc);
     return st;
@@ -1218,7 +1293,32 @@ static mcp_status client_for(oc *c, oc_bind *b, oc_reg **out)
 
 /* ---- Tokens -------------------------------------------------------------------------------- */
 
-/* Sends the token request in @p form, with the client's authentication, and keeps the token. */
+/* An access or refresh token: visible ASCII (RFC 6750 §2.1 is stricter for b64token). */
+static bool token_valid(mcp_str t)
+{
+    bool ok = t.len != 0;
+    for (size_t i = 0; ok && i < t.len; i++) {
+        ok = (unsigned char)t.ptr[i] >= 0x21 && (unsigned char)t.ptr[i] <= 0x7E;
+    }
+    return ok;
+}
+
+/* The expiry for `expires_in` in @p root, in Unix seconds; 0: absent or unusable. */
+static int64_t expiry(const mcp_json *root)
+{
+    int64_t in = 0;
+    if (mcp_json_get_int64(mcp_json_obj_get(root, MCP_STR("expires_in")), &in) != MCP_OK ||
+        in <= 0 || in > (int64_t)1 << 40) {
+        return 0;
+    }
+    return (int64_t)time(NULL) + in;
+}
+
+/*
+ * Sends the token request in @p form, with the client's authentication, and
+ * keeps the token. MCP_ERR_UNAUTHORIZED: refused (an RFC 6749 §5.2 error
+ * response, or no usable token); MCP_ERR_IO: no answer, or an unusable one.
+ */
 static mcp_status token_request(oc *c, oc_bind *b, const oc_reg *r, mcp__buf *form)
 {
     const char *method = token_auth(r, &b->as);
@@ -1263,26 +1363,25 @@ static mcp_status token_request(oc *c, oc_bind *b, const oc_reg *r, mcp__buf *fo
                    basic.len != 0 ? basic.data : NULL, &status, &doc);
     mcp__buf_dispose(&basic);
     if (st != MCP_OK) {
-        return st == MCP_ERR_NO_MEMORY ? st : MCP_ERR_UNAUTHORIZED;
+        return st == MCP_ERR_NO_MEMORY ? st : MCP_ERR_IO; /* fetch() said why */
     }
     if (doc == NULL) {
         say(c, "%s: token request refused (HTTP %ld)", b->as.token, status);
-        return MCP_ERR_UNAUTHORIZED;
+        return status == 400 || status == 401 ? MCP_ERR_UNAUTHORIZED : MCP_ERR_IO;
     }
     const mcp_json *root = mcp_json_doc_root(doc);
     mcp_str token = jstr(root, "access_token");
     mcp_str type = jstr(root, "token_type");
     mcp_str refresh = jstr(root, "refresh_token");
-    bool visible = token.len != 0;
-    for (size_t i = 0; i < token.len; i++) {
-        visible =
-            visible && (unsigned char)token.ptr[i] >= 0x21 && (unsigned char)token.ptr[i] <= 0x7E;
-    }
-    if (!visible || !ci_eq(type, MCP_STR("Bearer"))) {
+    if (!token_valid(token) || !ci_eq(type, MCP_STR("Bearer"))) {
         say(c, "%s: no Bearer access token in the response", b->as.token);
         mcp_json_doc_free(doc);
         return MCP_ERR_UNAUTHORIZED;
     }
+    if (refresh.len != 0 && !token_valid(refresh)) {
+        refresh = (mcp_str){NULL, 0}; /* unusable: keep the access token, not this */
+    }
+    int64_t expires = expiry(root);
     char *t = dup_str(c, token);
     char *rt = refresh.len != 0 ? dup_str(c, refresh) : NULL;
     mcp_json_doc_free(doc);
@@ -1293,6 +1392,7 @@ static mcp_status token_request(oc *c, oc_bind *b, const oc_reg *r, mcp__buf *fo
     }
     drop(c, &b->token);
     b->token = t;
+    b->expires = expires;
     if (rt != NULL) {
         drop(c, &b->refresh);
         b->refresh = rt;
@@ -1301,22 +1401,35 @@ static mcp_status token_request(oc *c, oc_bind *b, const oc_reg *r, mcp__buf *fo
     return MCP_OK;
 }
 
+/*
+ * After a 401: the refresh token, at the issuer it came from (whose metadata a
+ * restored token may still need). When the token endpoint refuses it, both
+ * tokens are dropped: the access token was just refused too. Other failures,
+ * such as an unreachable server, keep them for a later try.
+ */
 static mcp_status refresh(oc *c, oc_bind *b)
 {
-    oc_reg *r = find_reg(c, b->as.issuer);
+    mcp_status st = discover_as(c, b);
+    if (st != MCP_OK) {
+        return st;
+    }
+    oc_reg *r = find_reg(c, b->issuer);
     if (r == NULL) {
+        say(c, "%s: no registration to refresh the token with", b->issuer);
         return MCP_ERR_UNAUTHORIZED;
     }
     mcp__buf form;
     mcp__buf_init(&form, c->alloc, 0);
-    mcp_status st = param(&form, "grant_type", MCP_STR("refresh_token")) &&
-                            param(&form, "refresh_token", mcp_str_from_cstr(b->refresh)) &&
-                            param(&form, "resource", mcp_str_from_cstr(b->resource))
-                        ? token_request(c, b, r, &form)
-                        : MCP_ERR_NO_MEMORY;
+    st = param(&form, "grant_type", MCP_STR("refresh_token")) &&
+                 param(&form, "refresh_token", mcp_str_from_cstr(b->refresh)) &&
+                 param(&form, "resource", mcp_str_from_cstr(b->resource))
+             ? token_request(c, b, r, &form)
+             : MCP_ERR_NO_MEMORY;
     mcp__buf_dispose(&form);
-    if (st != MCP_OK) {
-        drop(c, &b->refresh); /* spent or refused: do not try it again */
+    if (st == MCP_OK) {
+        persist(c, b);
+    } else if (st == MCP_ERR_UNAUTHORIZED) {
+        forget(c, b);
     }
     return st;
 }
@@ -1482,6 +1595,7 @@ static mcp_status code_flow(oc *c, oc_bind *b, mcp_str scope)
         char *s = scope.len != 0 ? dup_str(c, scope) : NULL;
         drop(c, &b->scope);
         b->scope = s; /* best effort: without it, a step-up asks for less */
+        persist(c, b);
     }
     mcp__wipe(verifier, sizeof verifier);
     mcp__wipe(state, sizeof state);
@@ -1589,9 +1703,11 @@ mcp_status mcp__oauth_challenge(mcp_oauth_client *c, const char *server_url, int
     if (http_status == 403) {
         return outcome(step_up(c, b, &ch));
     }
-    if (attempt == 0 && b->refresh != NULL && b->as.issuer != NULL && b->resource != NULL &&
-        refresh(c, b) == MCP_OK) {
-        return MCP_OK;
+    if (attempt == 0 && b->refresh != NULL && b->issuer != NULL && b->resource != NULL) {
+        mcp_status st = refresh(c, b);
+        if (st == MCP_OK || st == MCP_ERR_NO_MEMORY) {
+            return st;
+        }
     }
     return outcome(full_flow(c, b, &ch));
 }
@@ -1607,6 +1723,96 @@ mcp_status mcp_oauth_client_authorize(mcp_oauth_client *c, const char *server_ur
     }
     mcp__bearer_challenge none = {0};
     return outcome(full_flow(c, b, &none));
+}
+
+/* ---- Restoring saved state ---------------------------------------------------------------- */
+
+static bool opt_token_valid(const char *t)
+{
+    return t == NULL || token_valid(mcp_str_from_cstr(t));
+}
+
+mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *c, const mcp_oauth_tokens *t)
+{
+    if (c == NULL || t == NULL || t->server_url == NULL || t->server_url[0] == '\0') {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (t->access_token == NULL && t->refresh_token == NULL) {
+        oc_bind *b = find_bind(c, t->server_url);
+        if (b != NULL) {
+            drop(c, &b->token);
+            drop(c, &b->refresh);
+            drop(c, &b->scope);
+            b->expires = 0;
+        }
+        return MCP_OK;
+    }
+    oc_url iu;
+    if (t->resource == NULL || t->issuer == NULL ||
+        !mcp__oauth_resource_covers(mcp_str_from_cstr(t->resource),
+                                    mcp_str_from_cstr(t->server_url)) ||
+        !url_secure(mcp_str_from_cstr(t->issuer), &iu) || iu.has_query ||
+        (t->scope != NULL && !scopes_valid(mcp_str_from_cstr(t->scope))) ||
+        !opt_token_valid(t->access_token) || !opt_token_valid(t->refresh_token)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    char *res = dup_c(c, t->resource);
+    char *iss = dup_c(c, t->issuer);
+    char *scope = t->scope != NULL && t->scope[0] != '\0' ? dup_c(c, t->scope) : NULL;
+    char *tok = dup_c(c, t->access_token);
+    char *ref = dup_c(c, t->refresh_token);
+    oc_bind *b = res != NULL && iss != NULL ? bind_for(c, t->server_url) : NULL;
+    if (b == NULL || (t->scope != NULL && t->scope[0] != '\0' && scope == NULL) ||
+        (t->access_token != NULL && tok == NULL) || (t->refresh_token != NULL && ref == NULL)) {
+        mcp__free(c->alloc, res);
+        mcp__free(c->alloc, iss);
+        mcp__free(c->alloc, scope);
+        mcp__free(c->alloc, tok);
+        mcp__free(c->alloc, ref);
+        return MCP_ERR_NO_MEMORY;
+    }
+    if (b->as.issuer != NULL && strcmp(b->as.issuer, iss) != 0) {
+        as_clear(c, &b->as);
+    }
+    drop(c, &b->resource);
+    drop(c, &b->issuer);
+    drop(c, &b->scope);
+    drop(c, &b->token);
+    drop(c, &b->refresh);
+    b->resource = res;
+    b->issuer = iss;
+    b->scope = scope;
+    b->token = tok;
+    b->refresh = ref;
+    b->expires = tok != NULL ? t->expires_at : 0;
+    b->gen = ++c->gen;
+    return MCP_OK;
+}
+
+mcp_status mcp_oauth_client_set_registration(mcp_oauth_client *c, const mcp_oauth_credentials *r)
+{
+    if (c == NULL || r == NULL || !credentials_valid(r)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    oc_reg *added = NULL;
+    mcp_status st =
+        add_reg(c, r->issuer, mcp_str_from_cstr(r->client_id),
+                r->client_secret != NULL ? mcp_str_from_cstr(r->client_secret) : (mcp_str){NULL, 0},
+                r->token_endpoint_auth_method, &added);
+    if (st != MCP_OK) {
+        return st;
+    }
+    /* The new one is first in the list: unlink and free any older one for the issuer. */
+    for (oc_reg **pp = &added->next; *pp != NULL;) {
+        oc_reg *old = *pp;
+        if (strcmp(old->issuer, r->issuer) == 0) {
+            *pp = old->next;
+            reg_free(c, old);
+        } else {
+            pp = &old->next;
+        }
+    }
+    return MCP_OK;
 }
 
 /* ---- Lifecycle ------------------------------------------------------------------------------ */
@@ -1652,7 +1858,7 @@ mcp_status mcp_oauth_client_create(const mcp_oauth_client_options *options, mcp_
     }
     for (size_t i = 0; i < options->credential_count; i++) {
         const mcp_oauth_credentials *k = &options->credentials[i];
-        if (k->issuer == NULL || k->client_id == NULL || k->client_id[0] == '\0') {
+        if (!credentials_valid(k)) {
             return MCP_ERR_INVALID_ARGUMENT;
         }
     }
@@ -1685,7 +1891,7 @@ mcp_status mcp_oauth_client_create(const mcp_oauth_client_options *options, mcp_
         st = add_reg(c, k->issuer, mcp_str_from_cstr(k->client_id),
                      k->client_secret != NULL ? mcp_str_from_cstr(k->client_secret)
                                               : (mcp_str){NULL, 0},
-                     NULL, &r);
+                     k->token_endpoint_auth_method, &r);
     }
     if (st != MCP_OK) {
         mcp_oauth_client_destroy(c);

@@ -43,6 +43,13 @@ Nothing has been released yet. The first release will be 0.1.0.
   `iss` check. It also handles scope step-up, refresh tokens and authorization server changes.
   The application supplies the callback that shows the authorization URL to the user. Tokens and
   secrets are wiped when freed. A refused request fails with the new `MCP_ERR_UNAUTHORIZED`.
+  To keep authorizations across runs, the application saves what the `save_tokens` and
+  `save_registration` callbacks report and restores it with `mcp_oauth_client_set_tokens()` and
+  `mcp_oauth_client_set_registration()`. libmcp writes nothing to disk itself. A restored
+  refresh token is used after fetching only the issuer's metadata. Tokens are dropped, and the
+  store told, when they are refused or the server names another issuer or resource.
+  `mcp_oauth_credentials` has a `token_endpoint_auth_method` field, so initialize it with
+  designated initializers.
 - Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
   GET stream), input requests sent as server-to-client requests, a client era probe with
   `initialize` fallback, and SSE resumption.
