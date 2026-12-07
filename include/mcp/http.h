@@ -32,6 +32,7 @@
 #ifndef MCP_HTTP_H
 #define MCP_HTTP_H
 
+#include "mcp/auth.h"
 #include "mcp/server.h"
 
 MCP_BEGIN_DECLS
@@ -70,6 +71,12 @@ typedef struct mcp_http_options {
      * is ended (checked by mcp_http_endpoint_keepalive()). 0: 30 minutes.
      */
     uint32_t session_idle_timeout_ms;
+    /**
+     * Authorization (see mcp/auth.h): every request must carry a Bearer token
+     * that passes these checks, and its subject replaces
+     * ::mcp_http_request.principal. NULL: none. Copied.
+     */
+    const mcp_auth_resource_options *auth;
 } mcp_http_options;
 
 #define MCP_HTTP_OPTIONS_INIT {.struct_size = (uint32_t)sizeof(mcp_http_options)}
@@ -81,7 +88,12 @@ typedef struct mcp_http_request {
     const mcp_header *headers;
     size_t header_count;
     mcp_str body;
-    mcp_str principal; /**< Authenticated caller, if the integrator authenticated it. */
+    /**
+     * Authenticated caller, if the integrator authenticated it. Sessions are
+     * bound to it: a request naming a session that another principal started
+     * gets `404`. Ignored when ::mcp_http_options.auth is set.
+     */
+    mcp_str principal;
 } mcp_http_request;
 
 #define MCP_HTTP_REQUEST_INIT {.struct_size = (uint32_t)sizeof(mcp_http_request)}
@@ -150,6 +162,24 @@ MCP_API void mcp_http_endpoint_keepalive(mcp_http_endpoint *ep);
  * stream (for graceful shutdown).
  */
 MCP_API void mcp_http_endpoint_end_subscriptions(mcp_http_endpoint *ep);
+
+/**
+ * The path of the Protected Resource Metadata document
+ * ("/.well-known/oauth-protected-resource/mcp"), or an empty string without
+ * ::mcp_http_options.auth. Route GET requests for it to
+ * mcp_http_endpoint_metadata().
+ */
+MCP_API mcp_str mcp_http_endpoint_metadata_path(const mcp_http_endpoint *ep);
+
+/**
+ * Answers a request for the Protected Resource Metadata document: `200` with
+ * the JSON document for GET (any origin may read it), `204` for a CORS
+ * preflight (OPTIONS), else `405`; `404` without ::mcp_http_options.auth. The
+ * response always ends before this returns.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_http_endpoint_metadata(mcp_http_endpoint *ep,
+                                                            const mcp_http_request *req,
+                                                            const mcp_http_responder *res);
 
 /** Number of sessions of session-based revisions. */
 MCP_API size_t mcp_http_endpoint_session_count(mcp_http_endpoint *ep);

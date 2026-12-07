@@ -567,6 +567,14 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
    - The cached `tools/list` results are dropped. There is no retry over stdio or in the legacy era.
 3. **HTTP parser fuzzing**: about 20 of the 24 CPU-hours remain, to come from the nightly `fuzz` workflow. Check its first run.
 4. **P5 Authorization**: the next phase on the critical path.
+   - Resource server: done 2026-12-07. `mcp/auth.h`, set through `mcp_http_options.auth`.
+     - It serves the PRM document at the path-inserted well-known URI, through `mcp_http_endpoint_metadata()` or the built-in server's route.
+     - It answers `401` (no token, with `resource_metadata` and the required `scope`), `400 invalid_request` (a malformed or repeated `Authorization`), `401 invalid_token` and `403 insufficient_scope`. The `403` lists every scope the operation needs.
+     - Verification is left to the integrator's `verify` callback, which can use JWT validation or introspection. The library itself rejects a token whose reported audiences do not include the resource (or a configured audience), or whose expiry has passed. It does not trust the callback for these two.
+     - Scope hierarchies are expressed by having `verify` add the implied scopes.
+     - The subject becomes the principal, which is already bound into `requestState`. Legacy HTTP sessions are now bound to the principal too (`404` for any other caller).
+     - The conformance suite has no server auth scenarios, so the unit tests cover this.
+   - Next: the OAuth client (discovery, PKCE, CIMD, pre-registration, DCR, RFC 8707, RFC 9207, step-up, token store, loopback redirect helper), driven by the 25 `auth/*` client scenarios.
 5. **Upstream reports**: checked 2026-12-07; both are already filed by others, so no new issues.
    - §10 item 9 (ending a subscription): [modelcontextprotocol#3348](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/3348), open. libmcp matches its proposed fix. Optional: a short comment there adding libmcp as another implementation that follows `subscriptions.mdx`.
    - TS SDK ordering of notifications against responses: [typescript-sdk#3018](https://github.com/modelcontextprotocol/typescript-sdk/issues/3018), open, fix PRs #3023 and #2967. Nothing to add.

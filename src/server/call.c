@@ -360,6 +360,31 @@ mcp_str mcp_call_principal(const mcp_call *call)
     return call != NULL ? call->principal : (mcp_str){NULL, 0};
 }
 
+mcp_str mcp_call_scopes(const mcp_call *call)
+{
+    return call != NULL ? call->scopes : (mcp_str){NULL, 0};
+}
+
+bool mcp_call_has_scope(const mcp_call *call, mcp_str scope)
+{
+    if (call == NULL || scope.len == 0) {
+        return false;
+    }
+    mcp_str rest = call->scopes;
+    while (rest.len != 0) {
+        size_t i = 0;
+        while (i < rest.len && rest.ptr[i] != ' ') {
+            i++;
+        }
+        if (mcp_str_eq((mcp_str){rest.ptr, i}, scope)) {
+            return true;
+        }
+        rest =
+            (mcp_str){rest.ptr + (i < rest.len ? i + 1 : i), rest.len - (i < rest.len ? i + 1 : i)};
+    }
+    return false;
+}
+
 mcp_status mcp_call_uri_var(mcp_call *call, mcp_str name, mcp_str *out)
 {
     if (call == NULL || out == NULL) {

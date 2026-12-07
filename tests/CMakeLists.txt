@@ -41,6 +41,7 @@ add_executable(mcp_unit_tests
 target_link_libraries(mcp_unit_tests PRIVATE mcp_testlib)
 target_include_directories(mcp_unit_tests PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/unit"
+  "${PROJECT_SOURCE_DIR}/src/auth"
   "${PROJECT_SOURCE_DIR}/src/core"
   "${PROJECT_SOURCE_DIR}/src/jsonrpc"
   "${PROJECT_SOURCE_DIR}/src/protocol"

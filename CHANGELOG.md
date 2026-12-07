@@ -28,6 +28,12 @@ Nothing has been released yet. The first release will be 0.1.0.
   `tools/call` after a HeaderMismatch error), subscriptions, cancellation, blocking wrappers, and
   an in-memory transport.
 - Optional Streamable HTTP client on libcurl (`mcp/http_client.h`).
+- Authorization for servers (`mcp/auth.h`): the Streamable HTTP endpoint can act as an OAuth 2.1
+  resource server. It serves the Protected Resource Metadata document (RFC 9728) and answers
+  `401`, `400` and `403 insufficient_scope` with `WWW-Authenticate` challenges. It checks tokens
+  through a `verify` callback, then enforces audience, expiry, required scopes and per-operation
+  scopes. Handlers get the subject from `mcp_call_principal()` and the scopes from
+  `mcp_call_has_scope()`. HTTP sessions are now bound to the principal that started them.
 - Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
   GET stream), input requests sent as server-to-client requests, a client era probe with
   `initialize` fallback, and SSE resumption.

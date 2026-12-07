@@ -11,12 +11,14 @@
 #include "mcp/http.h"
 
 #include "atomic.h"
+#include "auth_internal.h"
 #include "http_parser.h"
 #include "internal.h"
 #include "server_internal.h"
 #include "sys.h"
 
 #include <stdio.h>
+#include <time.h>
 
 #define MCP__HTTP_DEFAULT_MAX_BODY ((size_t)4 * 1024 * 1024)
 #define MCP__HTTP_DEFAULT_MAX_SESSIONS ((size_t)1024)
@@ -29,6 +31,8 @@ typedef struct hsess {
     mcp_http_exchange *stream; /* the open GET stream, or NULL */
     struct hsess *prev;        /* ep->sessions, most recently used first */
     struct hsess *next;
+    size_t principal_len; /* the principal that started the session */
+    char principal[];
 } hsess;
 
 struct mcp_http_endpoint {
@@ -53,6 +57,7 @@ struct mcp_http_endpoint {
     mcp__mutex smu; /* guards the session table and each hsess */
     hsess *sessions;
     size_t session_count;
+    mcp__auth_rs *auth; /* NULL: no authorization */
 };
 
 struct mcp_http_exchange {
@@ -143,6 +148,9 @@ mcp_status mcp_http_endpoint_create(mcp_server *srv, const mcp_http_options *opt
         st = copy_list(ep->arena, o.allowed_hosts, o.allowed_host_count, &ep->hosts, &ep->any_host);
         ep->host_count = o.allowed_host_count;
     }
+    if (st == MCP_OK && o.auth != NULL) {
+        st = mcp__auth_rs_create(alloc, o.auth, &ep->auth);
+    }
     if (st != MCP_OK) {
         mcp_arena_destroy(ep->arena);
         mcp__free(alloc, ep);
@@ -170,6 +178,7 @@ void mcp_http_endpoint_destroy(mcp_http_endpoint *ep)
     mcp__mutex_dispose(&ep->smu);
     mcp__mutex_dispose(&ep->sweep_mu);
     mcp__mutex_dispose(&ep->mu);
+    mcp__auth_rs_destroy(ep->auth);
     mcp_arena_destroy(ep->arena);
     mcp__free(ep->alloc, ep);
 }
@@ -522,15 +531,16 @@ static void session_push_locked(mcp_http_endpoint *ep, hsess *r)
     ep->session_count++;
 }
 
-/* Under smu: the active session with this id. */
-static hsess *session_find_locked(mcp_http_endpoint *ep, mcp_str id)
+/* Under smu: the active session with this id, if `principal` started it. */
+static hsess *session_find_locked(mcp_http_endpoint *ep, mcp_str id, mcp_str principal)
 {
     if (id.len != 32) {
         return NULL;
     }
     for (hsess *r = ep->sessions; r != NULL; r = r->next) {
         if (memcmp(r->s->id, id.ptr, 32) == 0) {
-            return mcp_session_is_active(r->s) ? r : NULL;
+            bool same = mcp_str_eq((mcp_str){r->principal, r->principal_len}, principal);
+            return mcp_session_is_active(r->s) && same ? r : NULL;
         }
     }
     return NULL;
@@ -547,11 +557,11 @@ static bool session_idle(const hsess *r)
 }
 
 /* The session named by a request, with a reference for the exchange; NULL if unknown. */
-static mcp_session *session_use(mcp_http_endpoint *ep, mcp_str id)
+static mcp_session *session_use(mcp_http_endpoint *ep, mcp_str id, mcp_str principal)
 {
     mcp_session *s = NULL;
     mcp__mutex_lock(&ep->smu);
-    hsess *r = session_find_locked(ep, id);
+    hsess *r = session_find_locked(ep, id, principal);
     if (r != NULL) {
         r->last_used = mcp__mono_ms();
         session_unlink_locked(ep, r); /* most recently used first */
@@ -569,17 +579,21 @@ static mcp_session *session_use(mcp_http_endpoint *ep, mcp_str id)
  * its id as soon as the response is out. Returns it with a reference for the
  * exchange, or NULL if the table is full of busy sessions or memory is short.
  */
-static mcp_session *session_provisional(mcp_http_endpoint *ep)
+static mcp_session *session_provisional(mcp_http_endpoint *ep, mcp_str principal)
 {
     mcp_session *s = NULL;
     if (mcp_session_create(ep->srv, &s) != MCP_OK) {
         return NULL;
     }
-    hsess *r = mcp__calloc(ep->alloc, 1, sizeof *r);
+    hsess *r = mcp__calloc(ep->alloc, 1, sizeof *r + principal.len);
     if (r == NULL) {
         mcp_session_destroy(s);
         return NULL;
     }
+    if (principal.len != 0) {
+        memcpy(r->principal, principal.ptr, principal.len);
+    }
+    r->principal_len = principal.len;
     r->s = s;
     r->last_used = mcp__mono_ms();
     hsess *victim = NULL;
@@ -739,7 +753,8 @@ static void list_add(mcp_http_exchange *x)
 
 /* GET with Mcp-Session-Id: the session's stream for unsolicited messages. */
 static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t hn,
-                             const mcp_http_responder *res, mcp_http_exchange **out)
+                             mcp_str principal, const mcp_http_responder *res,
+                             mcp_http_exchange **out)
 {
     const mcp_header *sid = mcp__http_find(h, hn, MCP_STR("Mcp-Session-Id"));
     if (sid == NULL) {
@@ -761,7 +776,7 @@ static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t 
     x->get = true;
     int status = 200;
     mcp__mutex_lock(&ep->smu);
-    hsess *r = session_find_locked(ep, sid->value);
+    hsess *r = session_find_locked(ep, sid->value, principal);
     if (r == NULL) {
         status = 404;
     } else if (r->stream != NULL) {
@@ -800,7 +815,7 @@ static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t 
 
 /* DELETE with Mcp-Session-Id: ends the session. */
 static mcp_status handle_delete(mcp_http_endpoint *ep, const mcp_header *h, size_t hn,
-                                const mcp_http_responder *res)
+                                mcp_str principal, const mcp_http_responder *res)
 {
     const mcp_header *sid = mcp__http_find(h, hn, MCP_STR("Mcp-Session-Id"));
     if (sid == NULL) {
@@ -808,7 +823,7 @@ static mcp_status handle_delete(mcp_http_endpoint *ep, const mcp_header *h, size
         return MCP_OK;
     }
     mcp__mutex_lock(&ep->smu);
-    hsess *r = session_find_locked(ep, sid->value);
+    hsess *r = session_find_locked(ep, sid->value, principal);
     mcp_http_exchange *stream = NULL;
     if (r != NULL) {
         session_unlink_locked(ep, r);
@@ -866,6 +881,30 @@ static bool maybe_initialize(const mcp_header *h, size_t hn)
 /* Handling                                                                  */
 /* ------------------------------------------------------------------------- */
 
+/* Answers a request that failed the authorization checks. */
+static void respond_auth(const mcp_http_responder *res, const mcp__auth_outcome *ao)
+{
+    mcp_header www = {MCP_STR_INIT("WWW-Authenticate"), mcp_str_from_cstr(ao->challenge)};
+    size_t n = ao->challenge != NULL ? 1u : 0u;
+    switch (ao->status) {
+    case 401:
+        respond_simple(res, 401, "Unauthorized: send a valid Bearer access token", &www, n);
+        break;
+    case 403:
+        respond_simple(res, 403, "Forbidden: the access token lacks a required scope", &www, n);
+        break;
+    case 400:
+        respond_simple(res, 400, "Bad Request: malformed Authorization header", &www, n);
+        break;
+    default:
+        respond_simple(res, ao->status, NULL, NULL, 0);
+        break;
+    }
+}
+
+static mcp_status handle(mcp_http_endpoint *ep, const mcp_http_request *req, mcp_str principal,
+                         mcp_str scopes, const mcp_http_responder *res, mcp_http_exchange **out);
+
 mcp_status mcp_http_handle(mcp_http_endpoint *ep, const mcp_http_request *req,
                            const mcp_http_responder *res, mcp_http_exchange **out)
 {
@@ -875,9 +914,39 @@ mcp_status mcp_http_handle(mcp_http_endpoint *ep, const mcp_http_request *req,
     if (ep == NULL || out == NULL || !MCP__OPTS_VALID(req, mcp_http_request) || res == NULL ||
         res->start == NULL || res->write == NULL || res->end == NULL ||
         (req->headers == NULL && req->header_count != 0) ||
-        (req->body.ptr == NULL && req->body.len != 0)) {
+        (req->body.ptr == NULL && req->body.len != 0) ||
+        (req->principal.ptr == NULL && req->principal.len != 0)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
+    if (ep->auth == NULL) {
+        return handle(ep, req, req->principal, MCP_STR(""), res, out);
+    }
+    /* Host and Origin first: a refused origin learns nothing about authorization. */
+    const mcp_header *h = req->headers;
+    size_t hn = req->header_count;
+    const mcp_header *host = mcp__http_find(h, hn, MCP_STR("Host"));
+    const mcp_header *origin = mcp__http_find(h, hn, MCP_STR("Origin"));
+    if ((!ep->any_host && (host == NULL || !host_allowed(ep, host->value))) ||
+        (origin != NULL && !origin_allowed(ep, origin->value))) {
+        return handle(ep, req, MCP_STR(""), MCP_STR(""), res, out); /* answers 403 */
+    }
+    bool post = mcp_str_eq(req->method, MCP_STR("POST"));
+    mcp_str body = post && req->body.len <= ep->max_body ? req->body : MCP_STR("");
+    mcp__auth_outcome ao;
+    mcp__auth_rs_check(ep->auth, h, hn, body, &ep->srv->opts.limits, (int64_t)time(NULL), &ao);
+    mcp_status st = MCP_OK;
+    if (ao.status != 0) {
+        respond_auth(res, &ao);
+    } else {
+        st = handle(ep, req, ao.principal, ao.scopes, res, out);
+    }
+    mcp__auth_outcome_dispose(ep->auth, &ao);
+    return st;
+}
+
+static mcp_status handle(mcp_http_endpoint *ep, const mcp_http_request *req, mcp_str principal,
+                         mcp_str scopes, const mcp_http_responder *res, mcp_http_exchange **out)
+{
     const mcp_header *h = req->headers;
     size_t hn = req->header_count;
 
@@ -893,10 +962,10 @@ mcp_status mcp_http_handle(mcp_http_endpoint *ep, const mcp_http_request *req,
     }
     bool post = mcp_str_eq(req->method, MCP_STR("POST"));
     if (ep->sessions_enabled && mcp_str_eq(req->method, MCP_STR("GET"))) {
-        return handle_get(ep, h, hn, res, out);
+        return handle_get(ep, h, hn, principal, res, out);
     }
     if (ep->sessions_enabled && mcp_str_eq(req->method, MCP_STR("DELETE"))) {
-        return handle_delete(ep, h, hn, res);
+        return handle_delete(ep, h, hn, principal, res);
     }
     if (!post) {
         static const mcp_header allow[] = {{MCP_STR_INIT("Allow"), MCP_STR_INIT("POST")}};
@@ -932,13 +1001,13 @@ mcp_status mcp_http_handle(mcp_http_endpoint *ep, const mcp_http_request *req,
     if (ep->sessions_enabled) {
         const mcp_header *sid = mcp__http_find(h, hn, MCP_STR("Mcp-Session-Id"));
         if (sid != NULL) {
-            session = session_use(ep, sid->value);
+            session = session_use(ep, sid->value, principal);
             if (session == NULL) {
                 respond_simple(res, 404, "Session not found", NULL, 0);
                 return MCP_OK;
             }
         } else if (maybe_initialize(h, hn)) {
-            session = session_provisional(ep);
+            session = session_provisional(ep, principal);
             if (session == NULL) {
                 respond_simple(res, 503, "Service Unavailable: too many sessions", NULL, 0);
                 return MCP_OK;
@@ -966,7 +1035,8 @@ mcp_status mcp_http_handle(mcp_http_endpoint *ep, const mcp_http_request *req,
 
     mcp_inbound in = MCP_INBOUND_INIT;
     in.message = req->body;
-    in.principal = req->principal;
+    in.principal = principal;
+    in.scopes = scopes;
     in.conn = x->conn;
     in.http = true;
     in.headers = h;
@@ -1097,4 +1167,51 @@ void mcp_http_endpoint_end_subscriptions(mcp_http_endpoint *ep)
         }
         stream_end(stream);
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Protected Resource Metadata                                               */
+/* ------------------------------------------------------------------------- */
+
+mcp_str mcp_http_endpoint_metadata_path(const mcp_http_endpoint *ep)
+{
+    return ep != NULL && ep->auth != NULL ? mcp__auth_rs_metadata_path(ep->auth) : MCP_STR("");
+}
+
+mcp_status mcp_http_endpoint_metadata(mcp_http_endpoint *ep, const mcp_http_request *req,
+                                      const mcp_http_responder *res)
+{
+    if (ep == NULL || !MCP__OPTS_VALID(req, mcp_http_request) || res == NULL ||
+        res->start == NULL || res->write == NULL || res->end == NULL) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (ep->auth == NULL) {
+        respond_simple(res, 404, NULL, NULL, 0);
+        return MCP_OK;
+    }
+    static const mcp_header doc_headers[] = {
+        {MCP_STR_INIT("Content-Type"), MCP_STR_INIT("application/json")},
+        {MCP_STR_INIT("Access-Control-Allow-Origin"), MCP_STR_INIT("*")},
+        {MCP_STR_INIT("Cache-Control"), MCP_STR_INIT("max-age=3600")},
+    };
+    static const mcp_header preflight_headers[] = {
+        {MCP_STR_INIT("Access-Control-Allow-Origin"), MCP_STR_INIT("*")},
+        {MCP_STR_INIT("Access-Control-Allow-Methods"), MCP_STR_INIT("GET, OPTIONS")},
+        {MCP_STR_INIT("Access-Control-Max-Age"), MCP_STR_INIT("86400")},
+    };
+    if (mcp_str_eq(req->method, MCP_STR("GET"))) {
+        mcp_str doc = mcp__auth_rs_metadata(ep->auth);
+        if (res->start(res->ctx, 200, doc_headers, MCP__ARRAY_LEN(doc_headers), doc.len) ==
+            MCP_OK) {
+            (void)res->write(res->ctx, doc.ptr, doc.len);
+        }
+        res->end(res->ctx);
+    } else if (mcp_str_eq(req->method, MCP_STR("OPTIONS"))) {
+        (void)res->start(res->ctx, 204, preflight_headers, MCP__ARRAY_LEN(preflight_headers), 0);
+        res->end(res->ctx);
+    } else {
+        static const mcp_header allow[] = {{MCP_STR_INIT("Allow"), MCP_STR_INIT("GET, OPTIONS")}};
+        respond_simple(res, 405, NULL, allow, 1);
+    }
+    return MCP_OK;
 }

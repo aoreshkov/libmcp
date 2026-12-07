@@ -472,7 +472,13 @@ static void run_job(mcp_http_server *hs, job *j)
         req.header_count = head->header_count;
         req.body = (mcp_str){j->data + head->head_len, j->len - head->head_len};
         mcp_http_responder res = {res_start, res_write, res_end, c};
-        st = mcp_http_handle(hs->ep, &req, &res, &x);
+        mcp_str meta = mcp_http_endpoint_metadata_path(hs->ep);
+        if (meta.len != 0 && mcp_str_eq(head->path, meta) &&
+            !mcp_str_eq(head->path, mcp_str_from_cstr(hs->path))) {
+            st = mcp_http_endpoint_metadata(hs->ep, &req, &res);
+        } else {
+            st = mcp_http_handle(hs->ep, &req, &res, &x);
+        }
     }
     mcp__free(hs->alloc, head);
     if (st != MCP_OK && st != MCP_PENDING) {
@@ -631,7 +637,9 @@ static void conn_parse(mcp_http_server *hs, hconn *c, uint64_t now)
         }
         c->keep_alive = head->keep_alive && !mcp__atomic_load(&hs->stop);
         c->minor = head->minor;
-        bool is_mcp = mcp_str_eq(head->path, mcp_str_from_cstr(hs->path));
+        mcp_str meta = mcp_http_endpoint_metadata_path(hs->ep);
+        bool is_mcp = mcp_str_eq(head->path, mcp_str_from_cstr(hs->path)) ||
+                      (meta.len != 0 && mcp_str_eq(head->path, meta));
         bool is_health = hs->healthz && mcp_str_eq(head->path, MCP_STR("/healthz"));
         uint64_t body = head->has_content_length ? head->content_length : 0;
         bool get = mcp_str_eq(head->method, MCP_STR("GET"));

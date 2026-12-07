@@ -2,6 +2,7 @@
 
 # Portable core: must compile freestanding (no OS calls). See scripts/check_freestanding.cmake.
 set(MCP_CORE_SOURCES
+  auth/rs.c
   core/alloc.c
   core/arena.c
   core/base64.c
@@ -53,6 +54,7 @@ target_include_directories(mcp_objects
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<BUILD_INTERFACE:${MCP_GENERATED_INCLUDE_DIR}>"
   PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/auth"
     "${CMAKE_CURRENT_SOURCE_DIR}/core"
     "${CMAKE_CURRENT_SOURCE_DIR}/jsonrpc"
     "${CMAKE_CURRENT_SOURCE_DIR}/protocol"
@@ -113,6 +115,7 @@ if(MCP_BUILD_TESTS OR MCP_BUILD_FUZZERS)
   target_include_directories(mcp_testlib PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
     "${MCP_GENERATED_INCLUDE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/auth"
     "${CMAKE_CURRENT_SOURCE_DIR}/core"
     "${CMAKE_CURRENT_SOURCE_DIR}/jsonrpc"
     "${CMAKE_CURRENT_SOURCE_DIR}/protocol"
@@ -138,6 +141,7 @@ if(MCP_IS_GNU_LIKE AND NOT MSVC) # clang-cl does not take -ffreestanding
   target_include_directories(mcp_freestanding_check PRIVATE
     "${PROJECT_SOURCE_DIR}/include"
     "${MCP_GENERATED_INCLUDE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/auth"
     "${CMAKE_CURRENT_SOURCE_DIR}/core"
     "${CMAKE_CURRENT_SOURCE_DIR}/jsonrpc"
     "${CMAKE_CURRENT_SOURCE_DIR}/protocol"

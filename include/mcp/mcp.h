@@ -6,6 +6,7 @@
 #ifndef MCP_MCP_H
 #define MCP_MCP_H
 
+#include "mcp/auth.h"
 #include "mcp/client.h"
 #include "mcp/config.h"
 #include "mcp/core.h"

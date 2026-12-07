@@ -326,6 +326,11 @@ typedef struct mcp_inbound {
      * active are handled as stateless requests.
      */
     mcp_session *session;
+    /**
+     * Scopes granted to the caller, space-separated (see mcp_call_has_scope()).
+     * Set by the HTTP adapter when authorization is configured.
+     */
+    mcp_str scopes;
 } mcp_inbound;
 
 #define MCP_INBOUND_INIT {.struct_size = (uint32_t)sizeof(mcp_inbound)}
@@ -463,6 +468,10 @@ MCP_API const mcp_json *mcp_call_client_info(const mcp_call *call);
 /** True if the client declared every capability in @p caps (::mcp_client_cap bits). */
 MCP_API bool mcp_call_client_has(const mcp_call *call, unsigned caps);
 MCP_API mcp_str mcp_call_principal(const mcp_call *call);
+/** The scopes granted to the caller, space-separated. Empty without authorization. */
+MCP_API mcp_str mcp_call_scopes(const mcp_call *call);
+/** True if @p scope was granted to the caller (see mcp/auth.h). */
+MCP_API bool mcp_call_has_scope(const mcp_call *call, mcp_str scope);
 /**
  * Percent-decoded value of a URI template variable of a resource read.
  * #MCP_ERR_NOT_FOUND if the variable is unknown or was not in the URI.

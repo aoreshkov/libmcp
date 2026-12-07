@@ -802,3 +802,376 @@ UTEST(http_adapter, oom_sweep)
     mcp_server_destroy(srv);
     EXPECT_EQ(0, ta.live);
 }
+
+/* ---- Authorization (resource server) ----------------------------------------- */
+
+#define RESOURCE "https://mcp.example.com/mcp"
+#define PRM_URL "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+
+static mcp_status verify_token(void *ctx, mcp_str token, mcp_auth_grant *g)
+{
+    (void)ctx;
+    static const struct {
+        const char *token, *sub, *aud, *scopes;
+        int64_t exp;
+        mcp_status st;
+    } table[] = {
+        {"good", "alice", RESOURCE, "mcp:read  mcp:tools", 4102444800, MCP_OK},
+        {"bob", "bob", RESOURCE, "mcp:read", 0, MCP_OK},
+        {"wrongaud", "alice", "https://other.example/mcp", "mcp:read mcp:tools", 0, MCP_OK},
+        {"expired", "alice", RESOURCE, "mcp:read mcp:tools", 1000, MCP_OK},
+        {"down", "", "", "", 0, MCP_ERR_IO},
+    };
+    for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
+        if (mcp_str_eq(token, mcp_str_from_cstr(table[i].token))) {
+            if (mcp_auth_grant_set_subject(g, mcp_str_from_cstr(table[i].sub)) != MCP_OK ||
+                mcp_auth_grant_add_audience(g, MCP_STR("https://unrelated.example")) != MCP_OK ||
+                mcp_auth_grant_add_audience(g, mcp_str_from_cstr(table[i].aud)) != MCP_OK ||
+                mcp_auth_grant_add_scopes(g, mcp_str_from_cstr(table[i].scopes)) != MCP_OK) {
+                return MCP_ERR_INTERNAL;
+            }
+            mcp_auth_grant_set_expiry(g, table[i].exp);
+            return table[i].st;
+        }
+    }
+    return MCP_ERR_NOT_FOUND;
+}
+
+static mcp_status op_scopes(void *ctx, mcp_str method, mcp_str name, const mcp_str **scopes,
+                            size_t *count)
+{
+    (void)ctx;
+    static const mcp_str tools[] = {MCP_STR_INIT("mcp:tools")};
+    if (mcp_str_eq(method, MCP_STR("tools/call")) && mcp_str_eq(name, MCP_STR("text"))) {
+        *scopes = tools;
+        *count = 1;
+    }
+    return MCP_OK;
+}
+
+static mcp_status h_whoami(mcp_call *call, void *user)
+{
+    (void)user;
+    char text[128];
+    mcp_str p = mcp_call_principal(call);
+    int k = snprintf(text, sizeof text, "%.*s|%d|%d", (int)p.len, p.ptr,
+                     mcp_call_has_scope(call, MCP_STR("mcp:tools")),
+                     mcp_call_has_scope(call, MCP_STR("mcp")));
+    return mcp_call_add_text(call, (mcp_str){text, (size_t)k});
+}
+
+static mcp_server *make_auth_server(void)
+{
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.info.name = MCP_STR("t");
+    o.info.version = MCP_STR("1");
+    mcp_server *srv = NULL;
+    if (mcp_server_create(&o, &srv) != MCP_OK) {
+        return NULL;
+    }
+    mcp_tool_def t = MCP_TOOL_DEF_INIT;
+    t.name = MCP_STR("text");
+    t.fn = h_text;
+    mcp_tool_def w = MCP_TOOL_DEF_INIT;
+    w.name = MCP_STR("whoami");
+    w.fn = h_whoami;
+    if (mcp_server_add_tool(srv, &t) != MCP_OK || mcp_server_add_tool(srv, &w) != MCP_OK ||
+        mcp_server_start(srv) != MCP_OK) {
+        mcp_server_destroy(srv);
+        return NULL;
+    }
+    return srv;
+}
+
+static const mcp_str auth_servers[] = {MCP_STR_INIT("https://auth.example.com")};
+static const mcp_str required_scopes[] = {MCP_STR_INIT("mcp:read")};
+static const mcp_str supported_scopes[] = {MCP_STR_INIT("mcp:read"), MCP_STR_INIT("mcp:tools")};
+
+static mcp_auth_resource_options auth_options(void)
+{
+    mcp_auth_resource_options a = MCP_AUTH_RESOURCE_OPTIONS_INIT;
+    a.resource = MCP_STR(RESOURCE);
+    a.authorization_servers = auth_servers;
+    a.authorization_server_count = 1;
+    a.scopes_supported = supported_scopes;
+    a.scopes_supported_count = 2;
+    a.required_scopes = required_scopes;
+    a.required_scope_count = 1;
+    a.resource_name = MCP_STR("Test \"server\"");
+    a.verify = verify_token;
+    a.operation_scopes = op_scopes;
+    return a;
+}
+
+static int call_with(mcp_http_endpoint *ep, const char *authz, const char *tool, resp *r)
+{
+    req_builder b;
+    char body[256];
+    (void)snprintf(body, sizeof body,
+                   "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":"
+                   "\"%s\",\"arguments\":{}," META "}}",
+                   tool);
+    rb_mcp(&b, body, "tools/call", tool);
+    if (authz != NULL) {
+        rb_hdr(&b, "Authorization", authz);
+    }
+    resp_init(r);
+    return handle(ep, &b, r);
+}
+
+UTEST(http_auth, challenges_and_grants)
+{
+    mcp_server *srv = make_auth_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_auth_resource_options a = auth_options();
+    mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
+    o.auth = &a;
+    mcp_http_endpoint *ep = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &ep));
+    resp r;
+
+    EXPECT_EQ(401, call_with(ep, NULL, "text", &r));
+    EXPECT_TRUE(strstr(r.headers, "WWW-Authenticate: Bearer scope=\"mcp:read\", "
+                                  "resource_metadata=\"" PRM_URL "\"\n") != NULL);
+    EXPECT_EQ(400, call_with(ep, "Basic YWxpY2U6cHc=", "text", &r));
+    EXPECT_TRUE(strstr(r.headers, "error=\"invalid_request\"") != NULL);
+    EXPECT_EQ(400, call_with(ep, "Bearer two tokens", "text", &r));
+    EXPECT_EQ(400, call_with(ep, "Bearer ", "text", &r));
+    EXPECT_EQ(401, call_with(ep, "Bearer nope", "text", &r));
+    EXPECT_TRUE(strstr(r.headers, "error=\"invalid_token\"") != NULL);
+    EXPECT_TRUE(strstr(r.headers, "resource_metadata=\"" PRM_URL "\"") != NULL);
+    EXPECT_EQ(401, call_with(ep, "Bearer wrongaud", "text", &r));
+    EXPECT_TRUE(strstr(r.headers, "not issued for this resource") != NULL);
+    EXPECT_EQ(401, call_with(ep, "Bearer expired", "text", &r));
+    EXPECT_TRUE(strstr(r.headers, "expired") != NULL);
+    EXPECT_EQ(503, call_with(ep, "Bearer down", "text", &r));
+
+    /* A valid token without the operation's scope: 403 naming every scope it needs. */
+    EXPECT_EQ(403, call_with(ep, "Bearer bob", "text", &r));
+    EXPECT_TRUE(strstr(r.headers,
+                       "WWW-Authenticate: Bearer error=\"insufficient_scope\", "
+                       "scope=\"mcp:read mcp:tools\", resource_metadata=\"" PRM_URL "\"") != NULL);
+    EXPECT_EQ(200, call_with(ep, "Bearer bob", "whoami", &r));
+    EXPECT_TRUE(strstr(r.body, "bob|0|0") != NULL);
+    EXPECT_EQ(200, call_with(ep, "bearer  good", "text", &r)); /* the scheme is case-insensitive */
+    EXPECT_EQ(200, call_with(ep, "Bearer good", "whoami", &r));
+    EXPECT_TRUE(strstr(r.body, "alice|1|0") != NULL);
+
+    /* Two Authorization headers are refused. */
+    req_builder b;
+    rb_mcp(&b, TOOL_CALL("1", "whoami"), "tools/call", "whoami");
+    rb_hdr(&b, "Authorization", "Bearer good");
+    rb_hdr(&b, "Authorization", "Bearer bob");
+    resp_init(&r);
+    EXPECT_EQ(400, handle(ep, &b, &r));
+    /* Host validation comes first. */
+    rb_mcp(&b, TOOL_CALL("1", "whoami"), "tools/call", "whoami");
+    b.h[0].value = MCP_STR("attacker.example");
+    resp_init(&r);
+    EXPECT_EQ(403, handle(ep, &b, &r));
+    EXPECT_TRUE(strstr(r.headers, "WWW-Authenticate") == NULL);
+
+    /* The metadata document. */
+    mcp_str path = mcp_http_endpoint_metadata_path(ep);
+    EXPECT_TRUE(mcp_str_eq(path, MCP_STR("/.well-known/oauth-protected-resource/mcp")));
+    rb_init(&b, "GET", "");
+    mcp_http_responder res = {r_start, r_write, r_end, &r};
+    resp_init(&r);
+    EXPECT_EQ(MCP_OK, mcp_http_endpoint_metadata(ep, &b.req, &res));
+    EXPECT_EQ(200, r.status);
+    EXPECT_EQ(1, r.ended);
+    EXPECT_STREQ("{\"resource\":\"https://mcp.example.com/mcp\",\"authorization_servers\":["
+                 "\"https://auth.example.com\"],\"scopes_supported\":[\"mcp:read\",\"mcp:tools\"],"
+                 "\"bearer_methods_supported\":[\"header\"],\"resource_name\":\"Test "
+                 "\\\"server\\\"\"}",
+                 r.body);
+    EXPECT_TRUE(strstr(r.headers, "Access-Control-Allow-Origin: *") != NULL);
+    rb_init(&b, "OPTIONS", "");
+    resp_init(&r);
+    EXPECT_EQ(MCP_OK, mcp_http_endpoint_metadata(ep, &b.req, &res));
+    EXPECT_EQ(204, r.status);
+    rb_init(&b, "POST", "{}");
+    resp_init(&r);
+    EXPECT_EQ(MCP_OK, mcp_http_endpoint_metadata(ep, &b.req, &res));
+    EXPECT_EQ(405, r.status);
+    mcp_http_endpoint_destroy(ep);
+
+    /* Without auth: no document. */
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, NULL, &ep));
+    EXPECT_EQ((size_t)0, mcp_http_endpoint_metadata_path(ep).len);
+    rb_init(&b, "GET", "");
+    resp_init(&r);
+    EXPECT_EQ(MCP_OK, mcp_http_endpoint_metadata(ep, &b.req, &res));
+    EXPECT_EQ(404, r.status);
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+UTEST(http_auth, sessions_are_bound_to_the_principal)
+{
+    mcp_server *srv = make_server(); /* serves the legacy revisions too */
+    ASSERT_TRUE(srv != NULL);
+    mcp_auth_resource_options a = auth_options();
+    a.operation_scopes = NULL;
+    mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
+    o.auth = &a;
+    mcp_http_endpoint *ep = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &ep));
+    req_builder b;
+    resp r;
+    rb_legacy(&b, INIT_BODY, NULL);
+    rb_hdr(&b, "Authorization", "Bearer good");
+    resp_init(&r);
+    ASSERT_EQ(200, handle(ep, &b, &r));
+    char sid[33];
+    ASSERT_TRUE(session_of(&r, sid));
+    rb_legacy(&b, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", sid);
+    rb_hdr(&b, "Authorization", "Bearer good");
+    resp_init(&r);
+    EXPECT_EQ(202, handle(ep, &b, &r));
+
+    static const char ping[] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}";
+    rb_legacy(&b, ping, sid);
+    rb_hdr(&b, "Authorization", "Bearer bob");
+    resp_init(&r);
+    EXPECT_EQ(404, handle(ep, &b, &r)); /* another principal */
+    rb_init(&b, "GET", "");
+    rb_hdr(&b, "Host", "localhost");
+    rb_hdr(&b, "Accept", "text/event-stream");
+    rb_hdr(&b, "Mcp-Session-Id", sid);
+    rb_hdr(&b, "Authorization", "Bearer bob");
+    resp_init(&r);
+    EXPECT_EQ(404, handle(ep, &b, &r));
+    b.h[3].value = MCP_STR("Bearer nope");
+    resp_init(&r);
+    EXPECT_EQ(401, handle(ep, &b, &r));
+    rb_init(&b, "DELETE", "");
+    rb_hdr(&b, "Host", "localhost");
+    rb_hdr(&b, "Mcp-Session-Id", sid);
+    rb_hdr(&b, "Authorization", "Bearer bob");
+    resp_init(&r);
+    EXPECT_EQ(404, handle(ep, &b, &r));
+    rb_legacy(&b, ping, sid);
+    rb_hdr(&b, "Authorization", "Bearer good");
+    resp_init(&r);
+    EXPECT_EQ(200, handle(ep, &b, &r));
+    b.h[5].value = MCP_STR("Bearer bob");
+    b.req.principal = MCP_STR("alice"); /* ignored with auth */
+    resp_init(&r);
+    EXPECT_EQ(404, handle(ep, &b, &r));
+    mcp_http_endpoint_destroy(ep);
+
+    /* Without auth, the integrator's principal binds the session. */
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, NULL, &ep));
+    rb_legacy(&b, INIT_BODY, NULL);
+    b.req.principal = MCP_STR("carol");
+    resp_init(&r);
+    ASSERT_EQ(200, handle(ep, &b, &r));
+    ASSERT_TRUE(session_of(&r, sid));
+    rb_legacy(&b, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", sid);
+    b.req.principal = MCP_STR("carol");
+    resp_init(&r);
+    EXPECT_EQ(202, handle(ep, &b, &r));
+    rb_legacy(&b, ping, sid);
+    resp_init(&r);
+    EXPECT_EQ(404, handle(ep, &b, &r)); /* anonymous */
+    b.req.principal = MCP_STR("carol");
+    resp_init(&r);
+    EXPECT_EQ(200, handle(ep, &b, &r));
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+UTEST(http_auth, options_are_validated)
+{
+    mcp_server *srv = make_auth_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
+    mcp_auth_resource_options a;
+    o.auth = &a;
+    mcp_http_endpoint *ep = NULL;
+    static const mcp_str bad_scope[] = {MCP_STR_INIT("a\"b")};
+    static const mcp_str http_as[] = {MCP_STR_INIT("http://auth.example.com")};
+    static const char *const bad_resources[] = {"http://mcp.example.com/mcp",
+                                                "mcp.example.com",
+                                                "https://mcp.example.com/mcp#f",
+                                                "https://mcp.example.com/mcp?x=1",
+                                                "https://user@mcp.example.com/",
+                                                "https:///mcp",
+                                                ""};
+    for (size_t i = 0; i < sizeof bad_resources / sizeof bad_resources[0]; i++) {
+        a = auth_options();
+        a.resource = mcp_str_from_cstr(bad_resources[i]);
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_endpoint_create(srv, &o, &ep));
+    }
+    a = auth_options();
+    a.authorization_server_count = 0;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_endpoint_create(srv, &o, &ep));
+    a = auth_options();
+    a.authorization_servers = http_as;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_endpoint_create(srv, &o, &ep));
+    a = auth_options();
+    a.required_scopes = bad_scope;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_endpoint_create(srv, &o, &ep));
+    a = auth_options();
+    a.verify = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_endpoint_create(srv, &o, &ep));
+
+    /* Loopback http, a root resource and an explicit metadata URL. */
+    a = auth_options();
+    a.resource = MCP_STR("http://127.0.0.1:8080/");
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &ep));
+    EXPECT_TRUE(mcp_str_eq(mcp_http_endpoint_metadata_path(ep),
+                           MCP_STR("/.well-known/oauth-protected-resource")));
+    mcp_http_endpoint_destroy(ep);
+    a.metadata_url = MCP_STR("https://mcp.example.com/meta/prm.json");
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &ep));
+    EXPECT_TRUE(mcp_str_eq(mcp_http_endpoint_metadata_path(ep), MCP_STR("/meta/prm.json")));
+    resp r;
+    EXPECT_EQ(401, call_with(ep, NULL, "text", &r));
+    EXPECT_TRUE(strstr(r.headers, "resource_metadata=\"https://mcp.example.com/meta/prm.json\"") !=
+                NULL);
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+UTEST(http_auth, builtin_server_routes_the_metadata)
+{
+    mcp_server *srv = make_auth_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_auth_resource_options a = auth_options();
+    a.resource = MCP_STR("http://127.0.0.1/mcp");
+    static const mcp_str audiences[] = {MCP_STR_INIT(RESOURCE)}; /* what verify reports */
+    a.audiences = audiences;
+    a.audience_count = 1;
+    mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+    o.http.auth = &a;
+    o.workers = 1;
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+    static char buf[8192];
+    tsock s = tconnect(mcp_http_server_port(hs));
+    ASSERT_TRUE(s != TBAD);
+    ASSERT_TRUE(tsend(s, "GET /.well-known/oauth-protected-resource/mcp HTTP/1.1\r\n"
+                         "Host: 127.0.0.1\r\n\r\n"));
+    trecv_until(s, buf, sizeof buf, "\\\"\"}"); /* the end of resource_name */
+    EXPECT_TRUE(strncmp(buf, "HTTP/1.1 200", 12) == 0);
+    EXPECT_TRUE(strstr(buf, "\"resource\":\"http://127.0.0.1/mcp\"") != NULL);
+    ASSERT_TRUE(tsend(s, post(TOOL_CALL("1", "whoami"), "tools/call", "whoami", "")));
+    trecv_until(s, buf, sizeof buf, "}}");
+    EXPECT_TRUE(strncmp(buf, "HTTP/1.1 401 Unauthorized\r\n", 27) == 0);
+    EXPECT_TRUE(strstr(buf, "resource_metadata=\"http://127.0.0.1/.well-known/"
+                            "oauth-protected-resource/mcp\"") != NULL);
+    ASSERT_TRUE(tsend(s, post(TOOL_CALL("2", "whoami"), "tools/call", "whoami",
+                              "Authorization: Bearer good\r\n")));
+    trecv_until(s, buf, sizeof buf, "}]");
+    EXPECT_TRUE(strstr(buf, "alice|1|0") != NULL);
+    tclose(s);
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    EXPECT_EQ(MCP_OK, g_run_status);
+    mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}

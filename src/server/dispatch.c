@@ -1140,17 +1140,23 @@ static mcp_status handle_call(const exchange *ex, mcp_json_doc **doc, const mcp_
     call->client_info = meta->client_info;
     call->log_threshold = meta->log_threshold;
     call->progress_token = meta->progress_token;
-    if (in->principal.len != 0) {
-        char *p = mcp__malloc(srv->alloc, in->principal.len);
+    if (in->principal.len != 0 || in->scopes.len != 0) {
+        char *p = mcp__malloc(srv->alloc, in->principal.len + in->scopes.len);
         if (p == NULL) {
             mcp__call_release(call);
             ex_error(ex, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
             ex_done(ex);
             return MCP_OK;
         }
-        memcpy(p, in->principal.ptr, in->principal.len);
+        if (in->principal.len != 0) {
+            memcpy(p, in->principal.ptr, in->principal.len);
+        }
+        if (in->scopes.len != 0) {
+            memcpy(p + in->principal.len, in->scopes.ptr, in->scopes.len);
+        }
         call->principal_buf = p;
         call->principal = (mcp_str){p, in->principal.len};
+        call->scopes = (mcp_str){p + in->principal.len, in->scopes.len};
     }
 
     mcp__atomic_add(&ex->cat->refs, 1);
@@ -1471,6 +1477,9 @@ mcp_status mcp_server_dispatch(mcp_server *srv, const mcp_inbound *in, const mcp
     mcp_inbound full = MCP_INBOUND_INIT; /* fields past a smaller struct_size read as zero */
     memcpy(&full, in, in->struct_size);
     in = &full;
+    if (in->scopes.ptr == NULL && in->scopes.len != 0) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
     exchange ex = {srv, NULL, sink, NULL, NULL, false, false};
     if (mcp_json_builder_create(srv->alloc, &ex.b) != MCP_OK) {
         return MCP_ERR_NO_MEMORY;

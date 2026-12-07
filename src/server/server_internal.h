@@ -207,7 +207,8 @@ struct mcp_call {
     mcp_str name;
     mcp_str version;
     mcp_str principal;     /* view of principal_buf */
-    char *principal_buf;   /* owned copy, or NULL */
+    mcp_str scopes;        /* view of principal_buf, after the principal */
+    char *principal_buf;   /* owned copy of both, or NULL */
     mcp__catalog *catalog; /* reference held for the call's lifetime */
     const mcp__entry *entry;
 
