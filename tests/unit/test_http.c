@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "mcp/http.h"
 #include "sys.h"
@@ -742,6 +743,49 @@ UTEST(http_server, keep_alive_chunked_errors_and_drain)
     mcp_http_server_destroy(hs);
     mcp_server_destroy(srv);
 }
+
+#if !defined(_WIN32)
+/*
+ * The event loop sleeps between events. It used to drain its wake pipe with
+ * recv(), which fails on a pipe: after the first response the pipe stayed
+ * readable and the loop spun on a whole core.
+ */
+UTEST(http_server, idles_after_a_request)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+    o.healthz = true;
+    o.workers = 1;
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+
+    static char buf[4096];
+    tsock s = tconnect(mcp_http_server_port(hs));
+    ASSERT_TRUE(s != TBAD);
+    ASSERT_TRUE(tsend(s, post(TOOL_CALL("1", "text"), "tools/call", "text", "")));
+    trecv_until(s, buf, sizeof buf, "}}}");
+    EXPECT_TRUE(strstr(buf, "\"text\":\"ok\"") != NULL);
+    tclose(s);
+
+    /* Half a second of nothing: the process should use next to no CPU time. */
+    struct timespec pause = {0, 100 * 1000 * 1000};
+    (void)nanosleep(&pause, NULL);
+    clock_t before = clock();
+    pause.tv_nsec = 500 * 1000 * 1000;
+    (void)nanosleep(&pause, NULL);
+    double used_ms = (double)(clock() - before) * 1000.0 / CLOCKS_PER_SEC;
+    EXPECT_LT(used_ms, 150.0);
+
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    EXPECT_EQ(MCP_OK, g_run_status);
+    mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}
+#endif
 
 /* Every allocation failure is survived: each response still ends once, nothing leaks. */
 UTEST(http_adapter, oom_sweep)

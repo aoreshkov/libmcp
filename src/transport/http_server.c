@@ -1011,8 +1011,14 @@ static void accept_all(mcp_http_server *hs, uint64_t now)
 static void drain_wake(mcp_http_server *hs)
 {
     char buf[64];
+#if defined(_WIN32)
     while (sock_recv(hs->wake_r, buf, sizeof buf) > 0) {
     }
+#else
+    /* A pipe: recv() would fail with ENOTSOCK, leave it readable and spin the loop. */
+    while (read(hs->wake_r, buf, sizeof buf) > 0) {
+    }
+#endif
 }
 
 static void remove_conn(mcp_http_server *hs, size_t i)
