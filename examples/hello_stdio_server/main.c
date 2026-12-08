@@ -35,6 +35,18 @@ static void work_ms(unsigned ms)
 #endif
 }
 
+/* snprintf returns the length the whole text needs, which is past the end of
+   the buffer when the text was cut. Never send that many bytes: refuse a cut
+   text instead, so neither stack memory nor a split character reaches the
+   client. */
+static mcp_status formatted(mcp_call *call, const char *buf, size_t cap, int n, mcp_str *out)
+{
+    bool cut = n < 0 || (size_t)n >= cap;
+    *out = (mcp_str){buf, cut ? 0 : (size_t)n};
+    return cut ? mcp_call_fail(call, MCP_RPC_INVALID_PARAMS, MCP_STR("Input too long"), NULL)
+               : MCP_OK;
+}
+
 static mcp_status tool_echo(mcp_call *call, void *user)
 {
     (void)user;
@@ -102,7 +114,9 @@ static mcp_status tool_book(mcp_call *call, void *user)
     }
     char text[96];
     int n = snprintf(text, sizeof text, "Booked (%.*s).", (int)state_len, (const char *)state);
-    return mcp_call_add_text(call, (mcp_str){text, n > 0 ? (size_t)n : 0});
+    mcp_str out;
+    mcp_status st = formatted(call, text, sizeof text, n, &out);
+    return st != MCP_OK ? st : mcp_call_add_text(call, out);
 }
 
 static mcp_status tool_slow(mcp_call *call, void *user)
@@ -140,8 +154,11 @@ static mcp_status resource_greeting(mcp_call *call, void *user)
     }
     char text[256];
     int n = snprintf(text, sizeof text, "Hello, %.*s!", (int)name.len, name.ptr);
-    return mcp_call_add_resource_text(call, mcp_call_name(call), MCP_STR("text/plain"),
-                                      (mcp_str){text, n > 0 ? (size_t)n : 0});
+    mcp_str out;
+    st = formatted(call, text, sizeof text, n, &out);
+    return st != MCP_OK
+               ? st
+               : mcp_call_add_resource_text(call, mcp_call_name(call), MCP_STR("text/plain"), out);
 }
 
 static mcp_status prompt_greet(mcp_call *call, void *user)
@@ -154,10 +171,12 @@ static mcp_status prompt_greet(mcp_call *call, void *user)
     }
     char text[256];
     int n = snprintf(text, sizeof text, "Write a warm greeting for %.*s.", (int)name.len, name.ptr);
-    mcp_status st = mcp_call_set_description(call, MCP_STR("A greeting prompt"));
-    return st != MCP_OK ? st
-                        : mcp_call_add_message_text(call, MCP_ROLE_USER,
-                                                    (mcp_str){text, n > 0 ? (size_t)n : 0});
+    mcp_str out;
+    mcp_status st = formatted(call, text, sizeof text, n, &out);
+    if (st == MCP_OK) {
+        st = mcp_call_set_description(call, MCP_STR("A greeting prompt"));
+    }
+    return st != MCP_OK ? st : mcp_call_add_message_text(call, MCP_ROLE_USER, out);
 }
 
 static mcp_status complete(mcp_call *call, void *user)

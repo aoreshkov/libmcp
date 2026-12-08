@@ -66,7 +66,8 @@ Nothing has been released yet. The first release will be 0.1.0.
 - Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
   GET stream), input requests sent as server-to-client requests, a client era probe with
   `initialize` fallback, and SSE resumption.
-- Examples: `hello_stdio_server`, `everything_server`, `everything_client`.
+- Examples: `hello_stdio_server`, `everything_server`, `everything_client`. The example servers
+  refuse text that does not fit their format buffers (`-32602` "Input too long").
 - Server and client conformance runs for both protocol revisions in CI, fuzz targets for every
   parser of untrusted input, and `docs/DEPLOYMENT.md` for running behind a reverse proxy.
 

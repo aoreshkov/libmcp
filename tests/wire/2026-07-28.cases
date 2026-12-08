@@ -670,3 +670,8 @@ case invalid cursor
 send {"jsonrpc":"2.0","id":55,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"cursor":"bogus"}}
 expect JSONRPCErrorResponse
 {"jsonrpc": "2.0", "id": 55, "error": {"code": -32602, "message": "Invalid cursor"}}
+
+case prompts/get argument longer than the example's buffer
+send {"jsonrpc":"2.0","id":56,"method":"prompts/get","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"wire-test","version":"1.0.0"}},"name":"greet","arguments":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}
+expect JSONRPCErrorResponse
+{"jsonrpc": "2.0", "id": 56, "error": {"code": -32602, "message": "Input too long"}}
