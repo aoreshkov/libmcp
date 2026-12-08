@@ -11,6 +11,7 @@
 #  include <ws2tcpip.h>
 #endif
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1325,5 +1326,56 @@ UTEST(http_auth, builtin_server_routes_the_metadata)
     mcp__thread_join(&th);
     EXPECT_EQ(MCP_OK, g_run_status);
     mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}
+
+/* ---- initialize racing eviction ---------------------------------------------- */
+
+typedef struct evict_ctx {
+    mcp_http_endpoint *ep;
+    atomic_int ready;
+    atomic_int go;
+} evict_ctx;
+
+static void evict_init(void *arg)
+{
+    evict_ctx *c = arg;
+    req_builder b;
+    resp r;
+    rb_legacy(&b, INIT_BODY, NULL);
+    resp_init(&r);
+    atomic_fetch_add(&c->ready, 1);
+    while (atomic_load(&c->go) == 0) {
+    }
+    (void)handle(c->ep, &b, &r);
+}
+
+/* With room for one session, each initialize may evict the other's session as soon as it is
+ * active. An evicted session must not stay linked in the server (LSan and TSan watch this). */
+UTEST(http_adapter, initialize_racing_eviction_leaves_no_session_behind)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
+    o.max_sessions = 1;
+    evict_ctx c;
+    memset(&c, 0, sizeof c);
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &c.ep));
+    uint64_t until = mcp__mono_ms() + 2000;
+    for (int i = 0; i < 20000 && mcp__mono_ms() < until; i++) {
+        atomic_store(&c.ready, 0);
+        atomic_store(&c.go, 0);
+        mcp__thread t1;
+        mcp__thread t2;
+        ASSERT_EQ(MCP_OK, mcp__thread_create(&t1, evict_init, &c));
+        ASSERT_EQ(MCP_OK, mcp__thread_create(&t2, evict_init, &c));
+        while (atomic_load(&c.ready) != 2) {
+        }
+        atomic_store(&c.go, 1);
+        mcp__thread_join(&t1);
+        mcp__thread_join(&t2);
+        ASSERT_LE(mcp_http_endpoint_session_count(c.ep), (size_t)1);
+    }
+    mcp_http_endpoint_destroy(c.ep);
     mcp_server_destroy(srv);
 }

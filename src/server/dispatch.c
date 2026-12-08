@@ -254,7 +254,7 @@ static void ex_error(const exchange *ex, int64_t code, mcp_str message, mcp_json
 
 static void ex_error2(const exchange *ex, int64_t code, mcp_str a, mcp_str c)
 {
-    mcp_json_mut *msg = mcp__mut_concat(ex->b, a, c);
+    mcp_json_mut *msg = mcp__mut_concat(ex->b, ex->srv->alloc, a, c);
     mcp_str text = {NULL, 0};
     if (mcp_json_mut_get_string(msg, &text) != MCP_OK) {
         text = a;

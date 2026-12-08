@@ -330,6 +330,7 @@ MCP__HIDDEN mcp_status mcp__server_random(const mcp_server *srv, void *buf, size
 MCP__HIDDEN uint64_t mcp__server_now(const mcp_server *srv);
 
 /* small helpers */
-MCP__HIDDEN mcp_json_mut *mcp__mut_concat(mcp_json_builder *b, mcp_str a, mcp_str c);
+MCP__HIDDEN mcp_json_mut *mcp__mut_concat(mcp_json_builder *b, const mcp_allocator *alloc,
+                                          mcp_str a, mcp_str c);
 
 #endif /* MCP_SERVER_INTERNAL_H */

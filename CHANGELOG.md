@@ -18,7 +18,9 @@ Nothing has been released yet. The first release will be 0.1.0.
 - Server engine (`mcp/server.h`) for protocol revision 2026-07-28: `server/discover`, tools,
   resources, resource templates, prompts, completion, pagination, caching hints, progress,
   logging, cancellation, multi round-trip requests with a sealed `requestState`,
-  `subscriptions/listen`, and runtime list changes.
+  `subscriptions/listen`, and runtime list changes. `mcp_server_create` refuses an invalid
+  `limits.struct_size`. An `mcp_call_set_state` refused for size keeps the earlier state. On a
+  2025-11-25 or older session, a missing client capability is answered with `-32602` (HTTP 200).
 - stdio transport (`mcp/stdio.h`) for servers and clients. The client launches the server with
   `posix_spawnp` on POSIX, or on Windows with `CreateProcessW` in a Job Object over overlapped pipes.
 - Streamable HTTP (`mcp/http.h`): a framework-neutral adapter and a built-in HTTP/1.1 server with

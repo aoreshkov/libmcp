@@ -560,7 +560,8 @@ MCP_API mcp_status mcp_call_fail(mcp_call *call, int64_t code, mcp_str message, 
 
 /**
  * Checks that the client declared every capability in @p caps. If not,
- * records them for a `-32021` error and returns #MCP_ERR_UNSUPPORTED.
+ * records them for a `-32021` error (`-32602` on a 2025-11-25 or older
+ * session) and returns #MCP_ERR_UNSUPPORTED.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_call_require(mcp_call *call, unsigned caps);
 
@@ -587,7 +588,9 @@ MCP_NODISCARD MCP_API mcp_status mcp_call_request_elicitation(mcp_call *call, mc
 /**
  * Stores opaque bytes the handler gets back on the client's retry. The engine
  * seals them (XChaCha20-Poly1305) bound to the method, the request parameters,
- * the principal and an expiry; the client cannot read or alter them.
+ * the principal and an expiry; the client cannot read or alter them. A later
+ * call replaces the bytes. ::MCP_ERR_LIMIT_EXCEEDED past
+ * mcp_server_options.max_state_bytes leaves the earlier bytes in place.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_call_set_state(mcp_call *call, const void *data, size_t len);
 /** The verified state from the previous round. False on the first round or if none was set. */

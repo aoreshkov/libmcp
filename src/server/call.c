@@ -247,14 +247,19 @@ static mcp_json_mut *build_response(mcp_call *call, mcp_status status, unsigned 
                               (mcp_str){call->err_msg.data, call->err_msg.len}, call->err_data);
     }
     if (call->missing_caps != NULL) {
-        *flags |= MCP_SINK_REJECTED;
         mcp_json_mut *data = mcp_json_mut_object(b);
         if (mcp_json_mut_obj_put(b, data, MCP_STR("requiredCapabilities"), call->missing_caps) !=
             MCP_OK) {
             return NULL;
         }
-        return mcp__rpc_error(b, call->id, MCP_RPC_MISSING_CLIENT_CAPABILITY,
-                              MCP_STR("Missing required client capability"), data);
+        /* -32021 is a 2026-07-28 code; legacy errors are -32602 and travel as HTTP 200. */
+        int64_t code = MCP_RPC_INVALID_PARAMS;
+        if (!call->legacy) {
+            *flags |= MCP_SINK_REJECTED;
+            code = MCP_RPC_MISSING_CLIENT_CAPABILITY;
+        }
+        return mcp__rpc_error(b, call->id, code, MCP_STR("Missing required client capability"),
+                              data);
     }
     if (status == MCP_OK) {
         st = build_complete(call, &res);
@@ -881,10 +886,13 @@ mcp_status mcp_call_set_state(mcp_call *call, const void *data, size_t len)
     if (call == NULL || (data == NULL && len != 0) || call->kind == MCP_CALL_COMPLETION) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
+    if (call->new_state.max != 0 && len > call->new_state.max) {
+        return MCP_ERR_LIMIT_EXCEEDED; /* the previous state stays */
+    }
     mcp__buf_clear(&call->new_state);
-    MCP__TRY(mcp__buf_append(&call->new_state, data, len));
-    call->has_new_state = true;
-    return MCP_OK;
+    mcp_status st = mcp__buf_append(&call->new_state, data, len);
+    call->has_new_state = st == MCP_OK; /* out of memory: the previous state is gone too */
+    return st;
 }
 
 bool mcp_call_state(const mcp_call *call, const void **data, size_t *len)

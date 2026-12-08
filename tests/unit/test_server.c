@@ -1135,3 +1135,187 @@ UTEST(server, descriptor_validation)
     cap_reset(&c);
     mcp_server_destroy(srv);
 }
+
+/* ---- Option validation, state limits, legacy errors, allocator use ---------------------- */
+
+UTEST(server, json_limits_struct_size_is_checked_at_create)
+{
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.info.name = MCP_STR("t");
+    o.info.version = MCP_STR("1");
+    mcp_server *srv = NULL;
+    o.limits = (mcp_json_limits){.max_depth = 64}; /* struct_size left at 0 */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_server_create(&o, &srv));
+    EXPECT_TRUE(srv == NULL);
+    o.limits = (mcp_json_limits)MCP_JSON_LIMITS_INIT;
+    o.limits.struct_size = (uint32_t)(sizeof o.limits + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_server_create(&o, &srv));
+    EXPECT_TRUE(srv == NULL);
+
+    /* An older, shorter mcp_json_limits: only its own fields are read. */
+    o.limits = (mcp_json_limits)MCP_JSON_LIMITS_INIT;
+    o.limits.struct_size = (uint32_t)offsetof(mcp_json_limits, max_input_bytes);
+    o.limits.max_depth = 4;       /* enough for the request below, not for six levels */
+    o.limits.max_input_bytes = 1; /* beyond struct_size: ignored */
+    ASSERT_EQ(MCP_OK, mcp_server_create(&o, &srv));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    capture c = {0};
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c,
+                               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\","
+                               "\"params\":{" META "}}"));
+    EXPECT_TRUE(strstr(cap_last(&c), "\"result\"") != NULL);
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, "[[[[[[1]]]]]]"));
+    EXPECT_TRUE(strstr(cap_last(&c), "-32600") != NULL); /* the depth limit, not -32700 */
+    cap_reset(&c);
+    mcp_server_destroy(srv);
+}
+
+/* Sets a good state, then fails to replace it with one past max_state_bytes (8). */
+static mcp_status h_state_keep(mcp_call *call, void *user)
+{
+    (void)user;
+    if (mcp_call_round(call) > 0) {
+        const void *data = NULL;
+        size_t len = 0;
+        if (!mcp_call_state(call, &data, &len) || len != 4 || memcmp(data, "good", 4) != 0) {
+            return mcp_call_fail(call, -32603, MCP_STR("state lost"), NULL);
+        }
+        return mcp_call_add_text(call, MCP_STR("kept"));
+    }
+    if (mcp_call_set_state(call, "good", 4) != MCP_OK ||
+        mcp_call_set_state(call, "too long!", 9) != MCP_ERR_LIMIT_EXCEEDED) {
+        return mcp_call_fail(call, -32603, MCP_STR("set_state"), NULL);
+    }
+    mcp_json_builder *b = mcp_call_builder(call);
+    mcp_json_mut *schema = mcp_json_mut_object(b);
+    mcp_status s =
+        mcp_json_mut_obj_put(b, schema, MCP_STR("type"), mcp_json_mut_string(b, MCP_STR("object")));
+    if (s == MCP_OK) {
+        s = mcp_call_request_elicitation(call, MCP_STR("q"), MCP_STR("more?"), schema);
+    }
+    return s == MCP_OK ? MCP_INPUT_REQUIRED : s;
+}
+
+static mcp_server *state_server(size_t max_state_bytes, const char *name, mcp_handler_fn fn)
+{
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.max_state_bytes = max_state_bytes;
+    mcp_server *srv = new_server(&o);
+    if (srv == NULL || add_tool(srv, name, fn, NULL) != MCP_OK || mcp_server_start(srv) != MCP_OK) {
+        mcp_server_destroy(srv);
+        return NULL;
+    }
+    return srv;
+}
+
+UTEST(server, failed_state_replacement_keeps_the_earlier_state)
+{
+    mcp_server *srv = state_server(8, "ask", h_state_keep);
+    ASSERT_TRUE(srv != NULL);
+    capture c = {0};
+    char state[1024];
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, ASK(1)));
+    ASSERT_TRUE(last_state(&c, state, sizeof state));
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK, ask_retry(srv, &c, state, NULL));
+    EXPECT_TRUE(strstr(cap_last(&c), "\"text\":\"kept\"") != NULL);
+    cap_reset(&c);
+    mcp_server_destroy(srv);
+}
+
+UTEST(server, state_limit_near_size_max_does_not_wrap)
+{
+    mcp_server *srv = state_server(SIZE_MAX, "ask", h_ask);
+    ASSERT_TRUE(srv != NULL);
+    capture c = {0};
+    char state[1024];
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, ASK(1)));
+    ASSERT_TRUE(last_state(&c, state, sizeof state));
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK, ask_retry(srv, &c, state, NULL));
+    EXPECT_TRUE(strstr(cap_last(&c), "Invalid or expired requestState") == NULL);
+    EXPECT_TRUE(strstr(cap_last(&c), "\"resultType\":\"input_required\"") != NULL);
+    cap_reset(&c);
+    mcp_server_destroy(srv);
+}
+
+static mcp_status legacy_send(mcp_server *srv, mcp_session *s, capture *c, const char *json)
+{
+    mcp_inbound in = MCP_INBOUND_INIT;
+    in.message = mcp_str_from_cstr(json);
+    in.session = s;
+    mcp_sink sink = {cap_send, cap_done, c};
+    return mcp_server_dispatch(srv, &in, &sink);
+}
+
+UTEST(server, legacy_missing_capability_is_invalid_params)
+{
+    mcp_server *srv = new_server(NULL);
+    ASSERT_TRUE(srv != NULL);
+    ASSERT_EQ(MCP_OK, add_tool(srv, "require", h_require, NULL));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    mcp_session *s = NULL;
+    ASSERT_EQ(MCP_OK, mcp_session_create(srv, &s));
+    capture c = {0};
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c,
+                                  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+                                  "\"params\":{\"protocolVersion\":\"2025-11-25\","
+                                  "\"capabilities\":{},\"clientInfo\":{\"name\":\"c\","
+                                  "\"version\":\"1\"}}}"));
+    ASSERT_TRUE(mcp_session_is_active(s));
+    ASSERT_EQ(
+        MCP_OK,
+        legacy_send(srv, s, &c, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"));
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c,
+                                  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+                                  "\"params\":{\"name\":\"require\"}}"));
+    ASSERT_EQ((size_t)1, c.count);
+    EXPECT_TRUE(strstr(c.msgs[0], "\"code\":-32602") != NULL);
+    EXPECT_TRUE(strstr(c.msgs[0], "\"requiredCapabilities\"") != NULL);
+    EXPECT_EQ(0u, c.flags[0] & MCP_SINK_REJECTED); /* HTTP 200, as legacy errors travel */
+    cap_reset(&c);
+    mcp_session_destroy(s);
+    mcp_server_destroy(srv);
+}
+
+/* Frees through malloc, and notes a freed block that holds an "Unknown tool: " message. */
+static int g_message_freed;
+static void *msg_alloc(void *ctx, size_t size)
+{
+    (void)ctx;
+    return calloc(size < 16 ? 16 : size, 1); /* msg_free may compare 14 bytes */
+}
+static void *msg_realloc(void *ctx, void *ptr, size_t old_size, size_t new_size)
+{
+    (void)ctx;
+    (void)old_size;
+    return realloc(ptr, new_size < 16 ? 16 : new_size);
+}
+static void msg_free(void *ctx, void *ptr)
+{
+    (void)ctx;
+    if (strncmp((const char *)ptr, "Unknown tool: ", 14) == 0) {
+        g_message_freed++;
+    }
+    free(ptr);
+}
+
+UTEST(server, error_messages_use_the_server_allocator)
+{
+    mcp_allocator alloc = {msg_alloc, msg_realloc, msg_free, NULL};
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.allocator = &alloc;
+    mcp_server *srv = new_server(&o);
+    ASSERT_TRUE(srv != NULL);
+    ASSERT_EQ(MCP_OK, add_tool(srv, "text", h_text, NULL));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    capture c = {0};
+    g_message_freed = 0;
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, CALL(1, "nope", "")));
+    EXPECT_TRUE(strstr(cap_last(&c), "Unknown tool: nope") != NULL);
+    EXPECT_EQ(1, g_message_freed);
+    cap_reset(&c);
+    mcp_server_destroy(srv);
+}

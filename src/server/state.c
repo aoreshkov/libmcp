@@ -294,7 +294,11 @@ mcp_status mcp__state_open(mcp_call *call, mcp_str sealed)
 {
     mcp_server *srv = call->srv;
     const mcp_allocator *alloc = srv->alloc;
-    size_t max_bin = HEADER_BYTES + PLAIN_PREFIX + srv->opts.max_state_bytes + MCP__AEAD_TAG_BYTES;
+    size_t max_bin;
+    if (mcp__add_overflow(srv->opts.max_state_bytes,
+                          (size_t)HEADER_BYTES + PLAIN_PREFIX + MCP__AEAD_TAG_BYTES, &max_bin)) {
+        max_bin = SIZE_MAX; /* the bound saturates rather than wrapping to a few bytes */
+    }
     size_t max_text = mcp__base64_encoded_len(max_bin, MCP__B64_URL_NOPAD);
     if (sealed.len == 0 || sealed.len > max_text) {
         return MCP_ERR_PROTOCOL;
