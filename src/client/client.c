@@ -312,12 +312,50 @@ mcp_str mcp_client_server_instructions(const mcp_client *c)
 /* Request lifetime                                                          */
 /* ------------------------------------------------------------------------- */
 
+/* Frees a held input handle whose request ended. */
+static void orphan_free(mcp_client_input *in)
+{
+    mcp_client *c = in->c;
+    if (in->prev != NULL) {
+        in->prev->next = in->next;
+    } else if (c->orphans == in) {
+        c->orphans = in->next;
+    }
+    if (in->next != NULL) {
+        in->next->prev = in->prev;
+    }
+    mcp__free(c->alloc, in);
+}
+
+/*
+ * Ends the round's input requests. A handle the application still holds
+ * (its callback returned MCP_PENDING, not yet answered) is detached and kept
+ * on c->orphans until the application answers or fails it; the rest are freed.
+ */
 static void release_inputs(mcp_client_request *rq)
 {
+    mcp_client *c = rq->c;
+    for (size_t i = 0; i < rq->input_count; i++) {
+        mcp_client_input *in = rq->inputs[i];
+        if (!in->held || in->answered) {
+            mcp__free(c->alloc, in);
+            continue;
+        }
+        in->rq = NULL;
+        in->key = (mcp_str){NULL, 0};
+        in->method = (mcp_str){NULL, 0};
+        in->params = NULL; /* in ir_doc, freed below */
+        in->prev = NULL;
+        in->next = c->orphans;
+        if (c->orphans != NULL) {
+            c->orphans->prev = in;
+        }
+        c->orphans = in;
+    }
     mcp_json_builder_free(rq->ib);
     rq->ib = NULL;
     rq->answers = NULL;
-    mcp__free(rq->c->alloc, rq->inputs);
+    mcp__free(c->alloc, (void *)rq->inputs);
     rq->inputs = NULL;
     rq->input_count = 0;
     rq->inputs_pending = 0;
@@ -525,6 +563,9 @@ void mcp_client_destroy(mcp_client *c)
         mcp_json_doc_free(in->doc);
         mcp__free(c->alloc, in);
     }
+    while (c->orphans != NULL) {
+        orphan_free(c->orphans);
+    }
     if (c->tr.destroy != NULL) {
         c->tr.destroy(c->tr.ctx);
     }
@@ -712,6 +753,11 @@ static void send_round(mcp_client_request *rq)
     rq->id = ++c->next_id;
     rq->exchange = ++c->next_exchange;
     rq->legacy = c->era == MCP__ERA_LEGACY || rq->kind == MCP__RQ_INIT;
+    if (rq->cacheable && rq->rounds == 0) {
+        /* A private result is cached for the context it was asked under. */
+        rq->auth = mcp_arena_strdup(rq->arena, (mcp_str){c->auth, c->auth_len});
+        rq->cacheable = rq->auth.ptr != NULL;
+    }
     char *text = NULL;
     size_t len = 0;
     mcp_header *headers = NULL;
@@ -1416,7 +1462,7 @@ static void handle_input(mcp_client_request *rq, mcp_json_doc *doc, const mcp_js
         return;
     }
     rq->ir_doc = doc;
-    rq->inputs = mcp__calloc(c->alloc, count, sizeof *rq->inputs);
+    rq->inputs = (mcp_client_input **)mcp__calloc(c->alloc, count, sizeof *rq->inputs);
     if (rq->inputs == NULL || mcp_json_builder_create(c->alloc, &rq->ib) != MCP_OK ||
         (rq->answers = mcp_json_mut_object(rq->ib)) == NULL) {
         finish(rq, MCP_ERR_NO_MEMORY);
@@ -1427,7 +1473,14 @@ static void handle_input(mcp_client_request *rq, mcp_json_doc *doc, const mcp_js
     mcp_str key;
     (void)mcp_json_obj_iter_init(reqs, &it);
     for (size_t i = 0; i < count && (v = mcp_json_obj_iter_next(&it, &key)) != NULL; i++) {
-        mcp_client_input *in = &rq->inputs[i];
+        /* Each on its own: a held handle outlives the round (see release_inputs). */
+        mcp_client_input *in = mcp__calloc(c->alloc, 1, sizeof *in);
+        if (in == NULL) {
+            finish(rq, MCP_ERR_NO_MEMORY);
+            return;
+        }
+        rq->inputs[i] = in;
+        in->c = c;
         in->rq = rq;
         in->key = key;
         in->method = json_str(mcp_json_obj_get(v, MCP_STR("method")));
@@ -1438,7 +1491,7 @@ static void handle_input(mcp_client_request *rq, mcp_json_doc *doc, const mcp_js
     rq_enter(rq);
     rq->asking = true;
     for (size_t i = 0; st == MCP_OK && i < rq->input_count && rq->state == MCP__RQ_INPUT; i++) {
-        mcp_client_input *in = &rq->inputs[i];
+        mcp_client_input *in = rq->inputs[i];
         mcp_client_input_fn fn = input_handler(c, in->method);
         if (fn == NULL) {
             mcp__client_warn(c, "cannot answer the input request", in->method, NULL);
@@ -1446,6 +1499,9 @@ static void handle_input(mcp_client_request *rq, mcp_json_doc *doc, const mcp_js
             break;
         }
         st = fn(in, c->o.user);
+        if (st == MCP_PENDING && !in->answered) {
+            in->held = true; /* the application answers it later */
+        }
         if (st == MCP_PENDING || (st == MCP_OK && in->answered)) {
             st = MCP_OK;
         } else if (st == MCP_OK) {
@@ -1603,7 +1659,7 @@ static void handle_response(mcp_client_request *rq, mcp_json_doc *doc, const mcp
         if (key.ptr != NULL) {
             mcp__cache_put(c, key,
                            str_is(rq->method, MCP_METHOD_RESOURCES_READ) ? rq->name : MCP_STR(""),
-                           rq->result);
+                           rq->auth, rq->result);
         }
     }
     finish(rq, st);
@@ -2094,16 +2150,34 @@ mcp_status mcp_client_input_respond(mcp_client_input *in, mcp_str result)
         return st;
     }
     mcp_client_request *rq = in->rq;
+    if (rq == NULL) {
+        orphan_free(in); /* the request ended first */
+        return MCP_ERR_CANCELLED;
+    }
     if (rq->state != MCP__RQ_INPUT || rq->ib == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        in->answered = true; /* ended inside a callback: freed when the callbacks return */
+        return MCP_ERR_CANCELLED;
     }
-    mcp_json_mut *v = mcp_json_mut_parse(rq->ib, result);
-    if (mcp_json_mut_type_of(v) != MCP_JSON_OBJECT) {
-        return mcp_json_builder_status(rq->ib) == MCP_ERR_NO_MEMORY ? MCP_ERR_NO_MEMORY
-                                                                    : MCP_ERR_INVALID_ARGUMENT;
+    /* Parsed on its own: a parse error in rq->ib would stick and fail every later answer. */
+    mcp_json_doc *doc = NULL;
+    mcp_status st = mcp_json_parse(result.ptr, result.len, NULL, in->c->alloc, &doc, NULL);
+    if (st == MCP_OK && mcp_json_type_of(mcp_json_doc_root(doc)) != MCP_JSON_OBJECT) {
+        st = MCP_ERR_INVALID_ARGUMENT;
     }
-    MCP__TRY(mcp_json_mut_obj_put(rq->ib, rq->answers, in->key, v));
+    if (st != MCP_OK && st != MCP_ERR_NO_MEMORY) {
+        mcp_json_doc_free(doc);
+        return MCP_ERR_INVALID_ARGUMENT; /* not an object: the caller may try again */
+    }
+    if (st == MCP_OK) {
+        st = mcp_json_mut_obj_put(rq->ib, rq->answers, in->key,
+                                  mcp_json_mut_copy(rq->ib, mcp_json_doc_root(doc)));
+    }
+    mcp_json_doc_free(doc);
     in->answered = true;
+    if (st != MCP_OK) {
+        finish(rq, st); /* may free in and rq */
+        return st;
+    }
     rq->inputs_pending--;
     if (rq->inputs_pending == 0 && !rq->asking) {
         rq_enter(rq);
@@ -2124,8 +2198,15 @@ void mcp_client_input_fail(mcp_client_input *in, mcp_status status)
         }
         return;
     }
-    if (in == NULL || in->rq->state != MCP__RQ_INPUT) {
+    if (in == NULL) {
         return;
     }
-    finish(in->rq, status != MCP_OK ? status : MCP_ERR_CANCELLED);
+    if (in->rq == NULL) {
+        orphan_free(in); /* the request ended first */
+        return;
+    }
+    in->answered = true; /* the application is done with it */
+    if (in->rq->state == MCP__RQ_INPUT) {
+        finish(in->rq, status != MCP_OK ? status : MCP_ERR_CANCELLED);
+    }
 }

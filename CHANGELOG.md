@@ -26,7 +26,8 @@ Nothing has been released yet. The first release will be 0.1.0.
 - Client engine (`mcp/client.h`): `_meta` injection, version negotiation, multi round-trip input
   callbacks, list caching, `x-mcp-header` (with a `tools/list` refresh and one retry of
   `tools/call` after a HeaderMismatch error), subscriptions, cancellation, blocking wrappers, and
-  an in-memory transport.
+  an in-memory transport. An input handle held with `MCP_PENDING` stays valid until it is answered
+  or failed, even if its request ends first; answering it then returns `MCP_ERR_CANCELLED`.
 - Optional Streamable HTTP client on libcurl (`mcp/http_client.h`).
 - Authorization for servers (`mcp/auth.h`): the Streamable HTTP endpoint can act as an OAuth 2.1
   resource server. It serves the Protected Resource Metadata document (RFC 9728) and answers

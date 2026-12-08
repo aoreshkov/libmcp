@@ -92,7 +92,8 @@ static char *dup_bytes(const mcp_allocator *a, mcp_str s)
     return p;
 }
 
-void mcp__cache_put(mcp_client *c, mcp_str key, mcp_str uri, const mcp_json *result)
+/* auth: the authorization context the request was sent under. */
+void mcp__cache_put(mcp_client *c, mcp_str key, mcp_str uri, mcp_str auth, const mcp_json *result)
 {
     int64_t ttl = 0;
     const mcp_json *t = mcp_json_obj_get(result, MCP_STR("ttlMs"));
@@ -116,8 +117,8 @@ void mcp__cache_put(mcp_client *c, mcp_str key, mcp_str uri, const mcp_json *res
     e->key_len = key.len;
     e->uri = uri.len != 0 ? dup_bytes(c->alloc, uri) : NULL;
     e->uri_len = uri.len;
-    e->auth = pub ? NULL : dup_bytes(c->alloc, (mcp_str){c->auth, c->auth_len});
-    e->auth_len = pub ? 0 : c->auth_len;
+    e->auth = pub ? NULL : dup_bytes(c->alloc, auth);
+    e->auth_len = pub ? 0 : auth.len;
     uint64_t now = mcp__client_now(c);
     e->expires = (uint64_t)ttl > UINT64_MAX - now ? UINT64_MAX : now + (uint64_t)ttl;
     c->cache_count++;

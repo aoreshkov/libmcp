@@ -39,7 +39,12 @@ typedef enum mcp__rq_state {
 } mcp__rq_state;
 
 struct mcp_client_input {
-    mcp_client_request *rq; /* legacy: the request whose stream carried it, or NULL */
+    /*
+     * Modern: the request that asked for it; NULL once the request ended
+     * while the application still holds the handle (it is on c->orphans).
+     * Legacy: the request whose stream carried it, or NULL.
+     */
+    mcp_client_request *rq;
     mcp_str key;
     mcp_str method;
     const mcp_json *params;
@@ -48,6 +53,7 @@ struct mcp_client_input {
     bool legacy;
     bool in_callback; /* inside the input callback: freed when it returns */
     bool cancelled;   /* the server cancelled it: the answer is dropped */
+    bool held;        /* modern: the callback returned MCP_PENDING */
     mcp_client *c;
     mcp_json_doc *doc;  /* the server's request */
     const mcp_json *id; /* its JSON-RPC id, in doc */
@@ -102,13 +108,14 @@ struct mcp_client_request {
     size_t input_responses_len;
     char *request_state; /* NULL: absent */
     size_t request_state_len;
-    mcp_json_doc *ir_doc; /* the input_required result being answered */
-    mcp_client_input *inputs;
+    mcp_json_doc *ir_doc;      /* the input_required result being answered */
+    mcp_client_input **inputs; /* each allocated on its own */
     size_t input_count;
     size_t inputs_pending;
     mcp_json_builder *ib; /* collects the answers */
     mcp_json_mut *answers;
-    bool asking; /* inside the input callbacks */
+    bool asking;  /* inside the input callbacks */
+    mcp_str auth; /* cacheable: the authorization context the round was sent under */
     /* Outcome. */
     mcp_status status;
     mcp_json_doc *doc;
@@ -142,6 +149,7 @@ struct mcp_client {
     const mcp_json *server_info;
     mcp_str server_instructions;
     mcp_client_input *server_inputs; /* requests from the server not yet answered */
+    mcp_client_input *orphans;       /* held input handles whose request ended */
     int64_t next_id;
     uint64_t next_exchange;
     int64_t next_token;
@@ -161,7 +169,8 @@ MCP__HIDDEN uint64_t mcp__client_now(const mcp_client *c);
 /* Cache (cache.c). */
 MCP__HIDDEN bool mcp__cache_method(mcp_str method);
 MCP__HIDDEN const mcp__centry *mcp__cache_get(mcp_client *c, mcp_str key);
-MCP__HIDDEN void mcp__cache_put(mcp_client *c, mcp_str key, mcp_str uri, const mcp_json *result);
+MCP__HIDDEN void mcp__cache_put(mcp_client *c, mcp_str key, mcp_str uri, mcp_str auth,
+                                const mcp_json *result);
 MCP__HIDDEN void mcp__cache_invalidate(mcp_client *c, mcp_str method, mcp_str uri);
 MCP__HIDDEN void mcp__cache_dispose(mcp_client *c);
 
