@@ -11,6 +11,7 @@
 #  include <ws2tcpip.h>
 #endif
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,8 +26,11 @@
 
 #if !defined(_WIN32)
 #  include <arpa/inet.h>
+#  include <fcntl.h>
 #  include <netinet/in.h>
+#  include <poll.h>
 #  include <sys/socket.h>
+#  include <sys/time.h>
 #  include <unistd.h>
 #endif
 
@@ -101,6 +105,28 @@ typedef struct deferred {
 
 static deferred g_def;
 
+static void tsleep_ms(unsigned ms)
+{
+#if defined(_WIN32)
+    Sleep(ms);
+#else
+    struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
+    (void)nanosleep(&ts, NULL);
+#endif
+}
+
+static atomic_int g_slow_running;
+
+/* A synchronous handler that takes a while. */
+static mcp_status h_slow(mcp_call *call, void *user)
+{
+    (void)user;
+    atomic_store(&g_slow_running, 1);
+    tsleep_ms(1500);
+    atomic_store(&g_slow_running, 0);
+    return mcp_call_add_text(call, MCP_STR("slow"));
+}
+
 static mcp_status h_text(mcp_call *call, void *user)
 {
     (void)user;
@@ -138,7 +164,7 @@ static mcp_server *make_server(void)
     static const struct {
         const char *name;
         mcp_handler_fn fn;
-    } tools[] = {{"text", h_text}, {"progress", h_progress}, {"defer", h_defer}};
+    } tools[] = {{"text", h_text}, {"progress", h_progress}, {"defer", h_defer}, {"slow", h_slow}};
     for (size_t i = 0; i < sizeof tools / sizeof tools[0]; i++) {
         mcp_tool_def t = MCP_TOOL_DEF_INIT;
         t.name = mcp_str_from_cstr(tools[i].name);
@@ -847,7 +873,236 @@ UTEST(http_server, idles_after_a_request)
     mcp_http_server_destroy(hs);
     mcp_server_destroy(srv);
 }
+
+/* CPU time the process uses in `ms` of wall time. */
+static double cpu_ms_over(unsigned ms)
+{
+    clock_t before = clock();
+    tsleep_ms(ms);
+    return (double)(clock() - before) * 1000.0 / CLOCKS_PER_SEC;
+}
+
+/*
+ * A client resets its connection while a synchronous handler runs. The dead
+ * socket keeps reporting POLLHUP/POLLERR, so it must leave the poll set until
+ * the handler returns, or the loop spins on a whole core meanwhile.
+ */
+UTEST(http_server, reset_during_a_handler_does_not_spin)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+    o.workers = 1;
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+
+    tsock s = tconnect(mcp_http_server_port(hs));
+    ASSERT_TRUE(s != TBAD);
+    ASSERT_TRUE(tsend(s, post(TOOL_CALL("1", "slow"), "tools/call", "slow", "")));
+    for (int i = 0; i < 200 && atomic_load(&g_slow_running) == 0; i++) {
+        tsleep_ms(10);
+    }
+    ASSERT_EQ(1, atomic_load(&g_slow_running));
+    struct linger lg = {1, 0}; /* close with RST */
+    ASSERT_EQ(0, setsockopt(s, SOL_SOCKET, SO_LINGER, &lg, sizeof lg));
+    tclose(s);
+
+    tsleep_ms(100);
+    EXPECT_LT(cpu_ms_over(500), 150.0);
+    EXPECT_EQ(1, atomic_load(&g_slow_running)); /* measured while the handler ran */
+
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    EXPECT_EQ(MCP_OK, g_run_status);
+    mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}
+
+/*
+ * A client pipelines requests that are answered inline (404) and never reads
+ * the answers. The loop must sleep while the output is stuck, and drop the
+ * client once its responses stay unread past the write timeout: with
+ * max_connections 1, a second client is served only then.
+ */
+UTEST(http_server, unread_responses_do_not_spin_and_time_out)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+    o.healthz = true;
+    o.workers = 1;
+    o.max_connections = 1;
+    o.idle_timeout_ms = 200; /* the stale deadline the loop used to spin on */
+    o.drain_timeout_ms = 500;
+    o.max_header_bytes = 1024;
+    o.http.max_body_bytes = 1024; /* a small input buffer: the jam comes sooner */
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
+    uint16_t port = mcp_http_server_port(hs);
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+
+    tsock a = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    ASSERT_TRUE(a != TBAD);
+    int small = 4096;
+    (void)setsockopt(a, SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(0, connect(a, (struct sockaddr *)&addr, sizeof addr));
+    ASSERT_EQ(0, fcntl(a, F_SETFL, fcntl(a, F_GETFL) | O_NONBLOCK));
+
+    /* Send until nothing more is taken: the server's output is stuck. */
+    static const char one[] = "GET /x HTTP/1.1\r\nHost: x\r\n\r\n";
+    static char block[(sizeof one - 1) * 2048];
+    for (size_t i = 0; i < sizeof block; i += sizeof one - 1) {
+        memcpy(block + i, one, sizeof one - 1);
+    }
+    bool jammed = false;
+    size_t off = 0;
+    for (int rounds = 0; rounds < 4096 && !jammed; rounds++) {
+        long n = (long)send(a, block + off, sizeof block - off, 0);
+        if (n > 0) {
+            off = (off + (size_t)n) % sizeof block;
+            continue;
+        }
+        struct pollfd p = {a, POLLOUT, 0};
+        jammed = poll(&p, 1, 300) == 0;
+    }
+    ASSERT_TRUE(jammed);
+
+    tsleep_ms(300); /* past the idle deadline */
+    EXPECT_LT(cpu_ms_over(500), 150.0);
+
+    /* The only slot frees up once the write timeout passes. */
+    tsock b = tconnect(port);
+    ASSERT_TRUE(b != TBAD);
+    struct timeval tv = {10, 0};
+    ASSERT_EQ(0, setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv));
+    ASSERT_TRUE(tsend(b, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"));
+    static char buf[4096];
+    trecv_until(b, buf, sizeof buf, "ok\n");
+    EXPECT_TRUE(strncmp(buf, "HTTP/1.1 200", 12) == 0);
+    tclose(b);
+    tclose(a);
+
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    EXPECT_EQ(MCP_OK, g_run_status);
+    mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}
 #endif
+
+/* With max_body_bytes at SIZE_MAX the input limit saturates instead of wrapping. */
+UTEST(http_server, accepts_the_largest_body_limit)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+    o.workers = 1;
+    o.header_timeout_ms = 300;
+    o.http.max_body_bytes = SIZE_MAX;
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+
+    /* A body larger than the default header limit, padded with JSON whitespace. */
+    static const char call[] = TOOL_CALL("1", "text");
+    enum { PAD = 20000 };
+    static char body[PAD + sizeof call];
+    body[0] = '{';
+    memset(body + 1, ' ', PAD);
+    memcpy(body + 1 + PAD, call + 1, sizeof call - 1);
+    static char req[sizeof body + 512];
+    (void)snprintf(req, sizeof req,
+                   "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                   "Accept: application/json, text/event-stream\r\n"
+                   "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n"
+                   "Mcp-Name: text\r\nContent-Length: %lu\r\n\r\n%s",
+                   (unsigned long)strlen(body), body);
+    tsock s = tconnect(mcp_http_server_port(hs));
+    ASSERT_TRUE(s != TBAD);
+    ASSERT_TRUE(tsend(s, req));
+    static char buf[4096];
+    trecv_until(s, buf, sizeof buf, "}}}");
+    EXPECT_TRUE(strncmp(buf, "HTTP/1.1 200", 12) == 0);
+    EXPECT_TRUE(strstr(buf, "\"text\":\"ok\"") != NULL);
+    tclose(s);
+
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    EXPECT_EQ(MCP_OK, g_run_status);
+    mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}
+
+static atomic_int g_completed;
+
+static void complete_later(void *arg)
+{
+    (void)arg;
+    tsleep_ms(200);
+    mcp__mutex_lock(&g_def.mu);
+    mcp_call *call = g_def.call;
+    g_def.call = NULL;
+    mcp__mutex_unlock(&g_def.mu);
+    atomic_store(&g_completed, 1);
+    mcp_call_complete(call, MCP_OK);
+}
+
+static bool deferred_call_waiting(void)
+{
+    mcp__mutex_lock(&g_def.mu);
+    bool waiting = g_def.call != NULL;
+    mcp__mutex_unlock(&g_def.mu);
+    return waiting;
+}
+
+/*
+ * The client leaves while a deferred handler holds its call, and the server
+ * shuts down. The handler completes later; destroying the server must wait
+ * for it instead of freeing the endpoint the completion still uses.
+ */
+UTEST(http_server, destroy_waits_for_a_cancelled_deferred_call)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp__mutex_init(&g_def.mu);
+    g_def.call = NULL;
+    atomic_store(&g_completed, 0);
+    mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+    o.workers = 1;
+    o.drain_timeout_ms = 200;
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+
+    tsock s = tconnect(mcp_http_server_port(hs));
+    ASSERT_TRUE(s != TBAD);
+    ASSERT_TRUE(tsend(s, post(TOOL_CALL("1", "defer"), "tools/call", "defer", "")));
+    for (int i = 0; i < 200 && !deferred_call_waiting(); i++) {
+        tsleep_ms(10);
+    }
+    ASSERT_TRUE(deferred_call_waiting());
+    tclose(s);
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    EXPECT_EQ(MCP_OK, g_run_status);
+
+    mcp__thread completer;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&completer, complete_later, NULL));
+    mcp_http_server_destroy(hs);
+    EXPECT_EQ(1, atomic_load(&g_completed));
+    mcp__thread_join(&completer);
+    mcp_server_destroy(srv);
+}
 
 /* Every allocation failure is survived: each response still ends once, nothing leaks. */
 UTEST(http_adapter, oom_sweep)

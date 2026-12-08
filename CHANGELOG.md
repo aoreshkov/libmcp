@@ -22,7 +22,9 @@ Nothing has been released yet. The first release will be 0.1.0.
 - stdio transport (`mcp/stdio.h`) for servers and clients. The client launches the server with
   `posix_spawnp` on POSIX, or on Windows with `CreateProcessW` in a Job Object over overlapped pipes.
 - Streamable HTTP (`mcp/http.h`): a framework-neutral adapter and a built-in HTTP/1.1 server with
-  a hardened request parser.
+  a hardened request parser. Destroying an endpoint waits for deferred handlers of cancelled
+  requests to complete. The built-in server drops a client that leaves a complete response unread
+  for 5 s.
 - Client engine (`mcp/client.h`): `_meta` injection, version negotiation, multi round-trip input
   callbacks, list caching, `x-mcp-header` (with a `tools/list` refresh and one retry of
   `tools/call` after a HeaderMismatch error), subscriptions, cancellation, blocking wrappers, and

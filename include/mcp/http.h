@@ -129,7 +129,11 @@ typedef struct mcp_http_exchange mcp_http_exchange;
 MCP_NODISCARD MCP_API mcp_status mcp_http_endpoint_create(mcp_server *srv,
                                                           const mcp_http_options *options,
                                                           mcp_http_endpoint **out);
-/** Destroys the endpoint. Every exchange must have been closed. NULL is a no-op. */
+/**
+ * Destroys the endpoint. Every exchange must have been closed. If a deferred
+ * handler still holds a cancelled request, waits until it calls
+ * mcp_call_complete(). NULL is a no-op.
+ */
 MCP_API void mcp_http_endpoint_destroy(mcp_http_endpoint *ep);
 
 /**
@@ -218,14 +222,20 @@ MCP_NODISCARD MCP_API mcp_status mcp_http_server_create(mcp_server *srv,
                                                         mcp_http_server **out);
 /** The port the server listens on. */
 MCP_API uint16_t mcp_http_server_port(const mcp_http_server *hs);
-/** Serves until mcp_http_server_stop(); then drains and returns #MCP_OK. */
+/**
+ * Serves until mcp_http_server_stop(); then drains and returns #MCP_OK, or
+ * #MCP_ERR_IO if waiting for socket events failed.
+ */
 MCP_NODISCARD MCP_API mcp_status mcp_http_server_run(mcp_http_server *hs);
 /**
  * Asks a running server to stop: it stops accepting, ends subscriptions
  * gracefully and drains. Safe from any thread and from a signal handler.
  */
 MCP_API void mcp_http_server_stop(mcp_http_server *hs);
-/** Destroys a server that is not running. NULL is a no-op. */
+/**
+ * Destroys a server that is not running. Like mcp_http_endpoint_destroy(),
+ * waits for deferred handlers of cancelled requests. NULL is a no-op.
+ */
 MCP_API void mcp_http_server_destroy(mcp_http_server *hs);
 
 /**
