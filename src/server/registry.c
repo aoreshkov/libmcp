@@ -10,10 +10,10 @@
 /* Helpers                                                                   */
 /* ------------------------------------------------------------------------- */
 
-mcp_json_mut *mcp__mut_concat(mcp_json_builder *b, mcp_str a, mcp_str c)
+mcp_json_mut *mcp__mut_concat(mcp_json_builder *b, const mcp_allocator *alloc, mcp_str a, mcp_str c)
 {
     mcp__buf buf;
-    mcp__buf_init(&buf, NULL, 0);
+    mcp__buf_init(&buf, alloc, 0);
     mcp_json_mut *v = NULL;
     if (mcp__buf_append(&buf, a.ptr, a.len) == MCP_OK &&
         mcp__buf_append(&buf, c.ptr, c.len) == MCP_OK) {
@@ -577,6 +577,17 @@ static mcp_status copy_options(mcp_server *srv, mcp_server_options o)
     if (o.max_state_bytes == 0) {
         o.max_state_bytes = (size_t)16 * 1024;
     }
+    /* The parser would refuse a bad limits.struct_size on every message, blaming the client. */
+    if (o.limits.struct_size < sizeof(uint32_t)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (o.limits.struct_size > sizeof(mcp_json_limits)) {
+        return MCP_ERR_UNSUPPORTED; /* caller compiled against a newer libmcp */
+    }
+    mcp_json_limits limits = MCP_JSON_LIMITS_INIT;
+    memcpy(&limits, &o.limits, o.limits.struct_size);
+    limits.struct_size = (uint32_t)sizeof limits;
+    o.limits = limits;
     mcp_arena *a = srv->arena;
     o.info.name = mcp_arena_strdup(a, o.info.name);
     o.info.version = mcp_arena_strdup(a, o.info.version);

@@ -234,16 +234,23 @@ mcp_status mcp__session_activate(mcp_session *s, mcp_str version, const mcp_json
     s->active = true;
     mcp__spin_unlock(&s->lock);
 
-    mcp__session_ref(s); /* the server list's reference */
+    /* A destroy since s->lock was released saw in_server false and will not unlink, so a
+     * closed session is not linked. Lock order: sessions_lock, then s->lock. */
     mcp__spin_lock(&srv->sessions_lock);
-    s->next = srv->sessions;
-    if (srv->sessions != NULL) {
-        srv->sessions->prev = s;
+    mcp__spin_lock(&s->lock);
+    bool closed = s->closed;
+    mcp__spin_unlock(&s->lock);
+    if (!closed) {
+        mcp__session_ref(s); /* the server list's reference */
+        s->next = srv->sessions;
+        if (srv->sessions != NULL) {
+            srv->sessions->prev = s;
+        }
+        srv->sessions = s;
+        s->in_server = true;
     }
-    srv->sessions = s;
-    s->in_server = true;
     mcp__spin_unlock(&srv->sessions_lock);
-    return MCP_OK;
+    return closed ? MCP_ERR_INVALID_ARGUMENT : MCP_OK;
 }
 
 void mcp__session_set_ready(mcp_session *s)
