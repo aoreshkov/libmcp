@@ -49,6 +49,8 @@ struct mcp_http_endpoint {
     mcp__mutex mu;           /* guards the open list and the visit marks */
     mcp_http_exchange *open; /* exchanges whose response has not ended */
     size_t open_count;
+    size_t live;         /* guarded by mu: exchanges not yet freed */
+    mcp__cond idle;      /* signalled when live drops to 0 */
     mcp__mutex sweep_mu; /* one keepalive or end-subscriptions sweep at a time */
     unsigned sweep_gen;  /* guarded by mu */
     bool sessions_enabled;
@@ -157,6 +159,7 @@ mcp_status mcp_http_endpoint_create(mcp_server *srv, const mcp_http_options *opt
         return st;
     }
     mcp__mutex_init(&ep->mu);
+    mcp__cond_init(&ep->idle);
     mcp__mutex_init(&ep->sweep_mu);
     mcp__mutex_init(&ep->smu);
     *out = ep;
@@ -168,6 +171,12 @@ void mcp_http_endpoint_destroy(mcp_http_endpoint *ep)
     if (ep == NULL) {
         return;
     }
+    /* A deferred handler may still hold a closed exchange: wait until it completes. */
+    mcp__mutex_lock(&ep->mu);
+    while (ep->live != 0) {
+        mcp__cond_wait(&ep->idle, &ep->mu);
+    }
+    mcp__mutex_unlock(&ep->mu);
     MCP__ASSERT(ep->open == NULL && "mcp_http_endpoint_destroy with open exchanges");
     while (ep->sessions != NULL) {
         hsess *r = ep->sessions;
@@ -177,6 +186,7 @@ void mcp_http_endpoint_destroy(mcp_http_endpoint *ep)
     }
     mcp__mutex_dispose(&ep->smu);
     mcp__mutex_dispose(&ep->sweep_mu);
+    mcp__cond_dispose(&ep->idle);
     mcp__mutex_dispose(&ep->mu);
     mcp__auth_rs_destroy(ep->auth);
     mcp_arena_destroy(ep->arena);
@@ -373,6 +383,19 @@ static void respond_simple(const mcp_http_responder *res, int status, const char
     res->end(res->ctx);
 }
 
+static void exchange_free(mcp_http_exchange *x)
+{
+    mcp_http_endpoint *ep = x->ep;
+    mcp__mutex_dispose(&x->mu);
+    mcp__free(ep->alloc, x);
+    /* Last: once live is 0, mcp_http_endpoint_destroy() may free ep. */
+    mcp__mutex_lock(&ep->mu);
+    if (--ep->live == 0) {
+        mcp__cond_broadcast(&ep->idle);
+    }
+    mcp__mutex_unlock(&ep->mu);
+}
+
 static void exchange_unref(mcp_http_exchange *x)
 {
     if (mcp__atomic_add(&x->refs, -1) != 0) {
@@ -380,8 +403,7 @@ static void exchange_unref(mcp_http_exchange *x)
     }
     mcp_conn_destroy(x->conn);
     mcp__session_unref(x->session);
-    mcp__mutex_dispose(&x->mu);
-    mcp__free(x->ep->alloc, x);
+    exchange_free(x);
 }
 
 static void list_remove(mcp_http_exchange *x)
@@ -734,6 +756,9 @@ static mcp_http_exchange *exchange_new(mcp_http_endpoint *ep, const mcp_http_res
     x->res = *res;
     mcp__mutex_init(&x->mu);
     mcp__atomic_store(&x->refs, 2);
+    mcp__mutex_lock(&ep->mu);
+    ep->live++;
+    mcp__mutex_unlock(&ep->mu);
     return x;
 }
 
@@ -800,8 +825,7 @@ static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t 
     }
     mcp__mutex_unlock(&ep->smu);
     if (status != 200) {
-        mcp__mutex_dispose(&x->mu);
-        mcp__free(ep->alloc, x);
+        exchange_free(x);
         respond_simple(res, status,
                        status == 404 ? "Session not found"
                                      : "Conflict: the session already has an open stream",
@@ -1025,8 +1049,7 @@ static mcp_status handle(mcp_http_endpoint *ep, const mcp_http_request *req, mcp
     mcp_http_exchange *x = exchange_new(ep, res);
     if (x == NULL || mcp_conn_create(ep->srv, &x->conn) != MCP_OK) {
         if (x != NULL) {
-            mcp__mutex_dispose(&x->mu);
-            mcp__free(ep->alloc, x);
+            exchange_free(x);
         }
         if (provisional) {
             session_drop(ep, session);

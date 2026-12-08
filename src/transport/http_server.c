@@ -44,6 +44,7 @@
 
 #define MCP__HS_READ_CHUNK 16384u
 #define MCP__HS_MAX_OUT ((size_t)32 * 1024 * 1024) /* per connection, beyond: drop the client */
+#define MCP__HS_WRITE_TIMEOUT 5000u                /* ms without progress on a complete response */
 
 /* ------------------------------------------------------------------------- */
 /* State                                                                     */
@@ -72,7 +73,7 @@ struct hconn {
     size_t in_len;
     size_t in_cap;
     enum phase phase;
-    uint64_t deadline; /* ms; 0: none */
+    uint64_t deadline; /* ms; 0: none. PH_BUSY: only once the response is complete */
     bool head_seen;    /* the current request's head was parsed */
     size_t need;       /* head_seen: bytes of head + body */
     bool keep_alive;   /* after the current request */
@@ -110,6 +111,7 @@ struct mcp_http_server {
     size_t max_conns;
     size_t max_header;
     size_t max_body;
+    size_t max_in; /* max_header + max_body, saturated: the input buffer limit */
     uint32_t header_timeout;
     uint32_t idle_timeout;
     uint32_t sse_keepalive;
@@ -506,6 +508,7 @@ static void conn_parse(mcp_http_server *hs, hconn *c, uint64_t now)
                 respond_now(c, 404, "text/plain", "not found\n", c->keep_alive && body == 0);
             }
             c->phase = PH_BUSY;
+            c->deadline = 0; /* conn_progress() sets the write deadline */
             in_consume(c, head_len);
             if (body != 0) {
                 c->phase = PH_CLOSING; /* do not read an unwanted body */
@@ -517,8 +520,12 @@ static void conn_parse(mcp_http_server *hs, hconn *c, uint64_t now)
             c->phase = PH_CLOSING;
             return;
         }
+        if (mcp__add_overflow(head_len, (size_t)body, &c->need)) {
+            respond_now(c, 413, "text/plain", "request body too large\n", false);
+            c->phase = PH_CLOSING;
+            return;
+        }
         c->head_seen = true;
-        c->need = head_len + (size_t)body;
         if (expect && c->in_len < c->need) {
             mcp__mutex_lock(&c->mu);
             (void)out_str(c, "HTTP/1.1 100 Continue\r\n\r\n");
@@ -546,7 +553,7 @@ static void conn_parse(mcp_http_server *hs, hconn *c, uint64_t now)
 /* Reads what is available. Returns false on EOF or error. */
 static bool conn_read(mcp_http_server *hs, hconn *c)
 {
-    size_t limit = hs->max_header + hs->max_body;
+    size_t limit = hs->max_in;
     for (;;) {
         if (c->in_len == c->in_cap) {
             if (c->in_cap >= limit) {
@@ -576,14 +583,16 @@ static bool conn_read(mcp_http_server *hs, hconn *c)
 }
 
 /* Sends buffered output. Returns false on error. */
-static bool conn_flush(hconn *c)
+static bool conn_flush(hconn *c, uint64_t now)
 {
     mcp__mutex_lock(&c->mu);
     bool ok = true;
+    bool sent = false;
     while (c->out_off < c->out_len) {
         long n = mcp__sock_send(c->fd, c->out + c->out_off, c->out_len - c->out_off);
         if (n > 0) {
             c->out_off += (size_t)n;
+            sent = true;
             continue;
         }
         ok = n < 0 && mcp__sock_would_block();
@@ -593,6 +602,9 @@ static bool conn_flush(hconn *c)
         c->out_off = c->out_len = 0;
     }
     mcp__mutex_unlock(&c->mu);
+    if (sent && c->phase == PH_BUSY && c->deadline != 0) {
+        c->deadline = now + MCP__HS_WRITE_TIMEOUT; /* the client reads: give it more time */
+    }
     return ok;
 }
 
@@ -636,7 +648,8 @@ static bool conn_progress(mcp_http_server *hs, hconn *c, uint64_t now)
     }
     if (c->phase == PH_BUSY) {
         mcp__mutex_lock(&c->mu);
-        bool finished = c->res_ended && c->worker_done && c->out_off == c->out_len;
+        bool complete = c->res_ended && c->worker_done;
+        bool finished = complete && c->out_off == c->out_len;
         bool overflow = c->overflow;
         mcp_http_exchange *x = finished ? c->x : NULL;
         if (finished) {
@@ -647,6 +660,9 @@ static bool conn_progress(mcp_http_server *hs, hconn *c, uint64_t now)
             return false;
         }
         if (!finished) {
+            if (complete && c->deadline == 0) {
+                c->deadline = now + MCP__HS_WRITE_TIMEOUT; /* a client that does not read */
+            }
             return true;
         }
         if (x != NULL) {
@@ -716,6 +732,9 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
     hs->max_conns = o.max_connections != 0 ? o.max_connections : 256;
     hs->max_header = o.max_header_bytes != 0 ? o.max_header_bytes : (size_t)16 * 1024;
     hs->max_body = o.http.max_body_bytes != 0 ? o.http.max_body_bytes : (size_t)4 * 1024 * 1024;
+    if (mcp__add_overflow(hs->max_header, hs->max_body, &hs->max_in)) {
+        hs->max_in = SIZE_MAX;
+    }
     hs->header_timeout = o.header_timeout_ms != 0 ? o.header_timeout_ms : 10000;
     hs->idle_timeout = o.idle_timeout_ms != 0 ? o.idle_timeout_ms : 60000;
     hs->sse_keepalive = o.sse_keepalive_ms != 0 ? o.sse_keepalive_ms : 15000;
@@ -916,6 +935,7 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
     uint64_t next_keepalive = now + hs->sse_keepalive;
     uint64_t drain_deadline = 0;
     bool stopping = false;
+    mcp_status st = MCP_OK;
 
     for (;;) {
         now = mcp__mono_ms();
@@ -945,8 +965,8 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
                 } else {
                     keep = false;
                 }
-            } else if (keep && c->phase == PH_CLOSING && c->deadline != 0 && now >= c->deadline) {
-                keep = false;
+            } else if (keep && c->phase != PH_READ && c->deadline != 0 && now >= c->deadline) {
+                keep = false; /* not flushed in time, or a complete response left unread */
             }
             if (keep && stopping && now >= drain_deadline) {
                 keep = false; /* drain timed out: cancel */
@@ -975,23 +995,25 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
         }
         size_t first = n;
         uint64_t wait_until = next_keepalive;
-        if (stopping && drain_deadline < wait_until) {
-            wait_until = drain_deadline;
+        if (stopping && drain_deadline > now && drain_deadline < wait_until) {
+            wait_until = drain_deadline; /* once past, cancelled handlers are only awaited */
         }
         for (size_t i = 0; i < hs->nconns; i++) {
             hconn *c = hs->conns[i];
             short ev = 0;
             if (!c->read_closed && !c->peer_gone && c->phase != PH_CLOSING &&
-                c->in_len < hs->max_header + hs->max_body) {
+                c->in_len < hs->max_in) {
                 ev |= POLLIN;
             }
             if (conn_has_output(c)) {
                 ev |= POLLOUT;
             }
-            pfds[n].fd = c->fd;
+            /* A dead socket still reports POLLHUP/POLLERR: leave it out until its worker is
+             * done (a negative fd is ignored). */
+            pfds[n].fd = c->peer_gone ? MCP__BAD_SOCK : c->fd;
             pfds[n].events = ev;
             pfds[n++].revents = 0;
-            if (c->deadline != 0 && c->deadline < wait_until) {
+            if (!c->peer_gone && c->deadline != 0 && c->deadline < wait_until) {
                 wait_until = c->deadline;
             }
         }
@@ -1003,6 +1025,7 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
         int r = mcp__poll(pfds, (nfds_t)n, timeout);
 #endif
         if (r < 0 && !mcp__sock_would_block()) {
+            st = MCP_ERR_IO;
             break;
         }
         now = mcp__mono_ms();
@@ -1028,7 +1051,7 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
                 continue;
             }
             if (rev & POLLOUT) {
-                if (!conn_flush(c)) {
+                if (!conn_flush(c, now)) {
                     c->read_closed = true;
                     (void)conn_abort(c);
                     mcp__mutex_lock(&c->mu);
@@ -1054,7 +1077,7 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
         /* Flush eagerly what is ready. */
         for (size_t i = 0; i < hs->nconns; i++) {
             if (!hs->conns[i]->peer_gone && conn_has_output(hs->conns[i])) {
-                if (!conn_flush(hs->conns[i])) {
+                if (!conn_flush(hs->conns[i], now)) {
                     hs->conns[i]->read_closed = true;
                     (void)conn_abort(hs->conns[i]);
                 }
@@ -1076,7 +1099,7 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
     mcp__free(hs->alloc, pfds);
     mcp__atomic_store(&hs->running, 0);
     mcp__atomic_store(&hs->stop, 0);
-    return MCP_OK;
+    return st;
 }
 
 mcp_status mcp_http_serve(mcp_server *srv, const mcp_http_server_options *options)
