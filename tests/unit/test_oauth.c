@@ -285,13 +285,16 @@ static void serve_as(void *arg)
 
 /* ---- The protected MCP server ------------------------------------------------------------ */
 
-static atomic_int g_revoked; /* tok-1 no longer accepted */
+static atomic_int g_revoked;    /* tok-1 no longer accepted */
+static atomic_int g_refuse_all; /* no token accepted */
 
 static mcp_status verify(void *ctx, mcp_str token, mcp_auth_grant *g)
 {
     (void)ctx;
     const char *scopes = NULL;
-    if (mcp_str_eq(token, MCP_STR("tok-1")) && !atomic_load(&g_revoked)) {
+    if (atomic_load(&g_refuse_all)) {
+        scopes = NULL;
+    } else if (mcp_str_eq(token, MCP_STR("tok-1")) && !atomic_load(&g_revoked)) {
         scopes = "mcp:tools";
     } else if (mcp_str_eq(token, MCP_STR("tok-2"))) {
         scopes = "mcp:tools";
@@ -375,6 +378,8 @@ static void run_server(void *arg)
 static int g_authorizations;
 static char g_last_scope[128];
 static mcp_status g_authorize_result;
+static mcp_oauth_client *g_reenter; /* set: approve() calls back into this client */
+static mcp_status g_reenter_status;
 
 /* The value of query parameter @p name in @p url (still percent-encoded). */
 static bool query_param(const char *url, const char *name, char *out, size_t cap)
@@ -412,6 +417,12 @@ static mcp_status approve(void *user, const char *url, const char *redirect_uri,
     }
     if (g_authorize_result != MCP_OK) {
         return g_authorize_result;
+    }
+    if (g_reenter != NULL) {
+        mcp_oauth_credentials r = {"https://as.example", "id", NULL, NULL};
+        g_reenter_status = mcp_oauth_client_set_registration(g_reenter, &r);
+        mcp_oauth_client_destroy(g_reenter); /* deferred until the flow returns */
+        g_reenter = NULL;
     }
     int n = snprintf(out, cap, "%s?code=the-code&state=%s&iss=http%%3A%%2F%%2F127.0.0.1%%3A%u",
                      redirect_uri, state, (unsigned)g_as.port);
@@ -526,8 +537,10 @@ static mcp_oauth_tokens saved_tokens(const char *access, const char *refresh)
         .resource = g_saved.resource,
         .issuer = g_saved.issuer,
         .scope = g_saved.scope[0] != '\0' ? g_saved.scope : NULL,
-        .access_token = access != NULL ? access : g_saved.access,
-        .refresh_token = refresh != NULL ? refresh : g_saved.refresh,
+        .access_token =
+            access != NULL ? access : (g_saved.access[0] != '\0' ? g_saved.access : NULL),
+        .refresh_token =
+            refresh != NULL ? refresh : (g_saved.refresh[0] != '\0' ? g_saved.refresh : NULL),
         .expires_at = g_saved.expires_at,
     };
     return t;
@@ -635,6 +648,18 @@ UTEST(oauth, options_are_validated)
     t.resource = "https://mcp.example/api";
     t.issuer = "http://as.example"; /* http off loopback */
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    t.issuer = "http://127.0.0.1:9000"; /* loopback http, but the server is not on loopback */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    t.server_url = "http://mcp.example/api/mcp"; /* tokens never go over cleartext */
+    t.resource = "http://mcp.example/api";
+    t.issuer = "https://as.example";
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    t.server_url = "http://127.0.0.1:9001/api/mcp"; /* loopback: both may be http */
+    t.resource = "http://127.0.0.1:9001/api";
+    t.issuer = "http://127.0.0.1:9000";
+    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &t));
+    t.server_url = "https://mcp.example/api/mcp";
+    t.resource = "https://mcp.example/api";
     t.issuer = "https://as.example";
     t.access_token = "a b";
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
@@ -649,9 +674,24 @@ UTEST(oauth, options_are_validated)
     none.server_url = "https://unknown.example/mcp";
     EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &none));
     /* Nothing listens on port 1: no metadata, no token. */
-    o.log = on_log;
     EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_oauth_client_authorize(oc, "http://127.0.0.1:1/mcp"));
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_authorize(oc, NULL));
+    /* A cleartext server off loopback: refused before any request. */
+    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_oauth_client_authorize(oc, "http://mcp.example/mcp"));
+
+    /* A transport with OAuth: https, or http on loopback only. */
+    mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    ho.oauth = oc;
+    mcp_client_transport tr;
+    ho.url = "http://mcp.example/mcp";
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_client_transport_create(&ho, &tr));
+    ho.url = "http://localhost:9/mcp";
+    ASSERT_EQ(MCP_OK, mcp_http_client_transport_create(&ho, &tr));
+    tr.destroy(tr.ctx);
+    ho.oauth = NULL; /* without OAuth, cleartext is the application's choice */
+    ho.url = "http://mcp.example/mcp";
+    ASSERT_EQ(MCP_OK, mcp_http_client_transport_create(&ho, &tr));
+    tr.destroy(tr.ctx);
     mcp_oauth_client_destroy(oc);
     mcp_oauth_client_destroy(NULL);
 }
@@ -754,6 +794,7 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     EXPECT_STREQ("mcp%3Atools%20mcp%3Aadmin", g_last_scope);
     EXPECT_EQ(1, atomic_load(&g_as.registrations)); /* the registration is kept per issuer */
     EXPECT_STREQ("tok-3", g_saved.access);
+    EXPECT_STREQ("", g_saved.refresh); /* a new grant without one drops the old grant's */
     EXPECT_STREQ("mcp:tools mcp:admin", g_saved.scope);
     EXPECT_EQ(0, g_saved.forgets);
     mcp_client_destroy(c);
@@ -814,18 +855,19 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     mcp_client_destroy(c);
     mcp_oauth_client_destroy(oc);
 
-    /* The token endpoint fails (503): the refresh token is kept, not forgotten. */
+    /*
+     * The token endpoint fails (503): the refresh token is kept, not forgotten,
+     * and the user is not asked, since the endpoint may come back.
+     */
     ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
     restored = saved_tokens("tok-x", "ref-busy");
     ASSERT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &reg));
     ASSERT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &restored));
     c = connect_with(g_resource, oc);
     ASSERT_TRUE(c != NULL);
-    EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, call(c, "admin", "admin", NULL));
     EXPECT_EQ(1, g_saved.forgets);
-    EXPECT_EQ(4, g_authorizations);
-    EXPECT_STREQ("tok-3", g_saved.access);
-    EXPECT_STREQ("ref-busy", g_saved.refresh);
+    EXPECT_EQ(3, g_authorizations);
     mcp_client_destroy(c);
     mcp_oauth_client_destroy(oc);
 
@@ -848,12 +890,37 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
         mcp__thread_join(&g_browser);
         g_browser_running = false;
     }
-    EXPECT_EQ(5, g_authorizations);
+    EXPECT_EQ(4, g_authorizations);
     EXPECT_EQ(200, g_browser_status);
     EXPECT_EQ(2, atomic_load(&g_as.registrations)); /* a new client, with the new redirect URI */
     mcp_client_destroy(c);
     mcp_oauth_client_destroy(oc);
     mcp_oauth_loopback_destroy(lb);
+
+    /* A server that refuses every token: the user is asked once for the request, not three times.
+     */
+    atomic_store(&g_refuse_all, 1);
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    c = connect_with(g_resource, oc);
+    ASSERT_TRUE(c != NULL);
+    g_log[0] = '\0';
+    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, call(c, "whoami", NULL, &http));
+    EXPECT_EQ(5, g_authorizations);
+    EXPECT_TRUE(strstr(g_log, "not asking again") != NULL);
+    mcp_client_destroy(c);
+    mcp_oauth_client_destroy(oc);
+    atomic_store(&g_refuse_all, 0);
+
+    /*
+     * The authorize callback calls back into the client: changing its state is
+     * refused, and destroying it takes effect when the flow returns.
+     */
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    g_reenter = oc;
+    g_reenter_status = MCP_OK;
+    EXPECT_EQ(MCP_OK, mcp_oauth_client_authorize(oc, g_resource)); /* frees oc */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, g_reenter_status);
+    EXPECT_EQ(6, g_authorizations);
 
     /* The user declines: the request fails, and the reason is logged. */
     ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));

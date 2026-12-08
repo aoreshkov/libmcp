@@ -25,6 +25,7 @@
 #if defined(_WIN32)
 typedef SOCKET tsock;
 #  define TBAD INVALID_SOCKET
+#  define TSHUT_WR SD_SEND
 static void tclose(tsock s)
 {
     closesocket(s);
@@ -32,11 +33,13 @@ static void tclose(tsock s)
 #else
 #  include <arpa/inet.h>
 #  include <netinet/in.h>
+#  include <signal.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
 typedef int tsock;
 #  define TBAD (-1)
+#  define TSHUT_WR SHUT_WR
 static void tclose(tsock s)
 {
     close(s);
@@ -108,8 +111,12 @@ enum browser_mode {
     BROWSER_NONE,     /* the user never comes back */
     BROWSER_STRAYS,   /* stray requests first, then the redirect */
     BROWSER_REDIRECT, /* only the redirect */
-    BROWSER_CANCEL    /* the application gives up */
+    BROWSER_CANCEL,   /* the application gives up */
+    BROWSER_FLOOD,    /* another local process holds every slot and the backlog first */
+    BROWSER_HALF      /* the redirect, then a half-close before the answer */
 };
+
+#define FLOOD_CONNS 24 /* the 8 slots, and a full listen backlog */
 
 typedef struct browser {
     enum browser_mode mode;
@@ -137,6 +144,28 @@ static void browse(void *arg)
         return;
     }
     tsock idle = TBAD;
+    if (b->mode == BROWSER_HALF) {
+        tsock s = tconnect(b->port);
+        (void)snprintf(req, sizeof req, "GET /callback?%s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+                       b->query, (unsigned)b->port);
+        (void)send(s, req, (int)strlen(req), 0);
+        (void)shutdown(s, TSHUT_WR); /* the request and the FIN arrive together */
+        long n = (long)recv(s, b->page, (int)sizeof b->page - 1, 0);
+        b->page[n > 0 ? n : 0] = '\0';
+        tclose(s);
+        return;
+    }
+    tsock flood[FLOOD_CONNS];
+    size_t flooded = 0;
+    if (b->mode == BROWSER_FLOOD) {
+        for (; flooded < FLOOD_CONNS; flooded++) {
+            flood[flooded] = tconnect(b->port); /* silent, never closed until the end */
+            if (flood[flooded] == TBAD) {
+                break;
+            }
+        }
+        sleep_ms(50);
+    }
     if (b->mode == BROWSER_STRAYS) {
         idle = tconnect(b->port); /* a speculative connection that never sends anything */
         (void)snprintf(req, sizeof req, "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
@@ -164,6 +193,9 @@ static void browse(void *arg)
     b->status[5] = request(b->port, req, b->page, sizeof b->page);
     if (idle != TBAD) {
         tclose(idle);
+    }
+    while (flooded > 0) {
+        tclose(flood[--flooded]);
     }
 }
 
@@ -323,6 +355,39 @@ UTEST(oauth_loopback, captures_the_redirect)
     mcp_oauth_loopback_destroy(lb);
 }
 
+UTEST(oauth_loopback, outlasts_a_local_flood)
+{
+    /*
+     * Silent connections fill every slot and the backlog before the browser
+     * connects; each slot would hold for 10 s. The redirect still arrives well
+     * within the 5 s wait, because new connections replace silent ones.
+     */
+    mcp_oauth_loopback *lb = make_loopback(5000);
+    ASSERT_TRUE(lb != NULL);
+    const char *uri = mcp_oauth_loopback_redirect_uri(lb);
+    g_br.mode = BROWSER_FLOOD;
+    g_br.query = "code=abc&state=f1";
+    char out[512];
+    uint64_t t0 = mcp__mono_ms();
+    EXPECT_EQ(MCP_OK, mcp_oauth_loopback_authorize(lb, "https://as.example/authorize?state=f1", uri,
+                                                   out, sizeof out));
+    browser_join(&g_br);
+    EXPECT_EQ(200, g_br.status[5]);
+    EXPECT_LT(mcp__mono_ms() - t0, (uint64_t)4000);
+
+    /* A client that half-closes right after its request is still answered. */
+    g_br.mode = BROWSER_HALF;
+    g_br.query = "code=abc&state=h1";
+    EXPECT_EQ(MCP_OK, mcp_oauth_loopback_authorize(lb, "https://as.example/authorize?state=h1", uri,
+                                                   out, sizeof out));
+    browser_join(&g_br);
+    char want[512];
+    (void)snprintf(want, sizeof want, "%s?%s", uri, g_br.query);
+    EXPECT_STREQ(want, out);
+    EXPECT_TRUE(strncmp(g_br.page, "HTTP/1.1 200", 12) == 0);
+    mcp_oauth_loopback_destroy(lb);
+}
+
 UTEST(oauth_loopback, times_out_and_cancels)
 {
     mcp_oauth_loopback *lb = make_loopback(200);
@@ -414,10 +479,13 @@ UTEST(oauth_loopback, launches_xdg_open)
     }
     EXPECT_STREQ(url, got);
 
-    /* No xdg-open on PATH. */
+    /* No xdg-open on PATH, also when the application ignores SIGCHLD (no exit status). */
     (void)snprintf(path, sizeof path, "%s/none", dir);
     ASSERT_EQ(0, setenv("PATH", path, 1));
     EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_open_browser(url));
+    void (*prev)(int) = signal(SIGCHLD, SIG_IGN);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_open_browser(url));
+    (void)signal(SIGCHLD, prev);
 
     if (saved != NULL) {
         (void)setenv("PATH", saved, 1);

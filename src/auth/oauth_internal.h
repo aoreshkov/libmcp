@@ -48,4 +48,7 @@ MCP__HIDDEN void mcp__oauth_parse_challenge(mcp_str header, mcp__bearer_challeng
  */
 MCP__HIDDEN bool mcp__oauth_resource_covers(mcp_str resource, mcp_str server_url);
 
+/* Whether bearer tokens may be sent to @p url: https, or http on a loopback host. */
+MCP__HIDDEN bool mcp__oauth_url_secure(const char *url);
+
 #endif /* MCP_OAUTH_INTERNAL_H */

@@ -38,7 +38,15 @@ MCP_BEGIN_DECLS
 /** What a verified token grants; filled in by ::mcp_auth_verify_fn. */
 typedef struct mcp_auth_grant mcp_auth_grant;
 
-/** The token's subject (for example the `sub` claim): the request's principal. Copied. */
+/**
+ * The token's subject: the request's principal, which sessions and
+ * `requestState` are bound to. Copied. It must identify the caller uniquely
+ * across every issuer that `verify` accepts: with tokens from several
+ * authorization servers, include the issuer (for example `iss`, a space, then
+ * `sub`). Without a subject the request has no principal, and sessions and
+ * `requestState` are then shared by every such token. At most 64 KiB
+ * (#MCP_ERR_LIMIT_EXCEEDED); a failed call leaves the grant unchanged.
+ */
 MCP_NODISCARD MCP_API mcp_status mcp_auth_grant_set_subject(mcp_auth_grant *grant, mcp_str subject);
 /**
  * An audience the token was issued for (the `aud` claim, or the audience an
@@ -50,7 +58,8 @@ MCP_NODISCARD MCP_API mcp_status mcp_auth_grant_add_audience(mcp_auth_grant *gra
 /**
  * Granted scopes as a space-separated list (the `scope` claim). May be called
  * more than once. #MCP_ERR_INVALID_ARGUMENT if a scope has characters RFC 6749
- * does not allow. To model scope hierarchies, add the narrower scopes that a
+ * does not allow, and #MCP_ERR_LIMIT_EXCEEDED past 64 KiB in all; a failed
+ * call adds none. To model scope hierarchies, add the narrower scopes that a
  * granted broader scope implies.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_auth_grant_add_scopes(mcp_auth_grant *grant, mcp_str scopes);

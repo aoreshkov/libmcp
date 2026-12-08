@@ -394,10 +394,13 @@ mcp_status mcp_auth_grant_set_subject(mcp_auth_grant *grant, mcp_str subject)
     if (grant == NULL || (subject.ptr == NULL && subject.len != 0) || !mcp_utf8_valid(subject)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
+    if (subject.len > MCP__AUTH_MAX_GRANT) {
+        return MCP_ERR_LIMIT_EXCEEDED; /* before clearing: a failed call changes nothing */
+    }
     mcp__buf_clear(&grant->subject);
     mcp_status st = mcp__buf_append(&grant->subject, subject.ptr, subject.len);
-    if (st == MCP_ERR_NO_MEMORY) {
-        grant->failed = true;
+    if (st != MCP_OK) {
+        grant->failed = true; /* out of memory, with the old subject gone: 503 */
     }
     return st;
 }
@@ -427,6 +430,7 @@ mcp_status mcp_auth_grant_add_scopes(mcp_auth_grant *grant, mcp_str scopes)
             return MCP_ERR_INVALID_ARGUMENT;
         }
     }
+    size_t mark = grant->scopes.len; /* a failed call adds none */
     rest = scopes;
     while (next_item(&rest, &item)) {
         mcp_status st = MCP_OK;
@@ -438,6 +442,10 @@ mcp_status mcp_auth_grant_add_scopes(mcp_auth_grant *grant, mcp_str scopes)
         }
         if (st != MCP_OK) {
             grant->failed = grant->failed || st == MCP_ERR_NO_MEMORY;
+            grant->scopes.len = mark;
+            if (grant->scopes.data != NULL) {
+                grant->scopes.data[mark] = '\0';
+            }
             return st;
         }
     }

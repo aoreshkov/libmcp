@@ -1,6 +1,6 @@
 # MCP C SDK: Implementation Plan
 
-Status: draft v2, 2026-12-05 (owner decisions recorded in §11, last 2026-12-08). Progress (§12) updated 2026-12-08: P0–P4 verified in CI; P5 implemented (resource server, OAuth client, token store and loopback helper done; the third-party review remains).
+Status: draft v2, 2026-12-05 (owner decisions recorded in §11, last 2026-12-08). Progress (§12) updated 2026-12-08: P0–P4 verified in CI; P5 implemented (resource server, OAuth client, token store and loopback helper done; internal pre-review done and fixed; the independent review remains).
 Project: repo `libmcp` (github.com/aoreshkov/libmcp), library `libmcp`, CMake package `mcp`, licence Apache-2.0. Community implementation and candidate official SDK
 Target spec: **MCP 2026-07-28** (current), with dual-era support for **2025-11-25** (legacy)
 Target quality bar: **SEP-1730 Tier 2 at 1.0, then Tier 1**
@@ -603,7 +603,24 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
      - Tests: stray requests, an idle connection, decoded `state` matching, reuse, denial, a buffer too small, timeout, cancellation (before and during), the `open_url` status, URL validation, `xdg-open` replaced by a script (shell metacharacters reach it intact), and the OAuth client end to end through the helper.
      - Windows: built with MinGW and syntax-checked with clang for the Windows target. The local WSL interop would not start Windows executables that day, so the Windows tests run in CI only.
    - Found on the way: the built-in HTTP server's event loop drained its wake pipe with `recv()`, which fails on a POSIX pipe, and so spun on a whole core after the first response (`bd02801`, with a CPU-time regression test).
-   - Next in P5: the third-party review of the auth module.
+   - Internal pre-review: done 2026-12-08, as preparation for the independent review, not a substitute for it.
+     - Method: six reviewer agents (the resource server, the OAuth client and the loopback helper, each through a protocol-security lens and a memory/concurrency lens), then an adversarial verifier per finding.
+     - Result: nothing critical or high. 1 medium, 11 low and 5 info findings were confirmed, and 9 were refuted.
+     - The fixes:
+       - Tokens go only to `https` servers or `http` on loopback, and a transport with `oauth` refuses other `http://` URLs.
+       - Loopback `http` in discovery is allowed only when the MCP server is on loopback.
+       - A new grant drops the previous refresh token.
+       - The user is asked at most once per request, and an unreachable token endpoint no longer prompts.
+       - Calls back into the OAuth client from its callbacks are refused, and destroy is deferred.
+       - Grant setters change all or nothing; the subject's uniqueness across issuers is documented.
+       - Loopback helper: new connections replace silent ones when every slot is busy, and a request followed at once by a FIN is parsed.
+       - The `xdg-open` lookup happens before spawning.
+       - Wake pair: no double close on failure, and on Windows the accepted peer is checked.
+       - Options structs are read only up to `struct_size`.
+     - Tests added for each fix. All presets, clang-tidy and clang-format are clean. Conformance against ASan: server 80/80, client 50/50 scenario runs.
+     - The findings report stays private.
+   - Brief for the independent reviewer: `docs/AUTH-REVIEW.md` (scope, design, threat model, questions, known limits, how to build and test).
+   - Next in P5: the independent review itself, which the owner arranges.
 5. **Upstream reports**: checked 2026-12-07; both are already filed by others, so no new issues.
    - §10 item 9 (ending a subscription): [modelcontextprotocol#3348](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/3348), open. libmcp matches its proposed fix. Optional: a short comment there adding libmcp as another implementation that follows `subscriptions.mdx`.
    - TS SDK ordering of notifications against responses: [typescript-sdk#3018](https://github.com/modelcontextprotocol/typescript-sdk/issues/3018), open, fix PRs #3023 and #2967. Nothing to add.

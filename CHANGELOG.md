@@ -33,7 +33,9 @@ Nothing has been released yet. The first release will be 0.1.0.
   `401`, `400` and `403 insufficient_scope` with `WWW-Authenticate` challenges. It checks tokens
   through a `verify` callback, then enforces audience, expiry, required scopes and per-operation
   scopes. Handlers get the subject from `mcp_call_principal()` and the scopes from
-  `mcp_call_has_scope()`. HTTP sessions are now bound to the principal that started them.
+  `mcp_call_has_scope()`. HTTP sessions are now bound to the principal that started them, so the
+  subject must be unique across the issuers `verify` accepts. A grant setter that fails leaves
+  the grant unchanged.
 - Authorization for clients (`mcp/oauth.h`, with libcurl): set `mcp_http_client_options.oauth`
   and the transport sends a Bearer token, authorizing when the server answers `401` or `403`.
   It discovers the Protected Resource Metadata and the authorization server metadata (RFC 9728,
@@ -41,6 +43,12 @@ Nothing has been released yet. The first release will be 0.1.0.
   the client by pre-registration, a Client ID Metadata Document or Dynamic Client Registration,
   and runs the authorization code grant with PKCE S256, `resource` (RFC 8707) and the RFC 9207
   `iss` check. It also handles scope step-up, refresh tokens and authorization server changes.
+  Tokens go only to an `https` server, or `http` on a loopback host: creating a transport with
+  `oauth` and any other `http://` URL fails. Metadata and endpoints must be `https`, and `http` on
+  loopback is accepted only when the MCP server itself is on loopback. The user is asked at most
+  once per request, and a token endpoint that can't be reached fails the request without asking.
+  From the client's own callbacks, calls that change its state are refused, and
+  `mcp_oauth_client_destroy()` takes effect when the flow returns.
   The application supplies the callback that shows the authorization URL to the user. Tokens and
   secrets are wiped when freed. A refused request fails with the new `MCP_ERR_UNAUTHORIZED`.
   To keep authorizations across runs, the application saves what the `save_tokens` and
@@ -52,7 +60,8 @@ Nothing has been released yet. The first release will be 0.1.0.
   designated initializers. For native applications, `mcp_oauth_loopback` supplies the redirect
   URI and the `authorize` callback: it listens at `127.0.0.1` (RFC 8252), opens the system browser
   (`mcp_oauth_open_browser()`), and captures the redirect that carries the request's `state`. It
-  works without libcurl.
+  works without libcurl. When every connection slot is busy, a new connection replaces a silent
+  one, so another local process can't keep the browser out.
 - Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
   GET stream), input requests sent as server-to-client requests, a client era probe with
   `initialize` fallback, and SSE resumption.

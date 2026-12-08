@@ -957,13 +957,21 @@ static void h_destroy(void *ctx)
 mcp_status mcp_http_client_transport_create(const mcp_http_client_options *options,
                                             mcp_client_transport *out)
 {
-    if (out == NULL || !MCP__OPTS_VALID(options, mcp_http_client_options) || options->url == NULL ||
-        (options->header_count != 0 && options->headers == NULL)) {
+    if (out == NULL || !MCP__OPTS_VALID(options, mcp_http_client_options)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
-    if (!starts_with_ci(options->url, strlen(options->url), "http://") &&
-        !starts_with_ci(options->url, strlen(options->url), "https://")) {
+    /* Only the struct_size bytes the caller has are read; later fields keep their defaults. */
+    mcp_http_client_options o = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    memcpy(&o, options, options->struct_size);
+    if (o.url == NULL || (o.header_count != 0 && o.headers == NULL)) {
         return MCP_ERR_INVALID_ARGUMENT;
+    }
+    size_t ul = strlen(o.url);
+    if (!starts_with_ci(o.url, ul, "http://") && !starts_with_ci(o.url, ul, "https://")) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (o.oauth != NULL && !mcp__oauth_url_secure(o.url)) {
+        return MCP_ERR_INVALID_ARGUMENT; /* a bearer token never goes over cleartext */
     }
     const mcp_allocator *alloc = mcp_allocator_default();
     hc *t = mcp__calloc(alloc, 1, sizeof *t);
@@ -971,20 +979,17 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
         return MCP_ERR_NO_MEMORY;
     }
     t->alloc = alloc;
-    mcp_http_client_options defaults = MCP_HTTP_CLIENT_OPTIONS_INIT;
-    t->o = defaults;
-    memcpy(&t->o, options, options->struct_size);
+    t->o = o;
     t->o.headers = NULL;
     t->o.header_count = 0;
     t->max = t->o.max_message_bytes != 0 ? t->o.max_message_bytes : (size_t)16 << 20;
-    size_t ul = strlen(options->url);
     t->url = mcp__malloc(alloc, ul + 1);
     mcp_status st = t->url != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
     if (st == MCP_OK) {
-        memcpy(t->url, options->url, ul + 1);
+        memcpy(t->url, o.url, ul + 1);
     }
-    for (size_t i = 0; st == MCP_OK && i < options->header_count; i++) {
-        st = add_header(t, &t->extra, options->headers[i].name, options->headers[i].value);
+    for (size_t i = 0; st == MCP_OK && i < o.header_count; i++) {
+        st = add_header(t, &t->extra, o.headers[i].name, o.headers[i].value);
     }
     if (st == MCP_OK) {
         t->multi = curl_multi_init();

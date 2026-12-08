@@ -852,9 +852,30 @@ UTEST(http_adapter, oom_sweep)
 #define RESOURCE "https://mcp.example.com/mcp"
 #define PRM_URL "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
 
+/* Over the 64 KiB limit: a failed setter leaves the grant as it was. */
+static mcp_status verify_huge(mcp_auth_grant *g)
+{
+    static char big[70000];
+    memset(big, 'a', sizeof big);
+    mcp_str huge = {big, sizeof big};
+    char scopes[sizeof big + 16];
+    int n = snprintf(scopes, sizeof scopes, "mcp:tools %.*s", (int)sizeof big, big);
+    if (mcp_auth_grant_set_subject(g, MCP_STR("carol")) != MCP_OK ||
+        mcp_auth_grant_add_scopes(g, MCP_STR("mcp:read")) != MCP_OK ||
+        mcp_auth_grant_set_subject(g, huge) != MCP_ERR_LIMIT_EXCEEDED ||
+        mcp_auth_grant_add_scopes(g, (mcp_str){scopes, (size_t)n}) != MCP_ERR_LIMIT_EXCEEDED ||
+        mcp_auth_grant_add_audience(g, MCP_STR(RESOURCE)) != MCP_OK) {
+        return MCP_ERR_INTERNAL;
+    }
+    return MCP_OK;
+}
+
 static mcp_status verify_token(void *ctx, mcp_str token, mcp_auth_grant *g)
 {
     (void)ctx;
+    if (mcp_str_eq(token, MCP_STR("huge"))) {
+        return verify_huge(g);
+    }
     static const struct {
         const char *token, *sub, *aud, *scopes;
         int64_t exp;
@@ -1000,6 +1021,8 @@ UTEST(http_auth, challenges_and_grants)
     EXPECT_EQ(200, call_with(ep, "bearer  good", "text", &r)); /* the scheme is case-insensitive */
     EXPECT_EQ(200, call_with(ep, "Bearer good", "whoami", &r));
     EXPECT_TRUE(strstr(r.body, "alice|1|0") != NULL);
+    EXPECT_EQ(200, call_with(ep, "Bearer huge", "whoami", &r)); /* subject and scopes unchanged */
+    EXPECT_TRUE(strstr(r.body, "carol|0|0") != NULL);
 
     /* Two Authorization headers are refused. */
     req_builder b;

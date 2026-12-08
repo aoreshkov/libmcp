@@ -129,6 +129,15 @@ static inline bool mcp__wake_pair(mcp__sock *r, mcp__sock *w)
         *r = accept(l, NULL, NULL);
         ok = *r != MCP__BAD_SOCK;
     }
+    if (ok) {
+        /* Another local process may have connected first: the peer must be our own end. */
+        struct sockaddr_in peer, mine;
+        int pl = (int)sizeof peer, ml = (int)sizeof mine;
+        ok = getpeername(*r, (struct sockaddr *)&peer, &pl) == 0 &&
+             getsockname(*w, (struct sockaddr *)&mine, &ml) == 0 && peer.sin_family == AF_INET &&
+             mine.sin_family == AF_INET && peer.sin_port == mine.sin_port &&
+             peer.sin_addr.s_addr == mine.sin_addr.s_addr;
+    }
     mcp__sock_close(l);
     if (ok && mcp__sock_nonblocking(*r) && mcp__sock_nonblocking(*w)) {
         return true;
@@ -142,13 +151,14 @@ static inline bool mcp__wake_pair(mcp__sock *r, mcp__sock *w)
     if (pipe(fds) != 0) {
         return false;
     }
-    *r = fds[0];
-    *w = fds[1];
-    if (!mcp__sock_nonblocking(*r) || !mcp__sock_nonblocking(*w)) {
+    if (!mcp__sock_nonblocking(fds[0]) || !mcp__sock_nonblocking(fds[1])) {
         close(fds[0]);
         close(fds[1]);
+        *r = *w = MCP__BAD_SOCK;
         return false;
     }
+    *r = fds[0];
+    *w = fds[1];
     return true;
 #endif
 }

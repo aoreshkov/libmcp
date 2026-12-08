@@ -20,7 +20,7 @@ MCP_BEGIN_DECLS
 
 typedef struct mcp_http_client_options {
     uint32_t struct_size;
-    const char *url;           /**< Required: the MCP endpoint, `http://` or `https://`. */
+    const char *url; /**< Required: the MCP endpoint, `http://` or `https://` (see `oauth`). */
     const mcp_header *headers; /**< Extra headers on every POST (e.g. `Authorization`). Copied. */
     size_t header_count;
     uint32_t connect_timeout_ms; /**< 0: 10 s. */
@@ -35,8 +35,10 @@ typedef struct mcp_http_client_options {
     /**
      * Authorization (mcp/oauth.h): sends its token for this server and
      * authorizes when the server answers 401 or 403. Not owned: it must
-     * outlive the transport. NULL: a 401 or 403 fails the request with
-     * #MCP_ERR_UNAUTHORIZED.
+     * outlive the transport. With it, `url` must be `https`, or `http` on a
+     * loopback host (`localhost`, `127.x.y.z`, `[::1]`); otherwise creating the
+     * transport fails with #MCP_ERR_INVALID_ARGUMENT. NULL: a 401 or 403 fails
+     * the request with #MCP_ERR_UNAUTHORIZED.
      */
     mcp_oauth_client *oauth;
 } mcp_http_client_options;

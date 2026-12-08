@@ -30,7 +30,17 @@
  *    else none. After `403` with `error="insufficient_scope"`, the union of
  *    the scopes requested so far and the challenge's (step-up), and only if
  *    that adds a scope: a server that keeps refusing is not asked again.
- *  - Refresh tokens: after `401`, a refresh token is tried first.
+ *  - Refresh tokens: after `401`, a refresh token is tried first. A token
+ *    endpoint that cannot be reached fails the request without asking the user.
+ *  - The user is asked at most once per request: a server that refuses the
+ *    token just authorized fails the request with #MCP_ERR_UNAUTHORIZED.
+ *  - Transport security: tokens go only to an `https` server URL, or `http` on
+ *    a loopback host (`localhost`, `127.x.y.z`, `[::1]`). Metadata, issuers
+ *    and endpoints must be `https`; `http` to a loopback host is accepted only
+ *    when the MCP server itself is on a loopback host, so a remote server
+ *    cannot aim the client at plain-http services of this machine. A server
+ *    can still name any `https` URL for discovery; the client sends it no
+ *    credential of another authorization server.
  *
  * The flow runs inside mcp_client_poll() and blocks it: discovery,
  * registration and token requests are synchronous, and so is
@@ -50,6 +60,13 @@
  * An ::mcp_oauth_client is not thread-safe. It may serve several transports
  * of one thread; their servers are told apart by URL. Tokens and client
  * secrets are wiped from memory when they are freed.
+ *
+ * The callbacks (`authorize`, `save_tokens`, `save_registration`, `log`,
+ * `configure`) run during a flow. From them, mcp_oauth_client_authorize(),
+ * mcp_oauth_client_set_tokens() and mcp_oauth_client_set_registration() fail
+ * with #MCP_ERR_INVALID_ARGUMENT, and mcp_oauth_client_destroy() frees the
+ * client only when the flow returns. Do not destroy or poll a transport that
+ * uses the client from them.
  *
  * For a native application, ::mcp_oauth_loopback provides the redirect URI
  * and the `authorize` callback: it listens at `127.0.0.1` (RFC 8252 §7.3),
@@ -192,10 +209,12 @@ MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_authorize(mcp_oauth_client *cl
  * the client drop them.
  *
  * Fails with #MCP_ERR_INVALID_ARGUMENT when `server_url` is missing, or when a
- * token is given without `resource` and `issuer`, `resource` does not name
- * the server (the same origin, and a path prefix of its URL), `issuer` is not
- * an https URL (http only for loopback hosts), or a token or `scope` holds
- * characters a token or scope cannot.
+ * token is given without `resource` and `issuer`, `server_url` is not an
+ * https URL (http only for loopback hosts), `resource` does not name the
+ * server (the same origin, and a path prefix of its URL), `issuer` is not an
+ * https URL (http only when the server and the issuer are both on loopback
+ * hosts), or a token or `scope` holds characters a token or scope cannot.
+ * Also fails so when called from one of the client's callbacks.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *client,
                                                              const mcp_oauth_tokens *tokens);

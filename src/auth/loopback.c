@@ -5,9 +5,12 @@
  *
  * The helper listens at 127.0.0.1 from creation to destruction. A wait polls
  * the listener, a wake-up pair (for cancellation) and up to LB_MAX_CONNS
- * connections at once, so that a browser's idle speculative connections, or
- * another local process, cannot hold it up. Each connection carries one
- * request and is closed after the answer.
+ * connections at once, so that a browser's idle speculative connections
+ * cannot hold it up. The listener stays polled when every slot is taken: a
+ * new connection then replaces the oldest one that has sent nothing (else the
+ * oldest), so another local process that floods it cannot keep the browser's
+ * connection out. Each connection carries one request and is closed after the
+ * answer.
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 // NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
@@ -35,6 +38,7 @@
 #include "sys.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #if defined(_WIN32)
 #  include <objbase.h>
@@ -289,6 +293,7 @@ static bool serve(const mcp_oauth_loopback *lb, const lb_conn *c, const mcp__htt
 static bool on_readable(const mcp_oauth_loopback *lb, lb_conn *c, mcp_str state, char *out,
                         size_t cap, mcp_status *result)
 {
+    bool eof = false;
     for (;;) {
         if (c->len == sizeof c->buf) {
             answer(c->s, 431, "", "Request too large", "The request is too large.");
@@ -299,9 +304,13 @@ static bool on_readable(const mcp_oauth_loopback *lb, lb_conn *c, mcp_str state,
         if (n < 0 && mcp__sock_would_block()) {
             break;
         }
-        if (n <= 0) {
+        if (n < 0 || (n == 0 && c->len == 0)) {
             conn_close(c);
             return false;
+        }
+        if (n == 0) {
+            eof = true; /* a client that half-closes after its request: parse what came */
+            break;
         }
         c->len += (size_t)n;
     }
@@ -310,6 +319,9 @@ static bool on_readable(const mcp_oauth_loopback *lb, lb_conn *c, mcp_str state,
     mcp__http_request_head h;
     mcp__http_parse r = mcp__http_parse_head(c->buf, c->len, &limits, &h);
     if (r == MCP__HTTP_NEED_MORE) {
+        if (eof) {
+            conn_close(c); /* nothing more can come */
+        }
         return false;
     }
     bool done = false;
@@ -320,6 +332,66 @@ static bool on_readable(const mcp_oauth_loopback *lb, lb_conn *c, mcp_str state,
     }
     conn_close(c);
     return done;
+}
+
+/*
+ * The slot a new connection takes when every slot is busy: the oldest that has
+ * sent nothing, else the oldest. Deadlines are set at accept, so the earliest
+ * is the oldest.
+ */
+static lb_conn *victim(mcp_oauth_loopback *lb)
+{
+    lb_conn *v = NULL;
+    for (size_t i = 0; i < LB_MAX_CONNS; i++) {
+        lb_conn *c = &lb->conns[i];
+        if (v == NULL || (c->len == 0 && v->len != 0) ||
+            ((c->len == 0) == (v->len == 0) && c->deadline < v->deadline)) {
+            v = c;
+        }
+    }
+    return v;
+}
+
+static lb_conn *free_slot(mcp_oauth_loopback *lb)
+{
+    for (size_t i = 0; i < LB_MAX_CONNS; i++) {
+        if (lb->conns[i].s == MCP__BAD_SOCK) {
+            return &lb->conns[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Accepts into the free slots. When every slot was busy, replaces one
+ * connection instead, and only one per pass, so that a new connection's
+ * request is read before more arrivals can push it out.
+ */
+static void accept_pending(mcp_oauth_loopback *lb)
+{
+    bool may_replace = free_slot(lb) == NULL;
+    for (;;) {
+        lb_conn *c = free_slot(lb);
+        if (c == NULL && !may_replace) {
+            return;
+        }
+        mcp__sock s = accept(lb->lfd, NULL, NULL);
+        if (s == MCP__BAD_SOCK) {
+            return;
+        }
+        if (!mcp__sock_nonblocking(s)) {
+            mcp__sock_close(s);
+            continue;
+        }
+        if (c == NULL) {
+            c = victim(lb);
+            conn_close(c);
+            may_replace = false;
+        }
+        c->s = s;
+        c->len = 0;
+        c->deadline = mcp__mono_ms() + LB_CONN_TIMEOUT_MS;
+    }
 }
 
 static bool take_cancel(mcp_oauth_loopback *lb)
@@ -526,7 +598,6 @@ mcp_status mcp_oauth_loopback_authorize(void *loopback, const char *url, const c
         mcp__pollfd p[2 + LB_MAX_CONNS];
         size_t which[2 + LB_MAX_CONNS];
         size_t n = 0;
-        bool full = true;
         p[n++] = (mcp__pollfd){.fd = lb->wake_r, .events = POLLIN};
         for (size_t i = 0; i < LB_MAX_CONNS; i++) {
             lb_conn *c = &lb->conns[i];
@@ -534,18 +605,14 @@ mcp_status mcp_oauth_loopback_authorize(void *loopback, const char *url, const c
                 conn_close(c); /* idle, or a request that never completes */
             }
             if (c->s == MCP__BAD_SOCK) {
-                full = false;
                 continue;
             }
             wake_at = c->deadline < wake_at ? c->deadline : wake_at;
             which[n] = i;
             p[n++] = (mcp__pollfd){.fd = c->s, .events = POLLIN};
         }
-        size_t lidx = SIZE_MAX;
-        if (!full) {
-            lidx = n;
-            p[n++] = (mcp__pollfd){.fd = lb->lfd, .events = POLLIN};
-        }
+        size_t lidx = n;
+        p[n++] = (mcp__pollfd){.fd = lb->lfd, .events = POLLIN};
         uint64_t wait = wake_at - now;
         int r = mcp__poll(p, (unsigned)n, wait > INT_MAX ? INT_MAX : (int)wait);
         if (r < 0) {
@@ -564,24 +631,8 @@ mcp_status mcp_oauth_loopback_authorize(void *loopback, const char *url, const c
             }
             done = on_readable(lb, &lb->conns[which[k]], state, out, cap, &st);
         }
-        if (!done && lidx != SIZE_MAX && (p[lidx].revents & POLLIN) != 0) {
-            for (size_t i = 0; i < LB_MAX_CONNS; i++) {
-                lb_conn *c = &lb->conns[i];
-                if (c->s != MCP__BAD_SOCK) {
-                    continue;
-                }
-                mcp__sock s = accept(lb->lfd, NULL, NULL);
-                if (s == MCP__BAD_SOCK) {
-                    break;
-                }
-                if (!mcp__sock_nonblocking(s)) {
-                    mcp__sock_close(s);
-                    continue;
-                }
-                c->s = s;
-                c->len = 0;
-                c->deadline = mcp__mono_ms() + LB_CONN_TIMEOUT_MS;
-            }
+        if (!done && (p[lidx].revents & POLLIN) != 0) {
+            accept_pending(lb);
         }
     }
     for (size_t i = 0; i < LB_MAX_CONNS; i++) {
@@ -626,6 +677,37 @@ static bool browser_url_valid(const char *url)
     return true;
 }
 
+#if !defined(_WIN32)
+/* Whether @p name is an executable file, looked up in PATH as `command -v` does. */
+static bool launcher_found(const char *name)
+{
+    if (strchr(name, '/') != NULL) {
+        return access(name, X_OK) == 0;
+    }
+    const char *path = getenv("PATH");
+    path = path != NULL ? path : "/usr/bin:/bin";
+    char file[4096];
+    size_t nl = strlen(name);
+    for (const char *p = path;;) {
+        const char *end = strchr(p, ':');
+        size_t dl = end != NULL ? (size_t)(end - p) : strlen(p);
+        if (dl != 0 && dl + 1 + nl < sizeof file) { /* an empty entry (the current directory)
+                                                        is not searched */
+            memcpy(file, p, dl);
+            file[dl] = '/';
+            memcpy(file + dl + 1, name, nl + 1);
+            if (access(file, X_OK) == 0) {
+                return true;
+            }
+        }
+        if (end == NULL) {
+            return false;
+        }
+        p = end + 1;
+    }
+}
+#endif
+
 mcp_status mcp_oauth_open_browser(const char *url)
 {
     if (url == NULL || !browser_url_valid(url)) {
@@ -661,6 +743,10 @@ mcp_status mcp_oauth_open_browser(const char *url)
 #  else
     static const char launcher[] = "xdg-open";
 #  endif
+    if (!launcher_found(launcher)) {
+        return MCP_ERR_UNSUPPORTED; /* known before spawning: exit codes are lost when the
+                                       application ignores SIGCHLD */
+    }
     static const char script[] = "command -v \"$0\" >/dev/null 2>&1 || exit 127; "
                                  "\"$0\" \"$1\" </dev/null >/dev/null 2>&1 &";
     const char *args[] = {"sh", "-c", script, launcher, url, NULL};

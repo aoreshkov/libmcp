@@ -407,6 +407,9 @@ typedef struct oc_bind { /* the authorization state for one server URL */
     char *refresh;
     int64_t expires; /* the access token's, in Unix seconds; 0: not known */
     uint64_t gen;
+    uint64_t asked; /* the generation of the last token from an interactive flow */
+    bool secure;    /* the server URL is https, or http on loopback: tokens may go there */
+    bool local;     /* the server is on loopback: so may the URLs it names over http */
 } oc_bind;
 
 struct mcp_oauth_client {
@@ -421,6 +424,8 @@ struct mcp_oauth_client {
     oc_reg *regs;
     oc_bind *binds;
     uint64_t gen;
+    unsigned busy; /* nesting of flows that call the application back */
+    bool doomed;   /* destroyed from a callback: freed when the flow returns */
 };
 
 typedef mcp_oauth_client oc;
@@ -498,6 +503,9 @@ static void bind_free(oc *c, oc_bind *b)
     mcp__free(c->alloc, b);
 }
 
+static bool url_secure(mcp_str s, oc_url *u, bool loopback_http);
+static bool url_local(const char *s);
+
 static oc_bind *find_bind(oc *c, const char *server)
 {
     for (oc_bind *b = c->binds; b != NULL; b = b->next) {
@@ -519,6 +527,8 @@ static oc_bind *bind_for(oc *c, const char *server)
         mcp__free(c->alloc, b);
         return NULL;
     }
+    b->secure = url_secure(mcp_str_from_cstr(server), NULL, true);
+    b->local = url_local(server);
     b->next = c->binds;
     c->binds = b;
     return b;
@@ -717,18 +727,9 @@ static size_t add_scopes(mcp__buf *b, mcp_str add, bool *ok)
     return n;
 }
 
-/* An https URL, or http to a loopback host (RFC 8252 §8.3); no fragment. */
-static bool url_secure(mcp_str s, oc_url *u)
+/* localhost, [::1] or 127.x.y.z. */
+static bool host_loopback(mcp_str h)
 {
-    oc_url tmp;
-    u = u != NULL ? u : &tmp;
-    if (!url_parse(s, u) || u->fragment) {
-        return false;
-    }
-    if (ci_eq(u->scheme, MCP_STR("https"))) {
-        return true;
-    }
-    mcp_str h = u->host;
     if (ci_eq(h, MCP_STR("localhost")) || mcp_str_eq(h, MCP_STR("[::1]"))) {
         return true;
     }
@@ -741,6 +742,34 @@ static bool url_secure(mcp_str s, oc_url *u)
         }
     }
     return true;
+}
+
+/*
+ * An https URL, or with @p loopback_http http to a loopback host (RFC 8252
+ * §8.3); no fragment. URLs that a server's challenge or metadata names get
+ * the loopback exception only when that server is itself on loopback, so a
+ * remote server cannot aim the client at plain-http services on this machine.
+ */
+static bool url_secure(mcp_str s, oc_url *u, bool loopback_http)
+{
+    oc_url tmp;
+    u = u != NULL ? u : &tmp;
+    if (!url_parse(s, u) || u->fragment) {
+        return false;
+    }
+    return ci_eq(u->scheme, MCP_STR("https")) || (loopback_http && host_loopback(u->host));
+}
+
+bool mcp__oauth_url_secure(const char *url)
+{
+    return url != NULL && url_secure(mcp_str_from_cstr(url), NULL, true);
+}
+
+/* A URL on a loopback host, whatever its scheme. */
+static bool url_local(const char *s)
+{
+    oc_url u;
+    return s != NULL && url_parse(mcp_str_from_cstr(s), &u) && host_loopback(u.host);
 }
 
 /* ---- HTTP ----------------------------------------------------------------------------- */
@@ -936,7 +965,7 @@ static mcp_status take_prm(oc *c, oc_bind *b, const char *url, const mcp_json *r
         issuer = (mcp_str){NULL, 0};
     }
     oc_url iu;
-    if (issuer.len == 0 || !url_secure(issuer, &iu) || iu.has_query) {
+    if (issuer.len == 0 || !url_secure(issuer, &iu, b->local) || iu.has_query) {
         say(c, "%s: no usable authorization server", url);
         return MCP_ERR_UNAUTHORIZED;
     }
@@ -972,8 +1001,8 @@ static mcp_status take_prm(oc *c, oc_bind *b, const char *url, const mcp_json *r
 static mcp_status discover_prm(oc *c, oc_bind *b, mcp_str hint)
 {
     oc_url s;
-    if (!url_parse(mcp_str_from_cstr(b->server), &s)) {
-        say(c, "%s: not a URL", b->server);
+    if (!url_secure(mcp_str_from_cstr(b->server), &s, true)) {
+        say(c, "%s: not an https URL (http only on loopback): no token is sent there", b->server);
         return MCP_ERR_UNAUTHORIZED;
     }
     mcp__buf urls[3];
@@ -983,7 +1012,7 @@ static mcp_status discover_prm(oc *c, oc_bind *b, mcp_str hint)
         mcp__buf_init(&urls[i], c->alloc, 0);
     }
     if (hint.len != 0) {
-        if (url_secure(hint, NULL)) {
+        if (url_secure(hint, NULL, b->local)) {
             ok = cat(&urls[n++], hint);
         } else {
             say(c, "ignoring resource_metadata %.*s: not an https URL", (int)hint.len, hint.ptr);
@@ -1033,7 +1062,7 @@ static mcp_status take_as(oc *c, oc_bind *b, const char *url, const mcp_json *ro
     mcp_str az = jstr(root, "authorization_endpoint");
     mcp_str tk = jstr(root, "token_endpoint");
     mcp_str rg = jstr(root, "registration_endpoint");
-    if (!url_secure(az, NULL) || !url_secure(tk, NULL)) {
+    if (!url_secure(az, NULL, b->local) || !url_secure(tk, NULL, b->local)) {
         say(c, "%s: no usable authorization or token endpoint", url);
         return MCP_ERR_UNAUTHORIZED;
     }
@@ -1055,13 +1084,13 @@ static mcp_status take_as(oc *c, oc_bind *b, const char *url, const mcp_json *ro
     as.issuer = dup_str(c, issuer);
     as.authorize = dup_str(c, az);
     as.token = dup_str(c, tk);
-    as.register_ep = url_secure(rg, NULL) ? dup_str(c, rg) : NULL;
+    as.register_ep = url_secure(rg, NULL, b->local) ? dup_str(c, rg) : NULL;
     as.scopes = jlist(c, root, "scopes_supported", &ok);
     as.methods = jlist(c, root, "token_endpoint_auth_methods_supported", &ok);
     as.iss_supported = jtrue(root, "authorization_response_iss_parameter_supported");
     as.cimd_supported = jtrue(root, "client_id_metadata_document_supported");
     if (!ok || as.issuer == NULL || as.authorize == NULL || as.token == NULL ||
-        (rg.len != 0 && url_secure(rg, NULL) && as.register_ep == NULL)) {
+        (rg.len != 0 && url_secure(rg, NULL, b->local) && as.register_ep == NULL)) {
         as_clear(c, &as);
         return MCP_ERR_NO_MEMORY;
     }
@@ -1319,7 +1348,7 @@ static int64_t expiry(const mcp_json *root)
  * keeps the token. MCP_ERR_UNAUTHORIZED: refused (an RFC 6749 §5.2 error
  * response, or no usable token); MCP_ERR_IO: no answer, or an unusable one.
  */
-static mcp_status token_request(oc *c, oc_bind *b, const oc_reg *r, mcp__buf *form)
+static mcp_status token_request(oc *c, oc_bind *b, const oc_reg *r, mcp__buf *form, bool new_grant)
 {
     const char *method = token_auth(r, &b->as);
     if (method == NULL) {
@@ -1393,7 +1422,9 @@ static mcp_status token_request(oc *c, oc_bind *b, const oc_reg *r, mcp__buf *fo
     drop(c, &b->token);
     b->token = t;
     b->expires = expires;
-    if (rt != NULL) {
+    if (rt != NULL || new_grant) {
+        /* A refresh response without one keeps the old (not rotated, RFC 6749 §6); a new
+         * grant without one must not leave the previous grant's behind. */
         drop(c, &b->refresh);
         b->refresh = rt;
     }
@@ -1423,7 +1454,7 @@ static mcp_status refresh(oc *c, oc_bind *b)
     st = param(&form, "grant_type", MCP_STR("refresh_token")) &&
                  param(&form, "refresh_token", mcp_str_from_cstr(b->refresh)) &&
                  param(&form, "resource", mcp_str_from_cstr(b->resource))
-             ? token_request(c, b, r, &form)
+             ? token_request(c, b, r, &form, false)
              : MCP_ERR_NO_MEMORY;
     mcp__buf_dispose(&form);
     if (st == MCP_OK) {
@@ -1588,10 +1619,11 @@ static mcp_status code_flow(oc *c, oc_bind *b, mcp_str scope)
                      param(&form, "redirect_uri", mcp_str_from_cstr(c->redirect_uri)) &&
                      param(&form, "code_verifier", mcp_str_from_cstr(verifier)) &&
                      param(&form, "resource", mcp_str_from_cstr(b->resource))
-                 ? token_request(c, b, r, &form)
+                 ? token_request(c, b, r, &form, true)
                  : MCP_ERR_NO_MEMORY;
     }
     if (st == MCP_OK) {
+        b->asked = b->gen;
         char *s = scope.len != 0 ? dup_str(c, scope) : NULL;
         drop(c, &b->scope);
         b->scope = s; /* best effort: without it, a step-up asks for less */
@@ -1684,12 +1716,26 @@ static mcp_status outcome(mcp_status st)
 const char *mcp__oauth_token(mcp_oauth_client *c, const char *server_url, uint64_t *gen)
 {
     oc_bind *b = c != NULL && server_url != NULL ? find_bind(c, server_url) : NULL;
+    if (b != NULL && !b->secure) {
+        b = NULL; /* never over cleartext (RFC 6750 §5.3) */
+    }
     *gen = b != NULL && b->token != NULL ? b->gen : 0;
     return b != NULL ? b->token : NULL;
 }
 
-mcp_status mcp__oauth_challenge(mcp_oauth_client *c, const char *server_url, int http_status,
-                                mcp_str challenge, uint64_t gen, unsigned attempt)
+static void free_client(oc *c);
+
+/* Ends a flow; a client destroyed from one of its callbacks is freed here. */
+static mcp_status leave(oc *c, mcp_status st)
+{
+    if (--c->busy == 0 && c->doomed) {
+        free_client(c);
+    }
+    return st;
+}
+
+static mcp_status challenge(oc *c, const char *server_url, int http_status, mcp_str header,
+                            uint64_t gen, unsigned attempt)
 {
     oc_bind *b = bind_for(c, server_url);
     if (b == NULL) {
@@ -1698,23 +1744,39 @@ mcp_status mcp__oauth_challenge(mcp_oauth_client *c, const char *server_url, int
     if (b->token != NULL && b->gen != gen) {
         return MCP_OK; /* a newer token arrived meanwhile: try it first */
     }
+    if (attempt > 0 && b->asked != 0 && b->asked == gen) {
+        /* The user just authorized this request, and the server refused the token. */
+        say(c, "%s refused the token just authorized (HTTP %d): not asking again", b->server,
+            http_status);
+        return MCP_ERR_UNAUTHORIZED;
+    }
     mcp__bearer_challenge ch;
-    mcp__oauth_parse_challenge(challenge, &ch);
+    mcp__oauth_parse_challenge(header, &ch);
     if (http_status == 403) {
         return outcome(step_up(c, b, &ch));
     }
     if (attempt == 0 && b->refresh != NULL && b->issuer != NULL && b->resource != NULL) {
         mcp_status st = refresh(c, b);
-        if (st == MCP_OK || st == MCP_ERR_NO_MEMORY) {
-            return st;
+        if (st != MCP_ERR_UNAUTHORIZED) {
+            return outcome(st); /* refused tokens only: an unreachable server is no reason to ask */
         }
     }
     return outcome(full_flow(c, b, &ch));
 }
 
+mcp_status mcp__oauth_challenge(mcp_oauth_client *c, const char *server_url, int http_status,
+                                mcp_str header, uint64_t gen, unsigned attempt)
+{
+    if (c->busy != 0) {
+        return MCP_ERR_UNAUTHORIZED; /* a transport polled from one of this client's callbacks */
+    }
+    c->busy++;
+    return leave(c, challenge(c, server_url, http_status, header, gen, attempt));
+}
+
 mcp_status mcp_oauth_client_authorize(mcp_oauth_client *c, const char *server_url)
 {
-    if (c == NULL || server_url == NULL) {
+    if (c == NULL || server_url == NULL || c->busy != 0) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     oc_bind *b = bind_for(c, server_url);
@@ -1722,7 +1784,8 @@ mcp_status mcp_oauth_client_authorize(mcp_oauth_client *c, const char *server_ur
         return MCP_ERR_NO_MEMORY;
     }
     mcp__bearer_challenge none = {0};
-    return outcome(full_flow(c, b, &none));
+    c->busy++;
+    return leave(c, outcome(full_flow(c, b, &none)));
 }
 
 /* ---- Restoring saved state ---------------------------------------------------------------- */
@@ -1734,7 +1797,8 @@ static bool opt_token_valid(const char *t)
 
 mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *c, const mcp_oauth_tokens *t)
 {
-    if (c == NULL || t == NULL || t->server_url == NULL || t->server_url[0] == '\0') {
+    if (c == NULL || c->busy != 0 || t == NULL || t->server_url == NULL ||
+        t->server_url[0] == '\0') {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     if (t->access_token == NULL && t->refresh_token == NULL) {
@@ -1751,7 +1815,8 @@ mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *c, const mcp_oauth_toke
     if (t->resource == NULL || t->issuer == NULL ||
         !mcp__oauth_resource_covers(mcp_str_from_cstr(t->resource),
                                     mcp_str_from_cstr(t->server_url)) ||
-        !url_secure(mcp_str_from_cstr(t->issuer), &iu) || iu.has_query ||
+        !url_secure(mcp_str_from_cstr(t->server_url), NULL, true) ||
+        !url_secure(mcp_str_from_cstr(t->issuer), &iu, url_local(t->server_url)) || iu.has_query ||
         (t->scope != NULL && !scopes_valid(mcp_str_from_cstr(t->scope))) ||
         !opt_token_valid(t->access_token) || !opt_token_valid(t->refresh_token)) {
         return MCP_ERR_INVALID_ARGUMENT;
@@ -1791,7 +1856,7 @@ mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *c, const mcp_oauth_toke
 
 mcp_status mcp_oauth_client_set_registration(mcp_oauth_client *c, const mcp_oauth_credentials *r)
 {
-    if (c == NULL || r == NULL || !credentials_valid(r)) {
+    if (c == NULL || c->busy != 0 || r == NULL || !credentials_valid(r)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     oc_reg *added = NULL;
@@ -1817,11 +1882,8 @@ mcp_status mcp_oauth_client_set_registration(mcp_oauth_client *c, const mcp_oaut
 
 /* ---- Lifecycle ------------------------------------------------------------------------------ */
 
-void mcp_oauth_client_destroy(mcp_oauth_client *c)
+static void free_client(oc *c)
 {
-    if (c == NULL) {
-        return;
-    }
     while (c->regs != NULL) {
         oc_reg *r = c->regs;
         c->regs = r->next;
@@ -1840,25 +1902,41 @@ void mcp_oauth_client_destroy(mcp_oauth_client *c)
     mcp__free(base, c);
 }
 
+void mcp_oauth_client_destroy(mcp_oauth_client *c)
+{
+    if (c == NULL) {
+        return;
+    }
+    if (c->busy != 0) {
+        c->doomed = true; /* from a callback: the flow frees it on its way out */
+        return;
+    }
+    free_client(c);
+}
+
 mcp_status mcp_oauth_client_create(const mcp_oauth_client_options *options, mcp_oauth_client **out)
 {
     if (out == NULL) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     *out = NULL;
-    if (!MCP__OPTS_VALID(options, mcp_oauth_client_options) || options->redirect_uri == NULL ||
-        options->authorize == NULL ||
-        (options->credential_count != 0 && options->credentials == NULL)) {
+    if (!MCP__OPTS_VALID(options, mcp_oauth_client_options)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
-    if (strchr(options->redirect_uri, '#') != NULL || strchr(options->redirect_uri, ':') == NULL ||
-        (options->client_metadata_url != NULL &&
-         !url_secure(mcp_str_from_cstr(options->client_metadata_url), NULL))) {
+    /* Only the struct_size bytes the caller has are read; later fields keep their defaults. */
+    mcp_oauth_client_options o = MCP_OAUTH_CLIENT_OPTIONS_INIT;
+    memcpy(&o, options, options->struct_size);
+    if (o.redirect_uri == NULL || o.authorize == NULL ||
+        (o.credential_count != 0 && o.credentials == NULL)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
-    for (size_t i = 0; i < options->credential_count; i++) {
-        const mcp_oauth_credentials *k = &options->credentials[i];
-        if (!credentials_valid(k)) {
+    if (strchr(o.redirect_uri, '#') != NULL || strchr(o.redirect_uri, ':') == NULL ||
+        (o.client_metadata_url != NULL &&
+         !url_secure(mcp_str_from_cstr(o.client_metadata_url), NULL, true))) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    for (size_t i = 0; i < o.credential_count; i++) {
+        if (!credentials_valid(&o.credentials[i])) {
             return MCP_ERR_INVALID_ARGUMENT;
         }
     }
@@ -1870,23 +1948,20 @@ mcp_status mcp_oauth_client_create(const mcp_oauth_client_options *options, mcp_
     c->base = base;
     c->wipe = (mcp_allocator){w_alloc, w_realloc, w_free, NULL};
     c->alloc = &c->wipe;
-    mcp_oauth_client_options defaults = MCP_OAUTH_CLIENT_OPTIONS_INIT;
-    c->o = defaults;
-    memcpy(&c->o, options, options->struct_size);
+    c->o = o;
     c->o.credentials = NULL;
     c->o.credential_count = 0;
-    c->redirect_uri = dup_c(c, options->redirect_uri);
-    c->client_metadata_url = dup_c(c, options->client_metadata_url);
-    c->client_name = dup_c(c, options->client_name != NULL ? options->client_name : "libmcp");
-    c->ca_file = dup_c(c, options->ca_file);
-    mcp_status st =
-        c->redirect_uri != NULL && c->client_name != NULL &&
-                (options->client_metadata_url == NULL || c->client_metadata_url != NULL) &&
-                (options->ca_file == NULL || c->ca_file != NULL)
-            ? MCP_OK
-            : MCP_ERR_NO_MEMORY;
-    for (size_t i = options->credential_count; st == MCP_OK && i-- > 0;) {
-        const mcp_oauth_credentials *k = &options->credentials[i];
+    c->redirect_uri = dup_c(c, o.redirect_uri);
+    c->client_metadata_url = dup_c(c, o.client_metadata_url);
+    c->client_name = dup_c(c, o.client_name != NULL ? o.client_name : "libmcp");
+    c->ca_file = dup_c(c, o.ca_file);
+    mcp_status st = c->redirect_uri != NULL && c->client_name != NULL &&
+                            (o.client_metadata_url == NULL || c->client_metadata_url != NULL) &&
+                            (o.ca_file == NULL || c->ca_file != NULL)
+                        ? MCP_OK
+                        : MCP_ERR_NO_MEMORY;
+    for (size_t i = o.credential_count; st == MCP_OK && i-- > 0;) {
+        const mcp_oauth_credentials *k = &o.credentials[i];
         oc_reg *r = NULL;
         st = add_reg(c, k->issuer, mcp_str_from_cstr(k->client_id),
                      k->client_secret != NULL ? mcp_str_from_cstr(k->client_secret)
