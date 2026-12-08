@@ -253,6 +253,9 @@ UTEST(oauth_loopback, options_are_validated)
     mcp_oauth_loopback_options o = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
     o.struct_size = 0;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_loopback_create(&o, &lb));
+    o.struct_size = (uint32_t)(sizeof o + 8); /* from a newer libmcp */
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_loopback_create(&o, &lb));
+    EXPECT_TRUE(lb == NULL);
 
     /* The defaults: a port the system chose, "/callback". */
     ASSERT_EQ(MCP_OK, mcp_oauth_loopback_create(NULL, &lb));

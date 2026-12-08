@@ -11,7 +11,9 @@
  * - A `const mcp_allocator *` argument may be NULL, meaning mcp_allocator_default().
  * - Destroy and free functions accept NULL and do nothing.
  * - Option structs start with `uint32_t struct_size` and are initialised with the
- *   matching `*_INIT` macro, so fields can be added without breaking the ABI.
+ *   matching `*_INIT` macro, so fields can be added without breaking the ABI. The
+ *   library reads only `struct_size` bytes, filling defaults for later fields, and
+ *   refuses a struct larger than it knows with ::MCP_ERR_UNSUPPORTED.
  */
 #ifndef MCP_CORE_H
 #define MCP_CORE_H

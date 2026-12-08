@@ -694,7 +694,7 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
     }
     *out = NULL;
     if (srv == NULL || (options != NULL && !MCP__OPTS_VALID(options, mcp_http_server_options))) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(options, mcp_http_server_options);
     }
     mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
     if (options != NULL) {

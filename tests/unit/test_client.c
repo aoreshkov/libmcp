@@ -5,6 +5,8 @@
  * x-mcp-header filtering); the in-memory transport runs the client against
  * the server engine end to end.
  */
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -637,6 +639,69 @@ static void on_warning(void *user, mcp_str message)
 {
     (void)user;
     snprintf(g_warning, sizeof g_warning, "%.*s", (int)message.len, message.ptr);
+}
+
+/* A heap copy of the first `n` bytes of *src with struct_size set to `n`, as a
+ * caller built against an older header passes it: under ASan, any read past
+ * `n` fails the test. */
+static void *short_copy(const void *src, size_t n)
+{
+    void *p = malloc(n);
+    if (p != NULL) {
+        memcpy(p, src, n);
+        uint32_t size = (uint32_t)n;
+        memcpy(p, &size, sizeof size);
+    }
+    return p;
+}
+
+UTEST(client, reads_only_the_callers_struct_size)
+{
+    script s;
+    memset(&s, 0, sizeof s);
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.send = s_send;
+    tr.destroy = s_destroy;
+    tr.ctx = &s;
+    mcp_client_options full = MCP_CLIENT_OPTIONS_INIT;
+    full.info.name = MCP_STR("c");
+    full.info.version = MCP_STR("1");
+    mcp_client_options *o = short_copy(&full, offsetof(mcp_client_options, omit_client_info));
+    ASSERT_TRUE(o != NULL);
+    mcp_client *c = NULL;
+    EXPECT_EQ(MCP_OK, mcp_client_create(o, &tr, &c));
+    free(o);
+    mcp_client_destroy(c);
+    EXPECT_TRUE(s.destroyed);
+
+    s.destroyed = false;
+    o = short_copy(&full, sizeof(uint32_t)); /* no info: refused without reading on */
+    ASSERT_TRUE(o != NULL);
+    c = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_create(o, &tr, &c));
+    free(o);
+    EXPECT_TRUE(c == NULL);
+    EXPECT_TRUE(s.destroyed);
+
+    /* Structs from a newer libmcp are refused as such; the transport is still consumed. */
+    s.destroyed = false;
+    full.struct_size = (uint32_t)(sizeof full + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_create(&full, &tr, &c));
+    EXPECT_TRUE(s.destroyed);
+    full.struct_size = (uint32_t)sizeof full;
+    s.destroyed = false;
+    tr.struct_size = (uint32_t)(sizeof tr + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_create(&full, &tr, &c));
+    EXPECT_TRUE(s.destroyed);
+    tr.struct_size = (uint32_t)sizeof tr;
+    ASSERT_EQ(MCP_OK, mcp_client_create(&full, &tr, &c));
+    mcp_client_request_options ro = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    ro.struct_size = (uint32_t)(sizeof ro + 8);
+    mcp_client_request *rq = NULL;
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_list_tools(c, MCP_STR(""), &ro, &rq));
+    EXPECT_TRUE(rq == NULL);
+    mcp_client_destroy(c);
+    script_free(&s);
 }
 
 UTEST(client, invalid_tool_headers_are_excluded)

@@ -1109,7 +1109,7 @@ mcp_status mcp_stdio_client_transport_create(const mcp_stdio_client_options *opt
                                              mcp_client_transport *out)
 {
     if (out == NULL || !MCP__OPTS_VALID(options, mcp_stdio_client_options)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(options, mcp_stdio_client_options);
     }
     mcp_stdio_client_options o = MCP_STDIO_CLIENT_OPTIONS_INIT;
     memcpy(&o, options, options->struct_size);

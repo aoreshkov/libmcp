@@ -1469,15 +1469,17 @@ static mcp_status handle_request(exchange *ex, mcp_json_doc **doc, const mcp__rp
 mcp_status mcp_server_dispatch(mcp_server *srv, const mcp_inbound *in, const mcp_sink *sink)
 {
     if (srv == NULL || mcp__atomic_load(&srv->started) == 0 || !MCP__OPTS_VALID(in, mcp_inbound) ||
-        sink == NULL || sink->send == NULL || (in->message.ptr == NULL && in->message.len != 0) ||
-        (in->principal.ptr == NULL && in->principal.len != 0) ||
-        (in->headers == NULL && in->header_count != 0)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        sink == NULL || sink->send == NULL) {
+        return MCP__OPTS_ERROR(in, mcp_inbound);
     }
-    mcp_inbound full = MCP_INBOUND_INIT; /* fields past a smaller struct_size read as zero */
+    /* Only the struct_size bytes the caller has are read; later fields read as zero. */
+    mcp_inbound full = MCP_INBOUND_INIT;
     memcpy(&full, in, in->struct_size);
     in = &full;
-    if (in->scopes.ptr == NULL && in->scopes.len != 0) {
+    if ((in->message.ptr == NULL && in->message.len != 0) ||
+        (in->principal.ptr == NULL && in->principal.len != 0) ||
+        (in->headers == NULL && in->header_count != 0) ||
+        (in->scopes.ptr == NULL && in->scopes.len != 0)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     exchange ex = {srv, NULL, sink, NULL, NULL, false, false};

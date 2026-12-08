@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Server engine tests through an in-memory sink (no transport). */
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "mcp/server.h"
@@ -205,6 +208,73 @@ static mcp_status add_tool(mcp_server *srv, const char *name, mcp_handler_fn fn,
     ",\"name\":\"" name "\"" extra "}}"
 
 /* ---- Tests ------------------------------------------------------------------------ */
+
+/* A heap copy of the first `n` bytes of *src with struct_size set to `n`, as a
+ * caller built against an older header passes it: under ASan, any read past
+ * `n` fails the test. */
+static void *short_copy(const void *src, size_t n)
+{
+    void *p = malloc(n);
+    if (p != NULL) {
+        memcpy(p, src, n);
+        uint32_t size = (uint32_t)n;
+        memcpy(p, &size, sizeof size);
+    }
+    return p;
+}
+
+UTEST(server, reads_only_the_callers_struct_size)
+{
+    mcp_server_options full = MCP_SERVER_OPTIONS_INIT;
+    full.info.name = MCP_STR("t");
+    full.info.version = MCP_STR("1");
+    mcp_server_options *o = short_copy(&full, offsetof(mcp_server_options, instructions));
+    ASSERT_TRUE(o != NULL);
+    mcp_server *srv = NULL;
+    ASSERT_EQ(MCP_OK, mcp_server_create(o, &srv));
+    free(o);
+    o = short_copy(&full, sizeof(uint32_t)); /* no info: refused without reading on */
+    ASSERT_TRUE(o != NULL);
+    mcp_server *bad = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_server_create(o, &bad));
+    free(o);
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+
+    mcp_inbound in_full = MCP_INBOUND_INIT;
+    in_full.message = MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\","
+                              "\"params\":{" META "}}");
+    mcp_inbound *in = short_copy(&in_full, offsetof(mcp_inbound, principal));
+    ASSERT_TRUE(in != NULL);
+    capture c = {0};
+    mcp_sink sink = {cap_send, cap_done, &c};
+    EXPECT_EQ(MCP_OK, mcp_server_dispatch(srv, in, &sink));
+    free(in);
+    EXPECT_TRUE(strstr(cap_last(&c), "\"result\"") != NULL);
+
+    /* Structs from a newer libmcp are refused as such. */
+    in_full.struct_size = (uint32_t)(sizeof in_full + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_server_dispatch(srv, &in_full, &sink));
+    cap_reset(&c);
+    mcp_server_destroy(srv);
+    full.struct_size = (uint32_t)(sizeof full + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_server_create(&full, &srv));
+    EXPECT_TRUE(srv == NULL);
+    srv = new_server(NULL);
+    ASSERT_TRUE(srv != NULL);
+    mcp_tool_def t = MCP_TOOL_DEF_INIT;
+    t.struct_size = (uint32_t)(sizeof t + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_server_add_tool(srv, &t));
+    mcp_resource_def r = MCP_RESOURCE_DEF_INIT;
+    r.struct_size = (uint32_t)(sizeof r + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_server_add_resource(srv, &r));
+    mcp_resource_template_def rt = MCP_RESOURCE_TEMPLATE_DEF_INIT;
+    rt.struct_size = (uint32_t)(sizeof rt + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_server_add_resource_template(srv, &rt));
+    mcp_prompt_def p = MCP_PROMPT_DEF_INIT;
+    p.struct_size = (uint32_t)(sizeof p + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_server_add_prompt(srv, &p));
+    mcp_server_destroy(srv);
+}
 
 UTEST(server, lifecycle_and_registration_errors)
 {

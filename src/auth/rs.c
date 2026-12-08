@@ -283,7 +283,7 @@ mcp_status mcp__auth_rs_create(const mcp_allocator *alloc, const mcp_auth_resour
 {
     *out = NULL;
     if (!MCP__OPTS_VALID(opts, mcp_auth_resource_options)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(opts, mcp_auth_resource_options);
     }
     mcp_auth_resource_options o = MCP_AUTH_RESOURCE_OPTIONS_INIT;
     memcpy(&o, opts, opts->struct_size);

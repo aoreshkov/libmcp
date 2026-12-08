@@ -551,11 +551,8 @@ static mcp_status check_srv(const mcp_server *srv)
 /* Server lifecycle                                                          */
 /* ------------------------------------------------------------------------- */
 
-static mcp_status copy_options(mcp_server *srv, const mcp_server_options *in)
+static mcp_status copy_options(mcp_server *srv, mcp_server_options o)
 {
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    memcpy(&o, in, in->struct_size);
-    o.struct_size = (uint32_t)sizeof o;
     if (!required_ok(o.info.name) || !required_ok(o.info.version) || !text_ok(o.info.title) ||
         !text_ok(o.info.website_url) || !text_ok(o.instructions) ||
         (o.versions == NULL && o.version_count != 0) ||
@@ -683,9 +680,13 @@ mcp_status mcp_server_create(const mcp_server_options *options, mcp_server **out
     }
     *out = NULL;
     if (!MCP__OPTS_VALID(options, mcp_server_options)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(options, mcp_server_options);
     }
-    const mcp_allocator *alloc = mcp__alloc_or_default(options->allocator);
+    /* Only the struct_size bytes the caller has are read; later fields keep their defaults. */
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    memcpy(&o, options, options->struct_size);
+    o.struct_size = (uint32_t)sizeof o;
+    const mcp_allocator *alloc = mcp__alloc_or_default(o.allocator);
     mcp_server *srv = mcp__calloc(alloc, 1, sizeof *srv);
     if (srv == NULL) {
         return MCP_ERR_NO_MEMORY;
@@ -697,7 +698,7 @@ mcp_status mcp_server_create(const mcp_server_options *options, mcp_server **out
         st = mcp_arena_create(alloc, 0, 0, &srv->arena);
     }
     if (st == MCP_OK) {
-        st = copy_options(srv, options);
+        st = copy_options(srv, o);
     }
     if (st == MCP_OK) {
         st = copy_keys(srv);
@@ -841,7 +842,7 @@ mcp_status mcp_server_add_tool(mcp_server *srv, const mcp_tool_def *def)
 {
     MCP__TRY(check_srv(srv));
     if (!MCP__OPTS_VALID(def, mcp_tool_def)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(def, mcp_tool_def);
     }
     mcp_tool_def d;
     memset(&d, 0, sizeof d);
@@ -899,7 +900,7 @@ mcp_status mcp_server_add_resource(mcp_server *srv, const mcp_resource_def *def)
 {
     MCP__TRY(check_srv(srv));
     if (!MCP__OPTS_VALID(def, mcp_resource_def)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(def, mcp_resource_def);
     }
     mcp_resource_def d;
     memset(&d, 0, sizeof d);
@@ -932,7 +933,7 @@ mcp_status mcp_server_add_resource_template(mcp_server *srv, const mcp_resource_
 {
     MCP__TRY(check_srv(srv));
     if (!MCP__OPTS_VALID(def, mcp_resource_template_def)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(def, mcp_resource_template_def);
     }
     mcp_resource_template_def d;
     memset(&d, 0, sizeof d);
@@ -1006,7 +1007,7 @@ mcp_status mcp_server_add_prompt(mcp_server *srv, const mcp_prompt_def *def)
 {
     MCP__TRY(check_srv(srv));
     if (!MCP__OPTS_VALID(def, mcp_prompt_def)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(def, mcp_prompt_def);
     }
     mcp_prompt_def d;
     memset(&d, 0, sizeof d);

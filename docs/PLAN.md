@@ -616,7 +616,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
        - Loopback helper: new connections replace silent ones when every slot is busy, and a request followed at once by a FIN is parsed.
        - The `xdg-open` lookup happens before spawning.
        - Wake pair: no double close on failure, and on Windows the accepted peer is checked.
-       - Options structs are read only up to `struct_size`.
+       - Every entry point reads only `struct_size` bytes of a public struct. A struct newer than the library gets `MCP_ERR_UNSUPPORTED`, as `docs/VERSIONING.md` promises; before, all but the JSON limits returned `MCP_ERR_INVALID_ARGUMENT`.
      - Tests added for each fix. All presets, clang-tidy and clang-format are clean. Conformance against ASan: server 80/80, client 50/50 scenario runs.
      - The findings report stays private.
    - Brief for the independent reviewer: `docs/AUTH-REVIEW.md` (scope, design, threat model, questions, known limits, how to build and test).

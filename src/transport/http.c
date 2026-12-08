@@ -120,7 +120,7 @@ mcp_status mcp_http_endpoint_create(mcp_server *srv, const mcp_http_options *opt
     }
     *out = NULL;
     if (srv == NULL || (options != NULL && !MCP__OPTS_VALID(options, mcp_http_options))) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(options, mcp_http_options);
     }
     mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
     if (options != NULL) {
@@ -912,8 +912,14 @@ mcp_status mcp_http_handle(mcp_http_endpoint *ep, const mcp_http_request *req,
         *out = NULL;
     }
     if (ep == NULL || out == NULL || !MCP__OPTS_VALID(req, mcp_http_request) || res == NULL ||
-        res->start == NULL || res->write == NULL || res->end == NULL ||
-        (req->headers == NULL && req->header_count != 0) ||
+        res->start == NULL || res->write == NULL || res->end == NULL) {
+        return MCP__OPTS_ERROR(req, mcp_http_request);
+    }
+    /* Only the struct_size bytes the caller has are read; later fields read as empty. */
+    mcp_http_request full = MCP_HTTP_REQUEST_INIT;
+    memcpy(&full, req, req->struct_size);
+    req = &full;
+    if ((req->headers == NULL && req->header_count != 0) ||
         (req->body.ptr == NULL && req->body.len != 0) ||
         (req->principal.ptr == NULL && req->principal.len != 0)) {
         return MCP_ERR_INVALID_ARGUMENT;
@@ -1183,8 +1189,11 @@ mcp_status mcp_http_endpoint_metadata(mcp_http_endpoint *ep, const mcp_http_requ
 {
     if (ep == NULL || !MCP__OPTS_VALID(req, mcp_http_request) || res == NULL ||
         res->start == NULL || res->write == NULL || res->end == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(req, mcp_http_request);
     }
+    mcp_http_request full = MCP_HTTP_REQUEST_INIT; /* read only struct_size bytes */
+    memcpy(&full, req, req->struct_size);
+    req = &full;
     if (ep->auth == NULL) {
         respond_simple(res, 404, NULL, NULL, 0);
         return MCP_OK;

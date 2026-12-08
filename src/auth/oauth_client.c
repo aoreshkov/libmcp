@@ -1921,7 +1921,7 @@ mcp_status mcp_oauth_client_create(const mcp_oauth_client_options *options, mcp_
     }
     *out = NULL;
     if (!MCP__OPTS_VALID(options, mcp_oauth_client_options)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(options, mcp_oauth_client_options);
     }
     /* Only the struct_size bytes the caller has are read; later fields keep their defaults. */
     mcp_oauth_client_options o = MCP_OAUTH_CLIENT_OPTIONS_INIT;

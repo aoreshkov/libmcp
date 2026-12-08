@@ -227,7 +227,7 @@ static void reject_oversized(stdio_state *s)
 mcp_status mcp_stdio_serve(mcp_server *srv, const mcp_stdio_options *options)
 {
     if (srv == NULL || (options != NULL && !MCP__OPTS_VALID(options, mcp_stdio_options))) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(options, mcp_stdio_options);
     }
     stdio_state s;
     memset(&s, 0, sizeof s);

@@ -11,6 +11,8 @@
 #  include <ws2tcpip.h>
 #endif
 
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -207,6 +209,66 @@ static int handle(mcp_http_endpoint *ep, req_builder *b, resp *r)
 }
 
 /* ---- Adapter ---------------------------------------------------------------- */
+
+/* A heap copy of the first `n` bytes of *src with struct_size set to `n`, as a
+ * caller built against an older header passes it: under ASan, any read past
+ * `n` fails the test. */
+static void *short_copy(const void *src, size_t n)
+{
+    void *p = malloc(n);
+    if (p != NULL) {
+        memcpy(p, src, n);
+        uint32_t size = (uint32_t)n;
+        memcpy(p, &size, sizeof size);
+    }
+    return p;
+}
+
+UTEST(http_adapter, reads_only_the_callers_struct_size)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_endpoint *ep = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, NULL, &ep));
+    req_builder b;
+    rb_mcp(&b, TOOL_CALL("1", "text"), "tools/call", "text");
+    mcp_http_request *req = short_copy(&b.req, offsetof(mcp_http_request, principal));
+    ASSERT_TRUE(req != NULL);
+    resp r;
+    resp_init(&r);
+    mcp_http_responder res = {r_start, r_write, r_end, &r};
+    mcp_http_exchange *x = NULL;
+    mcp_status st = mcp_http_handle(ep, req, &res, &x);
+    EXPECT_TRUE(st == MCP_OK || st == MCP_PENDING);
+    if (st == MCP_PENDING) {
+        mcp_http_exchange_close(x);
+    }
+    EXPECT_EQ(200, r.status);
+    free(req);
+
+    /* Structs from a newer libmcp are refused as such. */
+    b.req.struct_size = (uint32_t)(sizeof b.req + 8);
+    resp_init(&r);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_http_handle(ep, &b.req, &res, &x));
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_http_endpoint_metadata(ep, &b.req, &res));
+    EXPECT_EQ(0, r.status);
+    mcp_http_endpoint_destroy(ep);
+    mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
+    o.struct_size = (uint32_t)(sizeof o + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_http_endpoint_create(srv, &o, &ep));
+    mcp_auth_resource_options a = MCP_AUTH_RESOURCE_OPTIONS_INIT;
+    a.struct_size = (uint32_t)(sizeof a + 8);
+    o.struct_size = (uint32_t)sizeof o;
+    o.auth = &a;
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_http_endpoint_create(srv, &o, &ep));
+    EXPECT_TRUE(ep == NULL);
+    mcp_http_server_options so = MCP_HTTP_SERVER_OPTIONS_INIT;
+    so.struct_size = (uint32_t)(sizeof so + 8);
+    mcp_http_server *hs = NULL;
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_http_server_create(srv, &so, &hs));
+    EXPECT_TRUE(hs == NULL);
+    mcp_server_destroy(srv);
+}
 
 UTEST(http_adapter, transport_rules)
 {
@@ -982,6 +1044,29 @@ static int call_with(mcp_http_endpoint *ep, const char *authz, const char *tool,
     }
     resp_init(r);
     return handle(ep, &b, r);
+}
+
+UTEST(http_auth, metadata_reads_only_the_callers_struct_size)
+{
+    mcp_server *srv = make_auth_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_auth_resource_options a = auth_options();
+    mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
+    o.auth = &a;
+    mcp_http_endpoint *ep = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &ep));
+    req_builder b;
+    rb_init(&b, "GET", "");
+    mcp_http_request *req = short_copy(&b.req, sizeof(uint32_t)); /* no method */
+    ASSERT_TRUE(req != NULL);
+    resp r;
+    resp_init(&r);
+    mcp_http_responder res = {r_start, r_write, r_end, &r};
+    EXPECT_EQ(MCP_OK, mcp_http_endpoint_metadata(ep, req, &res));
+    EXPECT_EQ(405, r.status);
+    free(req);
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
 }
 
 UTEST(http_auth, challenges_and_grants)

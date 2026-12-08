@@ -151,4 +151,10 @@ static inline void mcp__free(const mcp_allocator *a, void *ptr)
     ((p) != NULL && (p)->struct_size >= offsetof(type, struct_size) + sizeof(uint32_t) &&          \
      (p)->struct_size <= sizeof(type))
 
+/* The status for a struct MCP__OPTS_VALID refused: one larger than this build knows comes from a
+ * caller compiled against a newer libmcp. */
+#define MCP__OPTS_ERROR(p, type)                                                                   \
+    ((p) != NULL && (p)->struct_size > sizeof(type) ? MCP_ERR_UNSUPPORTED                          \
+                                                    : MCP_ERR_INVALID_ARGUMENT)
+
 #endif /* MCP_INTERNAL_H */

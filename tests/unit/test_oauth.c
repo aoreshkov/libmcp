@@ -602,6 +602,11 @@ UTEST(oauth, options_are_validated)
     mcp_oauth_client_options o = MCP_OAUTH_CLIENT_OPTIONS_INIT;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(NULL, &oc));
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc)); /* no redirect */
+    o.struct_size = (uint32_t)(sizeof o + 8); /* from a newer libmcp: refused as such */
+    o.redirect_uri = NULL;
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_client_create(&o, &oc));
+    EXPECT_TRUE(oc == NULL);
+    o.struct_size = (uint32_t)sizeof o;
     o.redirect_uri = "http://127.0.0.1:8765/callback";
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc)); /* no authorize */
     o.authorize = approve;

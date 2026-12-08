@@ -136,4 +136,16 @@ UTEST(stdio, io_errors)
     w.fail_write = true;
     ASSERT_EQ(MCP_ERR_IO, run(&w, 0));
     ASSERT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_stdio_serve(NULL, NULL));
+
+    /* A struct from a newer libmcp is refused as such. */
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.info.name = MCP_STR("stdio-test");
+    o.info.version = MCP_STR("1");
+    mcp_server *srv = NULL;
+    ASSERT_EQ(MCP_OK, mcp_server_create(&o, &srv));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    mcp_stdio_options so = MCP_STDIO_OPTIONS_INIT;
+    so.struct_size = (uint32_t)(sizeof so + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_stdio_serve(srv, &so));
+    mcp_server_destroy(srv);
 }

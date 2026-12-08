@@ -100,6 +100,16 @@ static mcp_str last_component(const char *path)
     return (mcp_str){path + start, n - start};
 }
 
+UTEST(stdio_client, newer_options_are_unsupported)
+{
+    static const char *const argv[] = {"server", NULL};
+    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    so.argv = argv;
+    so.struct_size = (uint32_t)(sizeof so + 8);
+    mcp_client_transport tr;
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_stdio_client_transport_create(&so, &tr));
+}
+
 UTEST(stdio_client, calls_rounds_progress_and_cancel)
 {
     static const char *const argv[] = {MCP_TEST_STDIO_PEER, NULL};

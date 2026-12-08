@@ -232,12 +232,24 @@ mcp_status mcp_client_create(const mcp_client_options *options,
     }
     bool tr_ok = MCP__OPTS_VALID(transport, mcp_client_transport) && transport->send != NULL;
     if (!tr_ok || out == NULL || !MCP__OPTS_VALID(options, mcp_client_options)) {
+        mcp_status st = MCP__OPTS_ERROR(transport, mcp_client_transport);
+        if (st == MCP_ERR_INVALID_ARGUMENT) {
+            st = MCP__OPTS_ERROR(options, mcp_client_options);
+        }
         if (transport != NULL && transport->destroy != NULL) {
             transport->destroy(transport->ctx);
         }
-        return MCP_ERR_INVALID_ARGUMENT;
+        return st;
     }
-    const mcp_allocator *alloc = mcp__alloc_or_default(options->allocator);
+    /* Only the struct_size bytes the caller has are read; later fields keep their defaults. */
+    mcp_client_options defaults = MCP_CLIENT_OPTIONS_INIT;
+    mcp_client_options o = defaults;
+    memcpy(&o, options, options->struct_size);
+    if (options->struct_size < offsetof(mcp_client_options, limits) + sizeof(mcp_json_limits)) {
+        o.limits = defaults.limits;
+    }
+    o.struct_size = (uint32_t)sizeof o;
+    const mcp_allocator *alloc = mcp__alloc_or_default(o.allocator);
     mcp_client *c = mcp__calloc(alloc, 1, sizeof *c);
     if (c == NULL) {
         if (transport->destroy != NULL) {
@@ -246,13 +258,7 @@ mcp_status mcp_client_create(const mcp_client_options *options,
         return MCP_ERR_NO_MEMORY;
     }
     c->alloc = alloc;
-    mcp_client_options defaults = MCP_CLIENT_OPTIONS_INIT;
-    c->o = defaults;
-    memcpy(&c->o, options, options->struct_size);
-    c->o.struct_size = (uint32_t)sizeof c->o;
-    if (options->struct_size < offsetof(mcp_client_options, limits) + sizeof(mcp_json_limits)) {
-        c->o.limits = defaults.limits;
-    }
+    c->o = o;
     memcpy(&c->tr, transport, transport->struct_size);
     c->tr.struct_size = (uint32_t)sizeof c->tr;
     c->http = (c->tr.flags & MCP_CLIENT_TRANSPORT_HTTP) != 0;
@@ -736,7 +742,7 @@ static mcp_status rq_create(mcp_client *c, mcp_str method, mcp_str params,
 {
     if (method.len == 0 || !mcp_utf8_valid(method) || (params.ptr == NULL && params.len != 0) ||
         (o != NULL && !MCP__OPTS_VALID(o, mcp_client_request_options))) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(o, mcp_client_request_options);
     }
     mcp_client_request *rq = mcp__calloc(c->alloc, 1, sizeof *rq);
     if (rq == NULL) {

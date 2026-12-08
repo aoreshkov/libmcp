@@ -384,6 +384,10 @@ UTEST(http_client, errors)
     mcp_client_transport tr;
     mcp_http_client_options o = MCP_HTTP_CLIENT_OPTIONS_INIT;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_client_transport_create(&o, &tr)); /* no URL */
+    o.url = "http://127.0.0.1:1/mcp";
+    o.struct_size = (uint32_t)(sizeof o + 8); /* from a newer libmcp */
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_http_client_transport_create(&o, &tr));
+    o.struct_size = (uint32_t)sizeof o;
     o.url = "ftp://127.0.0.1/mcp";
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_client_transport_create(&o, &tr));
     o.url = "http://127.0.0.1:1/mcp";

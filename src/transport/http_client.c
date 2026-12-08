@@ -958,7 +958,7 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
                                             mcp_client_transport *out)
 {
     if (out == NULL || !MCP__OPTS_VALID(options, mcp_http_client_options)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return MCP__OPTS_ERROR(options, mcp_http_client_options);
     }
     /* Only the struct_size bytes the caller has are read; later fields keep their defaults. */
     mcp_http_client_options o = MCP_HTTP_CLIENT_OPTIONS_INIT;
