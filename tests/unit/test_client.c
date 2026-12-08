@@ -132,6 +132,10 @@ static mcp_status g_input_status;
 static char g_last_input[512];
 static int g_inputs;
 static mcp_client_input *g_held;
+static mcp_client_input *g_held_all[4];
+static size_t g_held_count;
+static bool g_cancel_in_callback; /* cancels the request, then answers */
+static mcp_status g_late_status;
 
 static mcp_status on_elicit(mcp_client_input *in, void *user)
 {
@@ -139,8 +143,16 @@ static mcp_status on_elicit(mcp_client_input *in, void *user)
     g_inputs++;
     mcp_str k = mcp_client_input_key(in);
     snprintf(g_last_input, sizeof g_last_input, "%.*s", (int)k.len, k.ptr);
+    if (g_cancel_in_callback) {
+        mcp_client_request_cancel(mcp_client_input_request(in));
+        g_late_status = mcp_client_input_respond(in, MCP_STR("{}"));
+        return MCP_OK;
+    }
     if (g_input_status == MCP_PENDING) {
         g_held = in;
+        if (g_held_count < sizeof g_held_all / sizeof g_held_all[0]) {
+            g_held_all[g_held_count++] = in;
+        }
         return MCP_PENDING;
     }
     if (g_input_status != MCP_OK) {
@@ -164,6 +176,7 @@ static void s_session(void *ctx, mcp_str version)
 static const mcp_str modern_only[] = {{MCP_PROTOCOL_LATEST, sizeof MCP_PROTOCOL_LATEST - 1}};
 static const mcp_str *g_versions = modern_only;
 static size_t g_version_count = 1;
+static const mcp_allocator *g_alloc; /* NULL: the default */
 
 static mcp_client *make_client(script *s, unsigned flags, bool elicit)
 {
@@ -183,6 +196,7 @@ static mcp_client *make_client(script *s, unsigned flags, bool elicit)
     o.now_ms_fn = fake_now;
     o.versions = g_versions;
     o.version_count = g_version_count;
+    o.allocator = g_alloc;
     if (elicit) {
         o.on_elicit = on_elicit;
     }
@@ -193,6 +207,9 @@ static mcp_client *make_client(script *s, unsigned flags, bool elicit)
     g_input_status = MCP_OK;
     g_inputs = 0;
     g_held = NULL;
+    g_held_count = 0;
+    g_cancel_in_callback = false;
+    g_late_status = MCP_OK;
     return c;
 }
 
@@ -440,12 +457,152 @@ UTEST(client, asynchronous_input_response)
     EXPECT_EQ(rq, mcp_client_input_request(g_held));
     EXPECT_TRUE(mcp_client_input_params(g_held) != NULL);
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_input_respond(g_held, MCP_STR("[1]")));
+    /* Malformed JSON is refused without spoiling the answers already collected. */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_input_respond(g_held, MCP_STR("{nope")));
     EXPECT_EQ(MCP_OK, mcp_client_input_respond(g_held, MCP_STR("{\"action\":\"decline\"}")));
     ASSERT_EQ(2u, s.count);
     EXPECT_TRUE(has(s.msgs[1].body, "\"inputResponses\":{\"e\":{\"action\":\"decline\"}}"));
     mcp_client_request_free(rq);
     mcp_client_destroy(c);
     script_free(&s);
+}
+
+static const char two_inputs[] = "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{"
+                                 "\"a\":{\"method\":\"elicitation/create\",\"params\":{}},"
+                                 "\"b\":{\"method\":\"elicitation/create\",\"params\":{}}}}";
+
+enum held_end { END_TIMEOUT, END_CLOSED, END_CANCEL, END_FREE, END_SIBLING, END_DESTROY };
+
+/*
+ * A held input handle outlives its request: answering or failing it after the
+ * request ended returns MCP_ERR_CANCELLED and frees it, and nothing leaks.
+ */
+static void held_input_outlives(int *utest_result, enum held_end how, bool answer)
+{
+    test_alloc ta;
+    test_alloc_init(&ta, -1);
+    g_alloc = &ta.base;
+    script s;
+    mcp_client *c = make_client(&s, 0, true);
+    g_alloc = NULL;
+    ASSERT_TRUE(c != NULL);
+    g_input_status = MCP_PENDING;
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.timeout_ms = 50;
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), &o, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 0, two_inputs));
+    ASSERT_EQ(2u, g_held_count);
+    mcp_client_input *a = g_held_all[0];
+    mcp_client_input *b = g_held_all[1];
+    mcp_status want = MCP_ERR_CANCELLED;
+    switch (how) {
+    case END_TIMEOUT:
+        g_now += 50;
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 0));
+        want = MCP_ERR_TIMEOUT;
+        break;
+    case END_CLOSED:
+        mcp_client_transport_closed(c, MCP_ERR_IO);
+        want = MCP_ERR_IO;
+        break;
+    case END_CANCEL:
+        mcp_client_request_cancel(rq);
+        break;
+    case END_FREE:
+        mcp_client_request_free(rq);
+        rq = NULL;
+        break;
+    case END_SIBLING:
+        mcp_client_input_fail(a, MCP_ERR_IO); /* consumes a */
+        a = NULL;
+        want = MCP_ERR_IO;
+        break;
+    case END_DESTROY:
+        break;
+    }
+    if (rq != NULL && how != END_DESTROY) {
+        EXPECT_TRUE(mcp_client_request_done(rq));
+        EXPECT_EQ(want, mcp_client_request_status(rq));
+    }
+    if (how != END_DESTROY) {
+        mcp_client_input *held[2] = {a, b};
+        for (size_t i = 0; i < 2; i++) {
+            if (held[i] == NULL) {
+                continue;
+            }
+            EXPECT_TRUE(mcp_client_input_request(held[i]) == NULL);
+            EXPECT_TRUE(mcp_client_input_params(held[i]) == NULL);
+            if (answer) {
+                EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_input_respond(held[i], MCP_STR("{}")));
+            } else {
+                mcp_client_input_fail(held[i], MCP_ERR_CANCELLED);
+            }
+        }
+        EXPECT_EQ(1u, s.count); /* no retry went out */
+    }
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c); /* END_DESTROY: frees the handles still held */
+    script_free(&s);
+    EXPECT_EQ(0, ta.live);
+}
+
+UTEST(client, held_input_after_timeout)
+{
+    held_input_outlives(utest_result, END_TIMEOUT, true);
+    held_input_outlives(utest_result, END_TIMEOUT, false);
+}
+
+UTEST(client, held_input_after_transport_closed)
+{
+    held_input_outlives(utest_result, END_CLOSED, true);
+    held_input_outlives(utest_result, END_CLOSED, false);
+}
+
+UTEST(client, held_input_after_cancel)
+{
+    held_input_outlives(utest_result, END_CANCEL, true);
+    held_input_outlives(utest_result, END_CANCEL, false);
+}
+
+UTEST(client, held_input_after_request_free)
+{
+    held_input_outlives(utest_result, END_FREE, true);
+    held_input_outlives(utest_result, END_FREE, false);
+}
+
+UTEST(client, held_input_after_sibling_fails)
+{
+    held_input_outlives(utest_result, END_SIBLING, true);
+    held_input_outlives(utest_result, END_SIBLING, false);
+}
+
+UTEST(client, held_input_freed_by_destroy)
+{
+    held_input_outlives(utest_result, END_DESTROY, true);
+}
+
+UTEST(client, input_answered_after_cancel_in_callback)
+{
+    test_alloc ta;
+    test_alloc_init(&ta, -1);
+    g_alloc = &ta.base;
+    script s;
+    mcp_client *c = make_client(&s, 0, true);
+    g_alloc = NULL;
+    ASSERT_TRUE(c != NULL);
+    g_cancel_in_callback = true;
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 0, two_inputs));
+    EXPECT_EQ(1, g_inputs); /* the second callback never runs */
+    EXPECT_EQ(MCP_ERR_CANCELLED, g_late_status);
+    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_request_status(rq));
+    EXPECT_EQ(1u, s.count);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+    EXPECT_EQ(0, ta.live);
 }
 
 static int g_done_calls;
@@ -594,6 +751,24 @@ UTEST(client, cache_ttl_scope_and_invalidation)
     ASSERT_EQ(MCP_OK, mcp_client_set_auth_context(c, MCP_STR("other")));
     ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
     EXPECT_EQ(3u, s.count);
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_set_auth_context(c, MCP_STR("")));
+    /* A private result is cached for the context it was asked under, not the current one. */
+    ASSERT_EQ(MCP_OK, mcp_client_set_auth_context(c, MCP_STR("alice")));
+    ASSERT_EQ(MCP_OK, mcp_client_list_prompts(c, MCP_STR(""), NULL, &rq));
+    size_t asked = s.count - 1;
+    ASSERT_EQ(MCP_OK, mcp_client_set_auth_context(c, MCP_STR("bob")));
+    EXPECT_EQ(MCP_OK, reply(&s, asked,
+                            "\"result\":{\"ttlMs\":100,\"cacheScope\":\"private\","
+                            "\"prompts\":[]}"));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_list_prompts(c, MCP_STR(""), NULL, &rq));
+    EXPECT_FALSE(mcp_client_request_cached(rq)); /* bob: not served alice's result */
+    EXPECT_EQ(asked + 2, s.count);
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_set_auth_context(c, MCP_STR("alice")));
+    ASSERT_EQ(MCP_OK, mcp_client_list_prompts(c, MCP_STR(""), NULL, &rq));
+    EXPECT_TRUE(mcp_client_request_cached(rq));
     mcp_client_request_free(rq);
     ASSERT_EQ(MCP_OK, mcp_client_set_auth_context(c, MCP_STR("")));
     /* A list_changed notification invalidates. */

@@ -174,6 +174,12 @@ MCP_API void mcp_client_transport_closed(mcp_client *client, mcp_status status);
  * mcp_client_input_respond(), now or later from the thread that drives the
  * client (then return #MCP_PENDING). Any other error fails the request
  * (legacy era: the server gets a JSON-RPC error).
+ *
+ * After returning #MCP_PENDING the application holds the handle: it stays
+ * valid until mcp_client_input_respond() or mcp_client_input_fail() consumes
+ * it, even if the request ends first (timeout, cancellation, a closed
+ * transport, or mcp_client_request_free()), and at most until
+ * mcp_client_destroy(). Otherwise the handle is valid only during the call.
  */
 typedef mcp_status (*mcp_client_input_fn)(mcp_client_input *input, void *user);
 
@@ -445,12 +451,17 @@ MCP_API mcp_str mcp_client_input_method(const mcp_client_input *input);
 /** The input request's key in `inputRequests`; empty for a request from the server. */
 MCP_API mcp_str mcp_client_input_key(const mcp_client_input *input);
 
-/** The input request's params, or NULL. Valid until it is answered. */
+/**
+ * The input request's params, or NULL. Valid until it is answered or its
+ * request ends. The method, key and params of a held handle whose request
+ * ended are empty or NULL.
+ */
 MCP_API const mcp_json *mcp_client_input_params(const mcp_client_input *input);
 
 /**
  * The request that asked for the input. For a request from the server: the
- * client request whose response stream carried it (HTTP), or NULL.
+ * client request whose response stream carried it (HTTP), or NULL. NULL
+ * once the request ended.
  */
 MCP_API mcp_client_request *mcp_client_input_request(const mcp_client_input *input);
 
@@ -458,13 +469,19 @@ MCP_API mcp_client_request *mcp_client_input_request(const mcp_client_input *inp
  * Answers the input request with a result object (JSON text), such as
  * `{"action":"accept","content":{...}}` for an elicitation. Once every
  * input request of the round is answered, the request is retried.
+ *
+ * Consumes the handle, except on #MCP_ERR_INVALID_ARGUMENT for a result that
+ * is not a JSON object: the caller may try again or call
+ * mcp_client_input_fail(). Returns #MCP_ERR_CANCELLED if the request already
+ * ended: the answer is dropped. Any other error fails the request.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_client_input_respond(mcp_client_input *input, mcp_str result);
 
 /**
  * Gives up on the input request: the request fails with @p status (a request
  * from the server gets a JSON-RPC error: -32601 for #MCP_ERR_UNSUPPORTED,
- * else -32603).
+ * else -32603). Consumes the handle. If the request already ended, only the
+ * handle is freed.
  */
 MCP_API void mcp_client_input_fail(mcp_client_input *input, mcp_status status);
 
