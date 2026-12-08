@@ -4,8 +4,17 @@
 #  define _POSIX_C_SOURCE 200809L
 #endif
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#endif
+
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "mcp/client.h"
@@ -26,6 +35,15 @@ UTEST(http_client, unavailable_without_libcurl)
 }
 
 #else
+
+#  include <curl/curl.h>
+
+#  if !defined(_WIN32)
+#    include <arpa/inet.h>
+#    include <netinet/in.h>
+#    include <sys/socket.h>
+#    include <unistd.h>
+#  endif
 
 static mcp_status h_echo(mcp_call *call, void *user)
 {
@@ -377,6 +395,289 @@ UTEST(http_client, legacy_session_loopback)
     mcp__thread_join(&th);
     mcp_http_server_destroy(hs);
     mcp_server_destroy(srv);
+}
+
+/* ---- A scripted legacy server over raw sockets ---------------------------------------- */
+
+#  if defined(_WIN32)
+typedef SOCKET tsock;
+#    define TBAD INVALID_SOCKET
+static void tclose(tsock s)
+{
+    closesocket(s);
+}
+#  else
+typedef int tsock;
+#    define TBAD (-1)
+static void tclose(tsock s)
+{
+    close(s);
+}
+#  endif
+
+#  define NOTE                                                                                     \
+      "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/"                                           \
+      "message\",\"params\":{\"level\":\"info\",\"data\":\"x\"}}"
+
+typedef struct fake {
+    tsock listener;
+    uint16_t port;
+    mcp__thread th;
+    atomic_int stop;
+    int listen_streams;     /* the first GETs: a stream with an event id, then closed */
+    bool break_call;        /* tools/call: a stream with an event id, closed before the result */
+    atomic_int gets;        /* GETs answered */
+    char last_event_id[64]; /* the Last-Event-ID of the latest GET; written before gets grows */
+    atomic_int armed;       /* the broken tools/call stream was sent */
+    CURLM *other;           /* configure_fail adds the armed easy handle here */
+    int failed_adds;
+    char req[16384];
+} fake;
+
+static fake g_fake;
+
+/* Reads one request (head and Content-Length body) into buf. */
+static bool read_request(tsock s, char *buf, size_t cap)
+{
+    size_t len = 0;
+    buf[0] = '\0';
+    char *body = NULL;
+    size_t want = 0;
+    for (;;) {
+        if (body == NULL && (body = strstr(buf, "\r\n\r\n")) != NULL) {
+            body += 4;
+            const char *cl = strstr(buf, "Content-Length: ");
+            want = cl != NULL ? (size_t)strtoul(cl + 16, NULL, 10) : 0;
+        }
+        if (body != NULL && len - (size_t)(body - buf) >= want) {
+            return true;
+        }
+        if (len + 1 >= cap) {
+            return false;
+        }
+        long n = (long)recv(s, buf + len, (int)(cap - 1 - len), 0);
+        if (n <= 0) {
+            return false;
+        }
+        len += (size_t)n;
+        buf[len] = '\0';
+    }
+}
+
+/* Copies the value of header @p name ("\r\nName: ") of @p req into @p out ("" if absent). */
+static void header_value(const char *req, const char *name, char *out, size_t cap)
+{
+    out[0] = '\0';
+    const char *h = strstr(req, name);
+    if (h == NULL) {
+        return;
+    }
+    h += strlen(name);
+    size_t n = strcspn(h, "\r");
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(out, h, n);
+    out[n] = '\0';
+}
+
+static void reply(tsock s, int status, const char *headers, const char *type, const char *body)
+{
+    char head[512];
+    int n = snprintf(head, sizeof head, "HTTP/1.1 %d X\r\n%sContent-Type: %s\r\n", status, headers,
+                     type);
+    if (strcmp(type, "text/event-stream") != 0) {
+        n += snprintf(head + n, sizeof head - (size_t)n, "Content-Length: %lu\r\n",
+                      (unsigned long)strlen(body));
+    }
+    n += snprintf(head + n, sizeof head - (size_t)n, "Connection: close\r\n\r\n");
+    (void)send(s, head, n, 0);
+    (void)send(s, body, (int)strlen(body), 0);
+}
+
+static void serve_fake(void *arg)
+{
+    fake *f = arg;
+    char body[512];
+    char id[32];
+    while (!atomic_load(&f->stop)) {
+        tsock s = accept(f->listener, NULL, NULL);
+        if (s == TBAD) {
+            break;
+        }
+        if (atomic_load(&f->stop) || !read_request(s, f->req, sizeof f->req)) {
+            tclose(s);
+            continue;
+        }
+        /* The JSON-RPC id, as written: the server echoes it. */
+        id[0] = '\0';
+        const char *ip = strstr(f->req, "\"id\":");
+        if (ip != NULL) {
+            ip += 5;
+            size_t n = strcspn(ip, ",}");
+            if (n < sizeof id) {
+                memcpy(id, ip, n);
+                id[n] = '\0';
+            }
+        }
+        if (strncmp(f->req, "GET ", 4) == 0) {
+            header_value(f->req, "\r\nLast-Event-ID: ", f->last_event_id, sizeof f->last_event_id);
+            if (atomic_load(&f->gets) < f->listen_streams) {
+                reply(s, 200, "", "text/event-stream", "id: abc\nretry: 1\ndata: " NOTE "\n\n");
+            } else {
+                reply(s, 405, "", "text/plain", "");
+            }
+            atomic_fetch_add(&f->gets, 1);
+        } else if (strncmp(f->req, "DELETE ", 7) == 0) {
+            reply(s, 200, "", "text/plain", "");
+        } else if (strstr(f->req, "\"method\":\"initialize\"") != NULL) {
+            (void)snprintf(body, sizeof body,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":"
+                           "\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{"
+                           "\"name\":\"fake\",\"version\":\"1\"}}}",
+                           id);
+            reply(s, 200, "Mcp-Session-Id: s1\r\n", "application/json", body);
+        } else if (f->break_call && strstr(f->req, "\"method\":\"tools/call\"") != NULL) {
+            atomic_store(&f->armed, 1);
+            reply(s, 200, "", "text/event-stream", "id: e1\nretry: 1\ndata: " NOTE "\n\n");
+        } else if (id[0] != '\0') {
+            (void)snprintf(body, sizeof body, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
+            reply(s, 200, "", "application/json", body);
+        } else {
+            reply(s, 202, "", "text/plain", "");
+        }
+        tclose(s);
+    }
+}
+
+static fake *fake_start(int listen_streams, bool break_call)
+{
+    fake *f = &g_fake;
+    memset(f, 0, sizeof *f);
+    f->listen_streams = listen_streams;
+    f->break_call = break_call;
+#  if defined(_WIN32)
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        return NULL;
+    }
+#  endif
+    f->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (f->listener == TBAD) {
+        return NULL;
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof a;
+    if (bind(f->listener, (struct sockaddr *)&a, sizeof a) != 0 || listen(f->listener, 8) != 0 ||
+        getsockname(f->listener, (struct sockaddr *)&a, &len) != 0 ||
+        mcp__thread_create(&f->th, serve_fake, f) != MCP_OK) {
+        tclose(f->listener);
+        return NULL;
+    }
+    f->port = ntohs(a.sin_port);
+    return f;
+}
+
+static void fake_stop(fake *f)
+{
+    atomic_store(&f->stop, 1);
+    /* Wake the accept() so that it sees the stop flag. */
+    tsock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != TBAD) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_port = htons(f->port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        (void)connect(s, (struct sockaddr *)&a, sizeof a);
+        tclose(s);
+    }
+    mcp__thread_join(&f->th);
+    tclose(f->listener);
+#  if defined(_WIN32)
+    WSACleanup();
+#  endif
+}
+
+/* configure: once the broken stream was sent, the next transfer cannot be added to the
+   transport's multi handle (it already belongs to another one), so it fails to start. */
+static void configure_fail(void *user, void *easy)
+{
+    fake *f = user;
+    if (atomic_exchange(&f->armed, 0) != 0) {
+        (void)curl_multi_add_handle(f->other, easy);
+        f->failed_adds++;
+    }
+}
+
+static mcp_client *fake_client(fake *f, uint32_t connect_timeout_ms, bool fail_armed)
+{
+    char url[64];
+    (void)snprintf(url, sizeof url, "http://127.0.0.1:%u/mcp", (unsigned)f->port);
+    mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    ho.url = url;
+    ho.connect_timeout_ms = connect_timeout_ms;
+    if (fail_armed) {
+        ho.configure = configure_fail;
+        ho.user = f;
+    }
+    mcp_client_transport tr;
+    if (mcp_http_client_transport_create(&ho, &tr) != MCP_OK) {
+        return NULL;
+    }
+    static const mcp_str legacy[] = {{MCP_PROTOCOL_2025_11_25, sizeof MCP_PROTOCOL_2025_11_25 - 1}};
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("http-test");
+    o.info.version = MCP_STR("1");
+    o.request_timeout_ms = 5000;
+    o.versions = legacy;
+    o.version_count = 1;
+    mcp_client *c = NULL;
+    return mcp_client_create(&o, &tr, &c) == MCP_OK ? c : NULL;
+}
+
+UTEST(http_client, session_stream_resumes_after_last_event_id)
+{
+    fake *f = fake_start(1, false);
+    ASSERT_TRUE(f != NULL);
+    /* The largest connect timeout: on Windows it must not wrap to a negative long. */
+    mcp_client *c = fake_client(f, UINT32_MAX, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    /* The session's stream ends cleanly after event "abc": the client reconnects from it. */
+    for (int i = 0; i < 400 && atomic_load(&f->gets) < 2; i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 5));
+    }
+    EXPECT_EQ(2, atomic_load(&f->gets));
+    EXPECT_STREQ("abc", f->last_event_id);
+    mcp_client_destroy(c);
+    fake_stop(f);
+}
+
+UTEST(http_client, failed_resume_ends_its_exchange)
+{
+    fake *f = fake_start(0, true);
+    ASSERT_TRUE(f != NULL);
+    f->other = curl_multi_init();
+    ASSERT_TRUE(f->other != NULL);
+    mcp_client *c = fake_client(f, 2000, true);
+    ASSERT_TRUE(c != NULL);
+    /* The call's stream breaks after event "e1"; its resumption cannot start, which ends the
+       call at once (not at its timeout). */
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("x"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_ERR_IO, mcp_client_wait(rq));
+    EXPECT_EQ(1, f->failed_adds);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    fake_stop(f);
+    (void)curl_multi_cleanup(f->other);
 }
 
 UTEST(http_client, errors)

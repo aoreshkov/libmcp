@@ -421,8 +421,9 @@ static mcp_status setup_easy(hc *t, hx *x, const char *custom)
     SET(CURLOPT_WRITEDATA, x);
     SET(CURLOPT_FOLLOWLOCATION, 0L);
     SET(CURLOPT_TCP_KEEPALIVE, 1L);
-    SET(CURLOPT_CONNECTTIMEOUT_MS,
-        (long)(t->o.connect_timeout_ms != 0 ? t->o.connect_timeout_ms : 10000u));
+    /* long is 32 bits on Windows: clamp rather than pass a negative value. */
+    uint32_t connect_ms = t->o.connect_timeout_ms != 0 ? t->o.connect_timeout_ms : 10000u;
+    SET(CURLOPT_CONNECTTIMEOUT_MS, connect_ms > INT32_MAX ? (long)INT32_MAX : (long)connect_ms);
     SET(CURLOPT_USERAGENT, "libmcp/" MCP_VERSION_STRING);
 #  if LIBCURL_VERSION_NUM >= 0x075500 /* 7.85.0 */
     SET(CURLOPT_PROTOCOLS_STR, "http,https");
@@ -634,7 +635,9 @@ static void finalize(hc *t, hx *x, CURLcode res)
     if (x->kind == HX_LISTEN) {
         /* The session's stream: reconnect after a clean stream, give up on a refusal. */
         bool again = ok_stream && x->err == MCP_OK && t->version != NULL;
-        mcp_str last = {x->parser.last_id, x->parser.last_id_len};
+        char last[sizeof x->parser.last_id]; /* x is freed before the GET is opened */
+        size_t last_len = x->parser.last_id_len;
+        memcpy(last, x->parser.last_id, last_len);
         uint64_t delay = retry_of(x);
         if (!ok_stream) {
             t->listen_off = true;
@@ -642,7 +645,10 @@ static void finalize(hc *t, hx *x, CURLcode res)
         unlink_hx(t, x);
         hx_free(t, x);
         if (again && find_listen(t) == NULL) {
-            (void)open_get(t, HX_LISTEN, 0, last, delay, 0);
+            mcp_status r = open_get(t, HX_LISTEN, 0, (mcp_str){last, last_len}, delay, 0);
+            if (r != MCP_OK) {
+                t->failed = r; /* the next poll reports it */
+            }
         }
         return;
     }
@@ -810,8 +816,9 @@ static int start_due(hc *t)
                 continue;
             }
             if (x->start_at <= now) {
-                if (hx_start(t, x) != MCP_OK && x->exchange != 0) {
-                    queue(t, x->exchange, true, MCP_ERR_IO, 0, (mcp_str){NULL, 0});
+                uint64_t exchange = x->exchange; /* hx_start frees x on failure */
+                if (hx_start(t, x) != MCP_OK && exchange != 0) {
+                    queue(t, exchange, true, MCP_ERR_IO, 0, (mcp_str){NULL, 0});
                 }
                 again = true; /* the list may have changed */
                 break;
