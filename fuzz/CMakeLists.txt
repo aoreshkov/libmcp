@@ -37,3 +37,11 @@ foreach(t IN LISTS MCP_FUZZ_TARGETS)
     add_test(NAME ${t}_seeds COMMAND ${t} ${${t}_SEEDS})
   endif()
 endforeach()
+
+if(NOT MCP_FUZZ_ENGINE STREQUAL "libfuzzer")
+  # The replay driver must fail on an input it cannot read (here a directory),
+  # not replay it as empty.
+  add_test(NAME fuzz_replay_unreadable COMMAND fuzz_json "${CMAKE_CURRENT_SOURCE_DIR}/corpus")
+  set_tests_properties(fuzz_replay_unreadable PROPERTIES
+    PASS_REGULAR_EXPRESSION "cannot (read|open) ")
+endif()

@@ -1,0 +1,9 @@
+POST /mcp HTTP/1.1
+Host: localhost:3001
+Content-Type: application/json
+Accept: application/json, text/event-stream
+Mcp-Session-Id: @SID@
+MCP-Protocol-Version: 2025-11-25
+Content-Length: 148
+
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":{"progressToken":1},"name":"echo","arguments":{"region":"eu","n":7,"o":{"b":true}}}}

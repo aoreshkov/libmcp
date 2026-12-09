@@ -87,7 +87,8 @@ Nothing has been released yet. The first release will be 0.1.0.
 - Examples: `hello_stdio_server`, `everything_server`, `everything_client`. The example servers
   refuse text that does not fit their format buffers (`-32602` "Input too long").
 - Server and client conformance runs for both protocol revisions in CI, fuzz targets for every
-  parser of untrusted input, and `docs/DEPLOYMENT.md` for running behind a reverse proxy.
+  parser of untrusted input, and `docs/DEPLOYMENT.md` for running behind a reverse proxy. The
+  server and HTTP fuzz targets also cover sessions of 2025-11-25 and older revisions.
 - Installation: CMake package (`find_package(mcp)`) and a relocatable `mcp.pc` for pkg-config,
   which also resolves under a multiarch libdir such as `lib/x86_64-linux-gnu`. A static install
   links libm by name, not by a host path.

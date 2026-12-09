@@ -1,0 +1,7 @@
+L{"jsonrpc":"2.0","id":2,"method":"ping"}
+{"jsonrpc":"2.0","id":3,"method":"tools/list"}
+{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"cursor":"x"}}
+{"jsonrpc":"2.0","id":5,"method":"resources/templates/list"}
+{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"x://t/n?q=1&r=2"}}
+{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"p","arguments":{"a":"1"}}}
+{"jsonrpc":"2.0","id":8,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"p"},"argument":{"name":"a","value":""}}}

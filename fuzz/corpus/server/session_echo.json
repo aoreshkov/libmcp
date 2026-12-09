@@ -1,0 +1,3 @@
+L{"jsonrpc":"2.0","id":2,"method":"logging/setLevel","params":{"level":"warning"}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":{"progressToken":"p"},"name":"echo","arguments":{"text":"x"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":{"progressToken":1.5},"name":"echo","arguments":{"text":"x"}}}

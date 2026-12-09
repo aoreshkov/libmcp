@@ -1,0 +1,7 @@
+POST /mcp HTTP/1.1
+Host: localhost:3001
+Content-Type: application/json
+Accept: application/json, text/event-stream
+Content-Length: 156
+
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{}},"clientInfo":{"name":"c","version":"1"}}}
