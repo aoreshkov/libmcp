@@ -3,15 +3,15 @@
  * Test-only JSON Schema validator for the vendored MCP schemas.
  *
  * It implements the subset of JSON Schema draft 2020-12 that the schemas in
- * spec/ use, and fails closed: loading a schema that uses any other keyword, a
- * $ref outside "#/$defs/<name>", or an unknown format is an error, so a spec
- * update that needs more than this subset breaks the build instead of passing
- * silently.
+ * spec/ (and spec/ext-tasks/) use, and fails closed: loading a schema that uses any other keyword,
+ * a $ref outside "#/$defs/<name>", or an unknown format is an error, so a spec update that needs
+ * more than this subset breaks the build instead of passing silently.
  *
- * Supported keywords: type, properties, required, additionalProperties, items,
- * $ref, const, enum, anyOf, allOf, minimum, maximum, maxItems, format
- * (uri, uri-template, byte), and the annotations $schema, $defs, $comment,
- * description, title, default, examples, deprecated, readOnly, writeOnly.
+ * Supported keywords: type, properties, required, additionalProperties,
+ * propertyNames, items, $ref, const, enum, anyOf, allOf, not, minimum, maximum,
+ * maxItems, format (uri, uri-template, byte), and the annotations $schema,
+ * $defs, $comment, description, title, default, examples, deprecated, readOnly,
+ * writeOnly, and $id at the root (it does not change how $ref resolves).
  *
  * Unlike the reference validators, formats are asserted, and instances with a
  * duplicate object key are rejected.

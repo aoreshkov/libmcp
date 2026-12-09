@@ -170,6 +170,37 @@ void mcp__conn_remove(mcp_conn *conn, mcp_call *call)
     mcp__spin_unlock(&conn->lock);
 }
 
+bool mcp__conn_detach(mcp_call *call)
+{
+    mcp_conn *conn = call->conn;
+    if (conn == NULL) {
+        return mcp__atomic_load(&call->cancelled) == 0;
+    }
+    mcp__spin_lock(&conn->lock);
+    /* Cancellation marks calls under this lock: checked and unlinked in one go, a call
+       either was cancelled as a request or is out of the connection's reach. */
+    bool cancelled = mcp__atomic_load(&call->cancelled) != 0;
+    if (!cancelled) {
+        if (call->prev != NULL) {
+            call->prev->next = call->next;
+        } else if (conn->head == call) {
+            conn->head = call->next;
+        }
+        if (call->next != NULL) {
+            call->next->prev = call->prev;
+        }
+        call->prev = call->next = NULL;
+        mcp__atomic_add(&conn->inflight, -1);
+        call->conn = NULL;
+    }
+    mcp__spin_unlock(&conn->lock);
+    if (cancelled) {
+        return false;
+    }
+    mcp__conn_unref(conn);
+    return true;
+}
+
 static void conn_cancel(mcp_conn *conn, const mcp_json *id)
 {
     mcp_call *legacy = NULL;
@@ -290,6 +321,9 @@ static const struct {
     {MCP_METHOD_LOGGING_SET_LEVEL, MCP__M_LOGGING_SET_LEVEL},
     {MCP_METHOD_RESOURCES_SUBSCRIBE, MCP__M_RESOURCES_SUBSCRIBE},
     {MCP_METHOD_RESOURCES_UNSUBSCRIBE, MCP__M_RESOURCES_UNSUBSCRIBE},
+    {MCP_METHOD_TASKS_GET, MCP__M_TASKS_GET},
+    {MCP_METHOD_TASKS_UPDATE, MCP__M_TASKS_UPDATE},
+    {MCP_METHOD_TASKS_CANCEL, MCP__M_TASKS_CANCEL},
 };
 
 static mcp__method lookup_method(mcp_str name)
@@ -322,9 +356,18 @@ static bool method_available(const mcp_server *srv, const mcp__catalog *cat, mcp
         return mcp__catalog_has_prompts(srv, cat);
     case MCP__M_COMPLETE:
         return srv->completion_fn != NULL;
+    case MCP__M_TASKS_GET:
+    case MCP__M_TASKS_UPDATE:
+    case MCP__M_TASKS_CANCEL:
+        return srv->tasks_enabled;
     default:
         return false;
     }
+}
+
+static bool is_tasks_method(mcp__method m)
+{
+    return m == MCP__M_TASKS_GET || m == MCP__M_TASKS_UPDATE || m == MCP__M_TASKS_CANCEL;
 }
 
 /* The same for a request of a legacy session. */
@@ -340,6 +383,9 @@ static bool legacy_method_available(const mcp_server *srv, const mcp__catalog *c
         return srv->opts.resource_updates && mcp__catalog_has_resources(srv, cat);
     case MCP__M_DISCOVER:
     case MCP__M_SUBSCRIPTIONS_LISTEN:
+    case MCP__M_TASKS_GET:
+    case MCP__M_TASKS_UPDATE:
+    case MCP__M_TASKS_CANCEL:
         return false; /* stateless revisions only */
     default:
         return method_available(srv, cat, m);
@@ -382,6 +428,10 @@ unsigned mcp__client_caps_bits(const mcp_json *caps)
     }
     if (mcp_json_type_of(mcp_json_obj_get(caps, MCP_STR("roots"))) == MCP_JSON_OBJECT) {
         bits |= MCP_CLIENT_CAP_ROOTS;
+    }
+    const mcp_json *x = mcp_json_obj_get(caps, MCP_STR("extensions"));
+    if (mcp_json_type_of(mcp_json_obj_get(x, MCP_STR(MCP_EXTENSION_TASKS))) == MCP_JSON_OBJECT) {
+        bits |= MCP_CLIENT_CAP_TASKS;
     }
     return bits;
 }
@@ -655,13 +705,15 @@ static bool check_standard_headers(const exchange *ex, const mcp_inbound *in, mc
     return false;
 }
 
-/* Mcp-Name for tools/call, prompts/get and resources/read. */
+/* Mcp-Name for tools/call, prompts/get, resources/read and tasks/{get,update,cancel}. */
 static bool check_name_header(const exchange *ex, const mcp_inbound *in, mcp__method method,
                               const mcp_json *params)
 {
-    const char *field = method == MCP__M_RESOURCES_READ ? "uri" : "name";
+    const char *field = method == MCP__M_RESOURCES_READ ? "uri"
+                        : is_tasks_method(method)       ? "taskId"
+                                                        : "name";
     if (method != MCP__M_TOOLS_CALL && method != MCP__M_PROMPTS_GET &&
-        method != MCP__M_RESOURCES_READ) {
+        method != MCP__M_RESOURCES_READ && !is_tasks_method(method)) {
         return true;
     }
     mcp_str body;
@@ -1183,13 +1235,63 @@ static mcp_status handle_call(const exchange *ex, mcp_json_doc **doc, const mcp_
     mcp_handler_fn fn = call->kind == MCP_CALL_COMPLETION ? srv->completion_fn : call->entry->fn;
     void *user = call->kind == MCP_CALL_COMPLETION ? srv->completion_user : call->entry->user;
     mcp__atomic_add(&call->refs, 1); /* the handler's reference, dropped by finish or complete */
-    mcp_status st = fn(call, user);
+    mcp_status st;
+    if (call->kind == MCP_CALL_TOOL && call->entry->task_support == MCP_TASK_REQUIRED &&
+        !mcp_call_tasks_available(call)) {
+        /* -32021 naming the extension (-32602 in a legacy session), before the handler runs */
+        st = mcp__call_record_missing(call, MCP_CLIENT_CAP_TASKS);
+        st = st == MCP_OK ? MCP_ERR_UNSUPPORTED : st;
+    } else {
+        st = fn(call, user);
+    }
     if (st != MCP_PENDING) {
         mcp__call_settle(call, st); /* finishes, or sends a legacy call's input requests */
     }
+    /* A call that became a task has answered its request: the exchange is over. */
     bool finished = mcp__atomic_load(&call->finished) != 0;
     mcp__call_release(call); /* dispatch's reference */
     return finished ? MCP_OK : MCP_PENDING;
+}
+
+/* -32021 naming the Tasks extension. */
+static void tasks_capability_error(const exchange *ex)
+{
+    mcp_json_builder *b = ex->b;
+    mcp_json_mut *data = mcp_json_mut_object(b);
+    mcp_json_mut *req = mcp_json_mut_object(b);
+    mcp_json_mut *x = mcp_json_mut_object(b);
+    if (mcp_json_mut_obj_put(b, x, MCP_STR(MCP_EXTENSION_TASKS), mcp_json_mut_object(b)) !=
+            MCP_OK ||
+        mcp_json_mut_obj_put(b, req, MCP_STR("extensions"), x) != MCP_OK ||
+        mcp_json_mut_obj_put(b, data, MCP_STR("requiredCapabilities"), req) != MCP_OK) {
+        data = NULL;
+    }
+    ex_error(ex, MCP_RPC_MISSING_CLIENT_CAPABILITY, MCP_STR("Missing required client capability"),
+             data);
+}
+
+/* tasks/get, tasks/update and tasks/cancel. */
+static void handle_tasks(const exchange *ex, mcp__method method, const mcp_json *params,
+                         const req_meta *meta, const mcp_inbound *in)
+{
+    if ((meta->caps_bits & MCP_CLIENT_CAP_TASKS) == 0) {
+        tasks_capability_error(ex);
+        ex_done(ex);
+        return;
+    }
+    mcp__task_reply reply;
+    mcp__tasks_request(ex->srv, method, params, in->principal, ex->b, &reply);
+    if (reply.result != NULL && finish_result(ex->srv, ex->b, reply.result) == MCP_OK) {
+        ex_result(ex, reply.result);
+    } else if (reply.result != NULL) {
+        ex_error(ex, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
+    } else {
+        ex_error(ex, reply.code, mcp_str_from_cstr(reply.message), NULL);
+    }
+    ex_done(ex);
+    if (reply.resume != NULL) {
+        mcp__task_resume(reply.resume); /* after the acknowledgement: it may run long */
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1266,8 +1368,9 @@ static void handle_initialize(exchange *ex, const mcp__rpc_msg *msg, const mcp_i
     mcp_status st =
         mcp_json_mut_obj_put(b, res, MCP_STR("protocolVersion"), mcp_json_mut_string(b, chosen));
     if (st == MCP_OK) {
-        st = mcp_json_mut_obj_put(b, res, MCP_STR("capabilities"),
-                                  mcp_json_mut_copy(b, mcp_json_doc_root(ex->cat->capabilities)));
+        st = mcp_json_mut_obj_put(
+            b, res, MCP_STR("capabilities"),
+            mcp_json_mut_copy(b, mcp_json_doc_root(ex->cat->legacy_capabilities)));
     }
     if (st == MCP_OK) {
         st = mcp_json_mut_obj_put(b, res, MCP_STR("serverInfo"),
@@ -1456,7 +1559,19 @@ static mcp_status handle_request(exchange *ex, mcp_json_doc **doc, const mcp__rp
     case MCP__M_PROMPTS_LIST:
         handle_list(ex, msg->params, &ex->cat->prompts, "prompts");
         break;
+    case MCP__M_TASKS_GET:
+    case MCP__M_TASKS_UPDATE:
+    case MCP__M_TASKS_CANCEL:
+        handle_tasks(ex, method, msg->params, &meta, in);
+        return MCP_OK;
     case MCP__M_SUBSCRIPTIONS_LISTEN: {
+        /* Task status notifications are not offered; asking for them needs the extension. */
+        if (srv->tasks_enabled && (meta.caps_bits & MCP_CLIENT_CAP_TASKS) == 0 &&
+            mcp_json_obj_get(mcp_json_obj_get(msg->params, MCP_STR("notifications")),
+                             MCP_STR("taskIds")) != NULL) {
+            tasks_capability_error(ex);
+            break;
+        }
         mcp_status st = mcp__sub_open(srv, ex->sink, doc, msg->id, msg->params, in);
         if (st == MCP_PENDING || st == MCP_OK) {
             return st; /* open, or already ended (its connection was closing) */

@@ -1,17 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Known failures of examples/everything_server against the pinned conformance
-# suite (see package.json), run with `--requirements 2026-07-28`. Every
-# scenario the 2026-07-28 revision requires passes; the entries below are
-# not scored for it. A scenario listed here that starts passing fails the
-# run: remove its entry.
-server:
-  # Tasks extension (io.modelcontextprotocol/tasks): not implemented.
-  - tasks-lifecycle
-  - tasks-capability-negotiation
-  - tasks-wire-fields
-  - tasks-request-state-removal
-  - tasks-mrtr-input
-  - tasks-request-headers
-  - tasks-dispatch-and-envelope
-  - tasks-required-task-error
-  - tasks-mrtr-composition
+# suite (see package.json), run with `--requirements 2026-07-28`. A scenario
+# listed here that starts passing fails the run: remove its entry. Empty since
+# the Tasks extension (io.modelcontextprotocol/tasks) was implemented.
+server: []

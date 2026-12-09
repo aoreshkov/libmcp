@@ -407,55 +407,6 @@ void mcp__session_abandon(mcp_call *call)
 /* The multi round-trip adapter                                              */
 /* ------------------------------------------------------------------------- */
 
-/* Prepares the call for the handler's next round. */
-static mcp_status next_round(mcp_call *c, bool with_responses)
-{
-    mcp_server *srv = c->srv;
-    mcp__buf_clear(&c->state);
-    if (c->has_new_state) {
-        MCP__TRY(mcp__buf_append(&c->state, c->new_state.data, c->new_state.len));
-    }
-    c->has_state = c->has_new_state;
-    c->has_new_state = false;
-    mcp__buf_clear(&c->new_state);
-
-    mcp_json_doc_free(c->resp_doc);
-    c->resp_doc = NULL;
-    c->input_responses = NULL;
-    mcp_status st = MCP_OK;
-    if (with_responses) {
-        st = mcp__json_freeze(c->resp_b, c->resp_obj, srv->alloc, &c->resp_doc);
-        c->input_responses = mcp_json_doc_root(c->resp_doc);
-    }
-    mcp_json_builder_free(c->resp_b);
-    c->resp_b = NULL;
-    c->resp_obj = NULL;
-    MCP__TRY(st);
-
-    mcp_json_builder *b = NULL;
-    MCP__TRY(mcp_json_builder_create(srv->alloc, &b));
-    mcp_json_builder_free(c->b);
-    c->b = b;
-    c->content = NULL;
-    c->structured = NULL;
-    c->contents = NULL;
-    c->description = NULL;
-    c->messages = NULL;
-    c->values = NULL;
-    c->value_count = 0;
-    c->completion_total = -1;
-    c->has_more = false;
-    c->is_error = false;
-    c->result = NULL;
-    c->err_data = NULL;
-    c->missing_caps = NULL;
-    c->input_requests = NULL;
-    c->input_request_count = 0;
-    c->cache = c->entry->has_cache ? c->entry->cache : srv->opts.list_cache;
-    c->round++;
-    return MCP_OK;
-}
-
 static mcp_status run_handler(mcp_call *c)
 {
     return c->entry->fn(c, c->entry->user);
@@ -469,7 +420,7 @@ static void resume(mcp_call *c)
         mcp__call_release(c);
         return;
     }
-    if (next_round(c, true) != MCP_OK) {
+    if (mcp__call_next_round(c, true) != MCP_OK) {
         (void)mcp_call_fail(c, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
         mcp__call_finish(c, MCP_ERR_PROTOCOL);
         mcp__call_release(c);
@@ -603,6 +554,10 @@ static mcp_status send_inputs(mcp_call *c)
 
 void mcp__call_settle(mcp_call *call, mcp_status st)
 {
+    if (call->task != NULL) {
+        mcp__task_settle(call, st);
+        return;
+    }
     for (;;) {
         bool adapt = call->legacy && st == MCP_INPUT_REQUIRED && !call->has_error &&
                      call->missing_caps == NULL && mcp__atomic_load(&call->cancelled) == 0 &&
@@ -620,7 +575,7 @@ void mcp__call_settle(mcp_call *call, mcp_status st)
         }
         if (call->input_request_count == 0) {
             /* Only state: run the next round at once. */
-            if (next_round(call, false) != MCP_OK) {
+            if (mcp__call_next_round(call, false) != MCP_OK) {
                 st = mcp_call_fail(call, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
                 continue;
             }

@@ -193,7 +193,7 @@ total-response timeout, which would otherwise cut subscription streams.
 Protocol revision 2026-07-28 is stateless: every request carries its own
 protocol version and client capabilities, and there are no sessions. Any
 instance can serve any request, so round-robin load balancing works without
-sticky sessions. Two things need care:
+sticky sessions. Three things need care:
 
 - **Multi round-trip state.** `requestState` is sealed with the server's key.
   Give every instance the same key ring (`mcp_server_options.state_keys`),
@@ -204,6 +204,13 @@ sticky sessions. Two things need care:
   Call `mcp_server_notify_list_changed()` and
   `mcp_server_notify_resource_updated()` on every instance (for example from a
   shared message bus) so that every subscriber is notified.
+- **Tasks.** The Tasks extension keeps its tasks in the memory of the instance
+  that created them, and `tasks/get`, `tasks/update` and `tasks/cancel` for a
+  task must reach that instance; elsewhere the task is unknown (`-32602`).
+  Over HTTP these requests carry the task id in the `Mcp-Name` header (and
+  the method in `Mcp-Method`), so a balancer that records which instance
+  answered a `tools/call` with a task can route on it. Without such routing,
+  serve task-capable tools from a single instance.
 
 ## Embedding the adapter instead
 

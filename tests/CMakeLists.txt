@@ -33,6 +33,7 @@ add_executable(mcp_unit_tests
   unit/test_jsonrpc.c
   unit/test_server.c
   unit/test_sse.c
+  unit/test_tasks.c
   unit/test_sys.c
   unit/test_stdio.c
   unit/test_stdio_client.c
@@ -69,7 +70,10 @@ target_link_libraries(mcp_stdio_peer PRIVATE mcp_testlib)
 mcp_target_warnings(mcp_stdio_peer)
 add_dependencies(mcp_unit_tests mcp_stdio_peer)
 target_compile_definitions(mcp_unit_tests PRIVATE
-  MCP_TEST_STDIO_PEER="$<TARGET_FILE:mcp_stdio_peer>")
+  MCP_TEST_STDIO_PEER="$<TARGET_FILE:mcp_stdio_peer>"
+  MCP_SPEC_DIR="${PROJECT_SOURCE_DIR}/spec")
+# The Tasks tests validate what the server sends against the extension's schema.
+target_link_libraries(mcp_unit_tests PRIVATE mcp_test_schema)
 
 # ---- Public headers: strict C11 and C++ consumers ----------------------------------
 add_library(mcp_header_c11 OBJECT headers/c11.c)
