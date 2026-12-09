@@ -16,6 +16,7 @@
 
 #include "atomic.h"
 #include "auth_internal.h"
+#include "crypto.h"
 #include "http_parser.h"
 #include "internal.h"
 #include "server_internal.h"
@@ -360,7 +361,7 @@ static const mcp_header sse_headers[] = {
     {MCP_STR_INIT("X-Accel-Buffering"), MCP_STR_INIT("no")},
 };
 
-/* A complete response with an optional JSON-RPC error body (no id). */
+/* A complete response with an optional JSON-RPC error body (id null). */
 static void respond_simple(const mcp_http_responder *res, int status, const char *message,
                            const mcp_header *extra, size_t extra_count)
 {
@@ -374,7 +375,8 @@ static void respond_simple(const mcp_http_responder *res, int status, const char
     if (message != NULL) {
         /* `message` is a static string without characters that need escaping. */
         int k = snprintf(body, sizeof body,
-                         "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"%s\"}}",
+                         "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,"
+                         "\"message\":\"%s\"}}",
                          message);
         if (k > 0 && (size_t)k < sizeof body) {
             len = (size_t)k;
@@ -564,7 +566,7 @@ static hsess *session_find_locked(mcp_http_endpoint *ep, mcp_str id, mcp_str pri
         return NULL;
     }
     for (hsess *r = ep->sessions; r != NULL; r = r->next) {
-        if (memcmp(r->s->id, id.ptr, 32) == 0) {
+        if (mcp__ct_equal(r->s->id, id.ptr, 32)) {
             bool same = mcp_str_eq((mcp_str){r->principal, r->principal_len}, principal);
             return mcp_session_is_active(r->s) && same ? r : NULL;
         }
@@ -780,6 +782,35 @@ static void list_add(mcp_http_exchange *x)
     mcp__mutex_unlock(&ep->mu);
 }
 
+static const char version_mismatch[] =
+    "Bad Request: MCP-Protocol-Version does not match the session";
+
+/* False if MCP-Protocol-Version is repeated or names another revision than r's. */
+static bool version_matches(const mcp_header *h, size_t hn, const hsess *r)
+{
+    const mcp_header *v = NULL;
+    for (size_t i = 0; i < hn; i++) {
+        if (mcp__http_ieq(h[i].name, MCP_STR("MCP-Protocol-Version"))) {
+            if (v != NULL) {
+                return false;
+            }
+            v = &h[i];
+        }
+    }
+    if (v == NULL) {
+        return true;
+    }
+    mcp_str t = v->value;
+    while (t.len != 0 && (t.ptr[0] == ' ' || t.ptr[0] == '\t')) {
+        t.ptr++;
+        t.len--;
+    }
+    while (t.len != 0 && (t.ptr[t.len - 1] == ' ' || t.ptr[t.len - 1] == '\t')) {
+        t.len--;
+    }
+    return mcp_str_eq(t, mcp_session_protocol_version(r->s));
+}
+
 /* GET with Mcp-Session-Id: the session's stream for unsolicited messages. */
 static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t hn,
                              mcp_str principal, const mcp_http_responder *res,
@@ -808,9 +839,13 @@ static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t 
     hsess *r = session_find_locked(ep, sid->value, principal);
     if (r == NULL) {
         status = 404;
+    } else if (!version_matches(h, hn, r)) {
+        status = 400;
     } else if (r->stream != NULL) {
         status = 409;
     } else {
+        /* Listed before it is published: a DELETE may end it as soon as smu is released. */
+        list_add(x);
         r->stream = x;
         r->last_used = mcp__mono_ms();
         x->session = r->s;
@@ -831,12 +866,12 @@ static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t 
     if (status != 200) {
         exchange_free(x);
         respond_simple(res, status,
-                       status == 404 ? "Session not found"
-                                     : "Conflict: the session already has an open stream",
+                       status == 404   ? "Session not found"
+                       : status == 400 ? version_mismatch
+                                       : "Conflict: the session already has an open stream",
                        NULL, 0);
         return MCP_OK;
     }
-    list_add(x);
     *out = x;
     return MCP_PENDING;
 }
@@ -852,14 +887,19 @@ static mcp_status handle_delete(mcp_http_endpoint *ep, const mcp_header *h, size
     }
     mcp__mutex_lock(&ep->smu);
     hsess *r = session_find_locked(ep, sid->value, principal);
+    bool version_ok = r == NULL || version_matches(h, hn, r);
     mcp_http_exchange *stream = NULL;
-    if (r != NULL) {
+    if (r != NULL && version_ok) {
         session_unlink_locked(ep, r);
         stream = stream_take_locked(r);
     }
     mcp__mutex_unlock(&ep->smu);
     if (r == NULL) {
         respond_simple(res, 404, "Session not found", NULL, 0);
+        return MCP_OK;
+    }
+    if (!version_ok) {
+        respond_simple(res, 400, version_mismatch, NULL, 0);
         return MCP_OK;
     }
     stream_end(stream);

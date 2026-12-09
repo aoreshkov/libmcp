@@ -598,6 +598,170 @@ UTEST(http_adapter, legacy_sessions)
     mcp_server_destroy(srv);
 }
 
+UTEST(http_adapter, transport_errors_have_a_null_id)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_endpoint *ep = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, NULL, &ep));
+    req_builder b;
+    resp r;
+    rb_init(&b, "GET", "");
+    rb_hdr(&b, "Host", "localhost");
+    rb_hdr(&b, "Mcp-Session-Id", "0123456789abcdef0123456789abcdef");
+    resp_init(&r);
+    EXPECT_EQ(406, handle(ep, &b, &r));
+    EXPECT_TRUE(strstr(r.body, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{") == r.body);
+    rb_legacy(&b, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+              "0123456789abcdef0123456789abcdef");
+    resp_init(&r);
+    EXPECT_EQ(404, handle(ep, &b, &r));
+    EXPECT_TRUE(strstr(r.body, "\"id\":null") != NULL);
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+/* A GET or DELETE of session sid with the given MCP-Protocol-Version headers. */
+static void rb_session(req_builder *b, const char *method, const char *sid, const char *v1,
+                       const char *v2)
+{
+    rb_init(b, method, "");
+    rb_hdr(b, "Host", "localhost");
+    rb_hdr(b, "Accept", "text/event-stream");
+    rb_hdr(b, "Mcp-Session-Id", sid);
+    if (v1 != NULL) {
+        rb_hdr(b, "MCP-Protocol-Version", v1);
+    }
+    if (v2 != NULL) {
+        rb_hdr(b, "mcp-protocol-version", v2);
+    }
+}
+
+UTEST(http_adapter, get_and_delete_check_the_protocol_version)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_endpoint *ep = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, NULL, &ep));
+    char sid[33];
+    ASSERT_TRUE(open_session(ep, sid));
+    req_builder b;
+    resp r;
+
+    /* Another revision, or the header twice: 400, and the session stays. */
+    rb_session(&b, "GET", sid, "2025-06-18", NULL);
+    resp_init(&r);
+    EXPECT_EQ(400, handle(ep, &b, &r));
+    EXPECT_TRUE(strstr(r.body, "MCP-Protocol-Version") != NULL);
+    rb_session(&b, "GET", sid, "2025-11-25", "2025-11-25");
+    resp_init(&r);
+    EXPECT_EQ(400, handle(ep, &b, &r));
+    rb_session(&b, "DELETE", sid, "2025-06-18", NULL);
+    resp_init(&r);
+    EXPECT_EQ(400, handle(ep, &b, &r));
+    rb_session(&b, "DELETE", sid, "2025-11-25", "2025-11-25");
+    resp_init(&r);
+    EXPECT_EQ(400, handle(ep, &b, &r));
+    EXPECT_EQ((size_t)1, mcp_http_endpoint_session_count(ep));
+
+    /* The session's revision (surrounding whitespace aside), or none: accepted. */
+    rb_session(&b, "GET", sid, " 2025-11-25\t", NULL);
+    resp_init(&r);
+    EXPECT_EQ(200, handle(ep, &b, &r));
+    rb_session(&b, "GET", sid, NULL, NULL);
+    resp_init(&r);
+    EXPECT_EQ(200, handle(ep, &b, &r));
+    rb_session(&b, "DELETE", sid, "2025-11-25", NULL);
+    resp_init(&r);
+    EXPECT_EQ(200, handle(ep, &b, &r));
+    EXPECT_EQ((size_t)0, mcp_http_endpoint_session_count(ep));
+    EXPECT_EQ((size_t)0, mcp_http_endpoint_open_count(ep));
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+typedef struct race_ctx {
+    mcp_http_endpoint *ep;
+    char sid[33];
+    atomic_int ready;
+    atomic_int go;
+    bool end_all; /* end_subscriptions instead of DELETE */
+} race_ctx;
+
+static void race_wait(race_ctx *c)
+{
+    atomic_fetch_add(&c->ready, 1);
+    while (atomic_load(&c->go) == 0) {
+    }
+}
+
+static void race_get(void *arg)
+{
+    race_ctx *c = arg;
+    req_builder b;
+    rb_session(&b, "GET", c->sid, NULL, NULL);
+    resp r;
+    resp_init(&r);
+    mcp_http_responder res = {r_start, r_write, r_end, &r};
+    mcp_http_exchange *x = NULL;
+    race_wait(c);
+    if (mcp_http_handle(c->ep, &b.req, &res, &x) == MCP_PENDING) {
+        mcp_http_exchange_close(x);
+    }
+}
+
+static void race_end(void *arg)
+{
+    race_ctx *c = arg;
+    req_builder b;
+    rb_session(&b, "DELETE", c->sid, NULL, NULL);
+    resp r;
+    resp_init(&r);
+    race_wait(c);
+    if (c->end_all) {
+        mcp_http_endpoint_end_subscriptions(c->ep);
+    } else {
+        (void)handle(c->ep, &b, &r);
+    }
+}
+
+/* A stream being opened while DELETE or shutdown ends it must not stay listed. */
+UTEST(http_adapter, get_racing_delete_leaves_no_stale_stream)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    race_ctx c;
+    memset(&c, 0, sizeof c);
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, NULL, &c.ep));
+    uint64_t until = mcp__mono_ms() + 2000;
+    for (int i = 0; i < 20000 && mcp__mono_ms() < until; i++) {
+        ASSERT_TRUE(open_session(c.ep, c.sid));
+        c.end_all = (i & 1) != 0;
+        atomic_store(&c.ready, 0);
+        atomic_store(&c.go, 0);
+        mcp__thread g;
+        mcp__thread d;
+        ASSERT_EQ(MCP_OK, mcp__thread_create(&g, race_get, &c));
+        ASSERT_EQ(MCP_OK, mcp__thread_create(&d, race_end, &c));
+        while (atomic_load(&c.ready) != 2) {
+        }
+        atomic_store(&c.go, 1);
+        mcp__thread_join(&g);
+        mcp__thread_join(&d);
+        if (c.end_all) {
+            req_builder b;
+            resp r;
+            rb_session(&b, "DELETE", c.sid, NULL, NULL);
+            resp_init(&r);
+            EXPECT_EQ(200, handle(c.ep, &b, &r));
+        }
+        mcp_http_endpoint_keepalive(c.ep); /* walks the open list */
+        ASSERT_EQ((size_t)0, mcp_http_endpoint_open_count(c.ep));
+    }
+    mcp_http_endpoint_destroy(c.ep);
+    mcp_server_destroy(srv);
+}
+
 UTEST(http_adapter, disconnect_cancels_and_streams_keep_alive)
 {
     mcp_server *srv = make_server();
