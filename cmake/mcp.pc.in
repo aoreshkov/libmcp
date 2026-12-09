@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-prefix=${pcfiledir}/../..
+prefix=@MCP_PC_PREFIX@
 exec_prefix=${prefix}
-libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
-includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+libdir=@MCP_PC_LIBDIR@
+includedir=@MCP_PC_INCLUDEDIR@
 
 Name: mcp
 Description: @PROJECT_DESCRIPTION@

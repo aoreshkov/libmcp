@@ -69,5 +69,8 @@ Nothing has been released yet. The first release will be 0.1.0.
 - Examples: `hello_stdio_server`, `everything_server`, `everything_client`.
 - Server and client conformance runs for both protocol revisions in CI, fuzz targets for every
   parser of untrusted input, and `docs/DEPLOYMENT.md` for running behind a reverse proxy.
+- Installation: CMake package (`find_package(mcp)`) and a relocatable `mcp.pc` for pkg-config,
+  which also resolves under a multiarch libdir such as `lib/x86_64-linux-gnu`. A static install
+  links libm by name, not by a host path.
 
 [Unreleased]: https://github.com/aoreshkov/libmcp/commits/main

@@ -146,6 +146,27 @@ if(TARGET hello_stdio_server)
   endforeach()
 endif()
 
+# ---- Install tree: pkg-config, exported targets, a find_package consumer ----------
+# Skipped for instrumented builds (the consumer would need the same runtime flags),
+# cross builds (the consumer could not run) and absolute install dirs (the test
+# would write outside its scratch prefix).
+if(MCP_INSTALL AND NOT _mcp_sanitizing AND NOT MCP_ENABLE_COVERAGE AND NOT CMAKE_CROSSCOMPILING
+   AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+  add_test(NAME install_consumer
+    COMMAND "${CMAKE_COMMAND}"
+      "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
+      "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/install_consumer"
+      "-DCONFIG=$<CONFIG>"
+      "-DLIBDIR=${CMAKE_INSTALL_LIBDIR}"
+      "-DINCLUDEDIR=${CMAKE_INSTALL_INCLUDEDIR}"
+      "-DSHARED=${BUILD_SHARED_LIBS}"
+      "-DGENERATOR=${CMAKE_GENERATOR}"
+      "-DC_COMPILER=${CMAKE_C_COMPILER}"
+      "-DCONSUMER_DIR=${CMAKE_CURRENT_SOURCE_DIR}/install/consumer"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/install/check_install.cmake")
+  set_tests_properties(install_consumer PROPERTIES TIMEOUT 300)
+endif()
+
 # ---- Portable core stays freestanding ------------------------------------------
 add_test(NAME freestanding_core
   COMMAND "${CMAKE_COMMAND}" "-DROOT=${PROJECT_SOURCE_DIR}/src"

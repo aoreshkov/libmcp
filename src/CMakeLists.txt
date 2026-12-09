@@ -97,9 +97,11 @@ set_target_properties(mcp PROPERTIES
   SOVERSION ${_mcp_soversion}
   C_VISIBILITY_PRESET hidden)
 if(NOT MSVC)
+  # find_library only says whether libm exists. Link it by name: the full path
+  # it returns would be written into the exported targets of a static install.
   find_library(MCP_LIBM m)
   if(MCP_LIBM)
-    target_link_libraries(mcp PRIVATE ${MCP_LIBM})
+    target_link_libraries(mcp PRIVATE m)
   endif()
 endif()
 find_package(Threads REQUIRED)
@@ -152,5 +154,7 @@ if(MCP_IS_GNU_LIKE AND NOT MSVC) # clang-cl does not take -ffreestanding
     "${CMAKE_CURRENT_SOURCE_DIR}/server"
     "${CMAKE_CURRENT_SOURCE_DIR}/transport")
   target_compile_options(mcp_freestanding_check PRIVATE -ffreestanding)
+  # Like the library itself, so MCP_API is not dllimport in a shared MinGW build.
+  target_compile_definitions(mcp_freestanding_check PRIVATE MCP_BUILDING_LIBRARY)
   mcp_target_warnings(mcp_freestanding_check)
 endif()

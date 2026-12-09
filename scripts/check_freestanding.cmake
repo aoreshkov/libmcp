@@ -9,8 +9,10 @@
 # stdio directly, except:
 #   - files named platform_*.c / platform_*.h (the platform layer),
 #   - files in _exempt (replaceable backends that wrap third-party code), and
-#   - files under _hosted_paths (transports, the OAuth client, which makes
-#     its own HTTP requests, and its loopback redirect helper).
+#   - files in _hosted_paths (the transport drivers, the OAuth client, which
+#     makes its own HTTP requests, and its loopback redirect helper). They are
+#     listed one by one: the core parsers that live under transport/
+#     (http_parser, sse) are checked like the rest of the core.
 #
 # Together with the mcp_freestanding_check CMake target (-ffreestanding), this
 # keeps a future freestanding/RTOS port possible.
@@ -19,6 +21,8 @@ cmake_minimum_required(VERSION 3.25)
 if(NOT DEFINED ROOT)
   set(ROOT "src")
 endif()
+# A relative ROOT would glob nothing below and pass: resolve it first.
+get_filename_component(ROOT "${ROOT}" ABSOLUTE)
 
 set(_allowed
   float.h limits.h stdalign.h stdarg.h stdbool.h stdckdint.h stddef.h stdint.h
@@ -27,7 +31,15 @@ set(_allowed
 set(_exempt
   core/json_yyjson.c) # JSON backend: includes yyjson.c, math.h, stdio.h, stdlib.h
 set(_hosted_paths
-  transport/ # transports drive the engine with OS I/O by design
+  # Transports drive the engine with OS I/O by design.
+  transport/http.c
+  transport/http_client.c
+  transport/http_server.c
+  transport/memory.c
+  transport/sock.h
+  transport/stdio.c
+  transport/stdio_client.c
+  transport/sys.h
   auth/loopback.c # the loopback redirect listener and the browser launcher
   auth/oauth_client.c) # discovery, registration and token requests on libcurl
 set(_forbidden "malloc|calloc|realloc|free|printf|fprintf|abort|exit")
@@ -78,6 +90,9 @@ endfunction()
 
 file(GLOB_RECURSE _files RELATIVE "${ROOT}" "${ROOT}/*.c" "${ROOT}/*.h")
 list(SORT _files)
+if(NOT _files)
+  message(FATAL_ERROR "FAILED: no C sources under ${ROOT}")
+endif()
 
 set(_bad "")
 foreach(rel IN LISTS _files)
@@ -85,14 +100,7 @@ foreach(rel IN LISTS _files)
   if(name MATCHES "^platform_" OR rel IN_LIST _exempt)
     continue()
   endif()
-  set(hosted FALSE)
-  foreach(dir IN LISTS _hosted_paths)
-    string(FIND "${rel}" "${dir}" at)
-    if(at EQUAL 0)
-      set(hosted TRUE)
-    endif()
-  endforeach()
-  if(hosted)
+  if(rel IN_LIST _hosted_paths)
     continue()
   endif()
 

@@ -99,9 +99,14 @@ if(MCP_ENABLE_HARDENING)
     # with only an "unused argument" warning, which CMake does not treat as a failure.
     set(_mcp_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
     string(APPEND CMAKE_REQUIRED_FLAGS " -Werror")
-    foreach(flag -fstack-protector-strong -fstack-clash-protection -ftrivial-auto-var-init=zero
-                 -fcf-protection=full -mbranch-protection=standard -fno-delete-null-pointer-checks
-                 -fno-strict-overflow -fno-strict-aliasing)
+    set(_mcp_hardening_flags -fstack-protector-strong -fstack-clash-protection
+      -ftrivial-auto-var-init=zero -fcf-protection=full -mbranch-protection=standard
+      -fno-delete-null-pointer-checks -fno-strict-overflow -fno-strict-aliasing)
+    if(_mcp_sanitizing)
+      # Zero-filled locals would hide the uninitialised reads MemorySanitizer looks for.
+      list(REMOVE_ITEM _mcp_hardening_flags -ftrivial-auto-var-init=zero)
+    endif()
+    foreach(flag IN LISTS _mcp_hardening_flags)
       string(MAKE_C_IDENTIFIER "MCP_HAS${flag}" _var)
       check_c_compiler_flag(${flag} ${_var})
       if(${_var})

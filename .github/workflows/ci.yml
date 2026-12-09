@@ -130,6 +130,8 @@ jobs:
       - run: cmake --preset dev
       - run: cmake --build --preset dev
       - run: ctest --preset dev
+      # Build only: the DLL's import/export attributes must agree in every target.
+      - run: cmake --preset shared && cmake --build --preset shared
 
   interop-ts:
     name: interop (TypeScript SDK client, stdio)
