@@ -7,6 +7,10 @@
 // NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 #  define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#  define _DARWIN_C_SOURCE /* pthread_cond_timedwait_relative_np (sys.h) */
+#endif
 
 #include "mcp/http.h"
 

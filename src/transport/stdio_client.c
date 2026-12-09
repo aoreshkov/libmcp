@@ -68,7 +68,8 @@ typedef struct stdio_tr {
     const mcp_allocator *alloc;
     mcp_client *client;
     mcp__buf in;
-    mcp__buf out; /* queued bytes not yet handed to the pipe */
+    size_t in_start; /* in's bytes before this are delivered lines */
+    mcp__buf out;    /* queued bytes not yet handed to the pipe */
     size_t max_line;
     bool skipping; /* dropping the rest of an overlong line */
     bool eof;
@@ -98,37 +99,52 @@ static void t_attach(void *ctx, mcp_client *client)
     ((stdio_tr *)ctx)->client = client;
 }
 
-/* Delivers every complete line, removing each before it is delivered. */
+/*
+ * Delivers every complete line. Each line is claimed (in_start moves past it)
+ * before it is delivered, so a callback that polls again goes on with the next
+ * line. The buffer is compacted once, when no complete line is left, rather
+ * than once per line.
+ */
 static mcp_status deliver_lines(stdio_tr *t)
 {
     for (;;) {
-        char *nl = t->in.len != 0 ? memchr(t->in.data, '\n', t->in.len) : NULL;
+        size_t start = t->in_start;
+        const char *from = NULL;
+        const char *nl = NULL;
+        if (t->in.len > start) {
+            from = t->in.data + start;
+            nl = memchr(from, '\n', t->in.len - start);
+        }
         if (nl == NULL) {
+            if (start != 0) {
+                mcp__buf_consume(&t->in, start);
+                t->in_start = 0;
+            }
             if (t->in.len > t->max_line) {
                 mcp__buf_clear(&t->in); /* an overlong line: drop it */
                 t->skipping = true;
             }
             return MCP_OK;
         }
-        size_t len = (size_t)(nl - t->in.data);
+        size_t len = (size_t)(nl - from);
         if (t->skipping) {
-            mcp__buf_consume(&t->in, len + 1);
+            t->in_start = start + len + 1;
             t->skipping = false;
             continue;
         }
         size_t body = len;
-        if (body != 0 && t->in.data[body - 1] == '\r') {
+        if (body != 0 && from[body - 1] == '\r') {
             body--;
         }
         char *line = NULL;
         if (body != 0 && body <= t->max_line) {
             line = mcp__malloc(t->alloc, body);
             if (line == NULL) {
-                return MCP_ERR_NO_MEMORY;
+                return MCP_ERR_NO_MEMORY; /* the line stays for the next poll */
             }
-            memcpy(line, t->in.data, body);
+            memcpy(line, from, body);
         }
-        mcp__buf_consume(&t->in, len + 1);
+        t->in_start = start + len + 1;
         if (line != NULL) {
             mcp_status st = mcp_client_deliver(t->client, 0, (mcp_str){line, body});
             mcp__free(t->alloc, line);
@@ -808,11 +824,23 @@ static bool writable(const stdio_tr *t)
     return t->wfd >= 0;
 }
 
-static uint64_t mono_ms(void)
+#  if defined(MCP_DECLARE_PIPE2)
+int pipe2(int fds[2], int flags); /* hidden by _POSIX_C_SOURCE in glibc and the BSDs */
+#  endif
+
+/* A pipe that is close-on-exec from the start where pipe2 exists, so a spawn
+ * on another thread cannot inherit it. set_flags still runs on every end. */
+static int cloexec_pipe(int fds[2])
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#  if defined(MCP_HAVE_PIPE2)
+    if (pipe2(fds, O_CLOEXEC) == 0) {
+        return 0;
+    }
+    if (errno != ENOSYS) {
+        return -1;
+    }
+#  endif
+    return pipe(fds);
 }
 
 static bool set_flags(int fd, bool nonblock)
@@ -940,14 +968,14 @@ static mcp_status t_poll(void *ctx, int timeout_ms)
 
 static bool wait_exit(pid_t pid, uint32_t ms)
 {
-    uint64_t end = mono_ms() + ms;
+    uint64_t end = mcp__os_mono_ms() + ms;
     for (;;) {
         int status = 0;
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid || (r < 0 && errno != EINTR)) {
             return true;
         }
-        if (mono_ms() >= end) {
+        if (mcp__os_mono_ms() >= end) {
             return false;
         }
         struct timespec ts = {0, 5 * 1000000L};
@@ -959,8 +987,8 @@ static void t_destroy(void *ctx)
 {
     stdio_tr *t = ctx;
     /* Give queued messages (such as cancellations) a brief chance to leave. */
-    uint64_t end = mono_ms() + 100;
-    while (t->out.len != 0 && t->wfd >= 0 && flush_out(t) == MCP_OK && mono_ms() < end) {
+    uint64_t end = mcp__os_mono_ms() + 100;
+    while (t->out.len != 0 && t->wfd >= 0 && flush_out(t) == MCP_OK && mcp__os_mono_ms() < end) {
         struct pollfd p = {t->wfd, POLLOUT, 0};
         (void)poll(&p, 1, 10);
     }
@@ -986,10 +1014,10 @@ static mcp_status spawn(stdio_tr *t, const mcp_stdio_client_options *o)
 {
     int in[2] = {-1, -1};
     int out[2] = {-1, -1};
-    if (pipe(in) != 0) {
+    if (cloexec_pipe(in) != 0) {
         return MCP_ERR_IO;
     }
-    if (pipe(out) != 0) {
+    if (cloexec_pipe(out) != 0) {
         close(in[0]);
         close(in[1]);
         return MCP_ERR_IO;
@@ -1100,6 +1128,8 @@ static mcp_status t_send(void *ctx, const mcp_client_message *msg)
     if (memchr(msg->body.ptr, '\n', msg->body.len) != NULL) {
         return MCP_ERR_INVALID_ARGUMENT; /* never happens: messages are compact */
     }
+    /* All or nothing: a body without its newline would run into the next message. */
+    MCP__TRY(mcp__buf_reserve(&t->out, msg->body.len + 1));
     MCP__TRY(mcp__buf_append(&t->out, msg->body.ptr, msg->body.len));
     MCP__TRY(mcp__buf_append_byte(&t->out, '\n'));
     return flush_out(t);

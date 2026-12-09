@@ -33,6 +33,7 @@ add_executable(mcp_unit_tests
   unit/test_jsonrpc.c
   unit/test_server.c
   unit/test_sse.c
+  unit/test_sys.c
   unit/test_stdio.c
   unit/test_stdio_client.c
   unit/test_http_client.c

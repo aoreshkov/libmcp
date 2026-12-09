@@ -43,7 +43,11 @@ static inline bool mcp__atomic_cas(mcp__atomic *a, long expected, long desired)
 }
 static inline void mcp__cpu_relax(void)
 {
+#  if defined(_M_X64) || defined(_M_IX86)
     _mm_pause();
+#  elif defined(_M_ARM64) || defined(_M_ARM)
+    __yield();
+#  endif
 }
 #elif defined(__GNUC__) || defined(__clang__)
 typedef struct mcp__atomic {

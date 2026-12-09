@@ -11,6 +11,10 @@
 // NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 #  define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#  define _DARWIN_C_SOURCE /* pthread_cond_timedwait_relative_np (sys.h) */
+#endif
 
 #include <string.h>
 
@@ -123,10 +127,12 @@ static void x_done(void *ctx)
     }
     mcp__cond_broadcast(&t->cv);
     mcp_conn *conn = x->conn;
+    /* Once x is unlinked m_destroy may free t: touch only locals after unlocking. */
+    const mcp_allocator *alloc = t->alloc;
     mcp__mutex_unlock(&t->mu);
-    mcp__free(t->alloc, e);
+    mcp__free(alloc, e);
     mcp_conn_destroy(conn);
-    mcp__free(t->alloc, x);
+    mcp__free(alloc, x);
 }
 
 /* The session's channel for messages outside any request (stdio mode). */
