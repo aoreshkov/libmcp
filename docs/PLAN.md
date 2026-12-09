@@ -533,7 +533,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 ### CI (2026-12-06): every job green, P0 exit criteria met
 
 - **Repository**: public at `aoreshkov/libmcp`. Run `47705526493` on `37d18de` passes all 22 `ci` jobs, plus `codeql` and `scorecard`.
-- **Matrix**: Linux gcc and clang (dev, release, shared), ASan (gcc, clang), MSan, TSan, coverage, clang-tidy, format; macOS dev, release and ASan; Windows MSVC, clang-cl and MinGW (ucrt64); server and client conformance; TS SDK interop.
+- **Matrix**: Linux gcc and clang (dev, release, shared), ASan (gcc, clang), MSan, TSan, coverage, clang-tidy, format; macOS dev, release and ASan; Windows MSVC, clang-cl and MinGW (ucrt64), plus an MSVC ARM64 cross build that compiles but runs no tests; server and client conformance; TS SDK interop.
 - **Tests per platform**:
   - macOS dev, macOS ASan and MinGW run all 13 CTest entries: unit, schema checks, wire goldens for both revisions, the freestanding check and the seven fuzz seed replays.
   - The release presets, MSVC and clang-cl run the same set without the seed replays (6 entries).

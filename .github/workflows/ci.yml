@@ -97,6 +97,23 @@ jobs:
       - run: cmake --build --preset msvc
       - run: ctest --preset msvc
 
+  windows-msvc-arm64:
+    name: windows msvc arm64 (build only)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: amd64_arm64
+      # Cross-compiled on an x64 runner, which cannot run ARM64 binaries:
+      # this job checks that the library, tests and examples build for
+      # ARM64. There is no ARM64 libcurl here, so the HTTP client is off.
+      - run: cmake --preset msvc -DMCP_WITH_CURL=OFF
+      - run: cmake --build --preset msvc
+
   windows-clang-cl:
     name: windows clang-cl
     runs-on: windows-2025
