@@ -47,7 +47,9 @@ if(PKG_CONFIG)
     execute_process(COMMAND "${PKG_CONFIG}" --variable=${kind} mcp
       RESULT_VARIABLE rc OUTPUT_VARIABLE got ERROR_VARIABLE err OUTPUT_STRIP_TRAILING_WHITESPACE)
     if(NOT rc EQUAL 0)
-      message(FATAL_ERROR "check_install: pkg-config --variable=${kind} failed:\n${err}")
+      file(GLOB pcs "${LIBDIR_FULL}/pkgconfig/*")
+      message(FATAL_ERROR "check_install: '${PKG_CONFIG}' --variable=${kind} mcp failed (${rc})\n"
+        "stdout: ${got}\nstderr: ${err}\nin ${LIBDIR_FULL}/pkgconfig: ${pcs}")
     endif()
     string(TOUPPER "${kind}" upper)
     if(NOT IS_DIRECTORY "${got}")
