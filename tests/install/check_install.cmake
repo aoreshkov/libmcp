@@ -41,6 +41,15 @@ set(INCLUDEDIR_FULL "${prefix}/${INCLUDEDIR}")
 # ---- pkg-config -----------------------------------------------------------------
 find_program(PKG_CONFIG NAMES pkg-config pkgconf)
 if(PKG_CONFIG)
+  # Like FindPkgConfig, drop one that does not run: Strawberry Perl puts an
+  # extensionless Perl script named pkg-config on the Windows PATH.
+  execute_process(COMMAND "${PKG_CONFIG}" --version RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET)
+  if(NOT rc EQUAL 0)
+    message(STATUS "check_install: skipping pkg-config: '${PKG_CONFIG}' does not run (${rc})")
+    set(PKG_CONFIG "")
+  endif()
+endif()
+if(PKG_CONFIG)
   set(ENV{PKG_CONFIG_PATH} "${LIBDIR_FULL}/pkgconfig")
   set(ENV{PKG_CONFIG_LIBDIR} "${LIBDIR_FULL}/pkgconfig")
   foreach(kind libdir includedir)
