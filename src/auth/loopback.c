@@ -365,19 +365,21 @@ static lb_conn *free_slot(mcp_oauth_loopback *lb)
 /*
  * Accepts into the free slots. When every slot was busy, replaces one
  * connection instead, and only one per pass, so that a new connection's
- * request is read before more arrivals can push it out.
+ * request is read before more arrivals can push it out. Returns false when
+ * accept fails in a way that leaves the connection queued (out of
+ * descriptors, say): polling the listener again would only spin.
  */
-static void accept_pending(mcp_oauth_loopback *lb)
+static bool accept_pending(mcp_oauth_loopback *lb)
 {
     bool may_replace = free_slot(lb) == NULL;
     for (;;) {
         lb_conn *c = free_slot(lb);
         if (c == NULL && !may_replace) {
-            return;
+            return true;
         }
         mcp__sock s = accept(lb->lfd, NULL, NULL);
         if (s == MCP__BAD_SOCK) {
-            return;
+            return mcp__sock_accept_retry();
         }
         if (!mcp__sock_nonblocking(s)) {
             mcp__sock_close(s);
@@ -631,8 +633,9 @@ mcp_status mcp_oauth_loopback_authorize(void *loopback, const char *url, const c
             }
             done = on_readable(lb, &lb->conns[which[k]], state, out, cap, &st);
         }
-        if (!done && (p[lidx].revents & POLLIN) != 0) {
-            accept_pending(lb);
+        if (!done && (p[lidx].revents & POLLIN) != 0 && !accept_pending(lb)) {
+            st = MCP_ERR_IO;
+            break;
         }
     }
     for (size_t i = 0; i < LB_MAX_CONNS; i++) {

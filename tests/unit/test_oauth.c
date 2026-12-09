@@ -20,6 +20,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "crypto.h"
 #include "mcp/client.h"
 #include "mcp/http.h"
 #include "mcp/http_client.h"
@@ -150,6 +151,45 @@ typedef struct as_state {
 static as_state g_as;
 static char g_resource[96]; /* the MCP server's resource identifier */
 
+/* The code_challenge of the last authorization request, published by g_challenge_seq. */
+static char g_challenge[64];
+static atomic_int g_challenge_seq;
+
+static void save_challenge(const char *challenge)
+{
+    (void)snprintf(g_challenge, sizeof g_challenge, "%s", challenge);
+    atomic_fetch_add(&g_challenge_seq, 1);
+}
+
+/* Whether the form in @p req has a code_verifier whose S256 is the saved challenge (RFC 7636). */
+static bool pkce_ok(const char *req)
+{
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const char *body = strstr(req, "\r\n\r\n");
+    const char *v = body != NULL ? strstr(body, "code_verifier=") : NULL;
+    if (v == NULL || atomic_load(&g_challenge_seq) == 0) {
+        return false;
+    }
+    v += 14;
+    uint8_t h[MCP__SHA256_BYTES];
+    mcp__sha256(v, strcspn(v, "&"), h);
+    char want[48];
+    size_t n = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < sizeof h; i++) {
+        acc = (acc << 8) | h[i];
+        for (bits += 8; bits >= 6; bits -= 6) {
+            want[n++] = b64[(acc >> (bits - 6)) & 63];
+        }
+    }
+    if (bits > 0) {
+        want[n++] = b64[(acc << (6 - bits)) & 63];
+    }
+    want[n] = '\0';
+    return strcmp(want, g_challenge) == 0;
+}
+
 static tsock listen_loopback(uint16_t *port)
 {
     tsock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -255,7 +295,7 @@ static void serve_as(void *arg)
             reply(s, 201, "{\"client_id\":\"dyn-1\",\"token_endpoint_auth_method\":\"none\"}");
         } else if (strncmp(req, "POST /token ", 12) == 0 &&
                    strstr(req, "grant_type=authorization_code") != NULL) {
-            if (strstr(req, "code=the-code") == NULL || strstr(req, "code_verifier=") == NULL ||
+            if (strstr(req, "code=the-code") == NULL || !pkce_ok(req) ||
                 strstr(req, "client_id=dyn-1") == NULL || strstr(req, "resource=") == NULL) {
                 atomic_fetch_add(&g_as.bad_requests, 1);
                 reply(s, 400, "{\"error\":\"invalid_grant\"}");
@@ -381,6 +421,16 @@ static mcp_status g_authorize_result;
 static mcp_oauth_client *g_reenter; /* set: approve() calls back into this client */
 static mcp_status g_reenter_status;
 
+/* How approve() spoils its redirect or the PKCE exchange that follows, to test the checks. */
+typedef enum {
+    SPOIL_NONE,
+    SPOIL_STATE,       /* a state from another flow */
+    SPOIL_STATE_TWICE, /* the right state, and a second one */
+    SPOIL_ISS,         /* an iss naming another issuer */
+    SPOIL_CHALLENGE,   /* the authorization server keeps a different challenge */
+} spoil_mode;
+static spoil_mode g_spoil;
+
 /* The value of query parameter @p name in @p url (still percent-encoded). */
 static bool query_param(const char *url, const char *name, char *out, size_t cap)
 {
@@ -412,6 +462,10 @@ static mcp_status approve(void *user, const char *url, const char *redirect_uri,
         !query_param(url, "resource", resource, sizeof resource)) {
         return MCP_ERR_PROTOCOL;
     }
+    if (g_spoil == SPOIL_CHALLENGE) {
+        out[0] = out[0] == 'A' ? 'B' : 'A';
+    }
+    save_challenge(out);
     if (!query_param(url, "scope", g_last_scope, sizeof g_last_scope)) {
         g_last_scope[0] = '\0';
     }
@@ -424,8 +478,13 @@ static mcp_status approve(void *user, const char *url, const char *redirect_uri,
         mcp_oauth_client_destroy(g_reenter); /* deferred until the flow returns */
         g_reenter = NULL;
     }
-    int n = snprintf(out, cap, "%s?code=the-code&state=%s&iss=http%%3A%%2F%%2F127.0.0.1%%3A%u",
-                     redirect_uri, state, (unsigned)g_as.port);
+    const char *extra = g_spoil == SPOIL_STATE_TWICE ? "&state=other" : "";
+    if (g_spoil == SPOIL_STATE) {
+        state[0] = state[0] == 'A' ? 'B' : 'A';
+    }
+    unsigned iss_port = g_spoil == SPOIL_ISS ? (unsigned)g_as.port + 1u : (unsigned)g_as.port;
+    int n = snprintf(out, cap, "%s?code=the-code&state=%s&iss=http%%3A%%2F%%2F127.0.0.1%%3A%u%s",
+                     redirect_uri, state, iss_port, extra);
     return n > 0 && (size_t)n < cap ? MCP_OK : MCP_ERR_BUFFER_TOO_SMALL;
 }
 
@@ -466,10 +525,12 @@ static mcp_status open_in_browser(void *user, const char *url)
 {
     (void)user;
     g_authorizations++;
-    char state[64];
-    if (!query_param(url, "state", state, sizeof state)) {
+    char state[64], challenge[64];
+    if (!query_param(url, "state", state, sizeof state) ||
+        !query_param(url, "code_challenge", challenge, sizeof challenge)) {
         return MCP_ERR_PROTOCOL;
     }
+    save_challenge(challenge);
     (void)snprintf(g_redirect_target, sizeof g_redirect_target,
                    "/callback?code=the-code&state=%s&iss=http%%3A%%2F%%2F127.0.0.1%%3A%u", state,
                    (unsigned)g_as.port);
@@ -936,6 +997,43 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     EXPECT_EQ(MCP_ERR_UNAUTHORIZED, call(c, "whoami", NULL, &http));
     EXPECT_TRUE(strstr(g_log, "abandoned") != NULL);
     mcp_client_destroy(c);
+    mcp_oauth_client_destroy(oc);
+    g_authorize_result = MCP_OK;
+
+    /*
+     * A redirect that does not answer this flow's request is refused before
+     * its code is exchanged, and so is a code exchanged with the wrong PKCE
+     * verifier.
+     */
+    static const struct {
+        spoil_mode mode;
+        const char *log;
+    } spoiled[] = {
+        {SPOIL_STATE, "state does not match"},
+        {SPOIL_STATE_TWICE, "repeats a parameter"},
+        {SPOIL_ISS, "is not the issuer"},
+    };
+    for (size_t i = 0; i < sizeof spoiled / sizeof spoiled[0]; i++) {
+        ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+        int grants = atomic_load(&g_as.code_grants);
+        g_spoil = spoiled[i].mode;
+        g_log[0] = '\0';
+        EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_oauth_client_authorize(oc, g_resource));
+        EXPECT_TRUE(strstr(g_log, spoiled[i].log) != NULL);
+        EXPECT_EQ(grants, atomic_load(&g_as.code_grants));
+        mcp_oauth_client_destroy(oc);
+    }
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    int grants = atomic_load(&g_as.code_grants);
+    int bad = atomic_load(&g_as.bad_requests);
+    g_spoil = SPOIL_CHALLENGE;
+    EXPECT_NE(MCP_OK, mcp_oauth_client_authorize(oc, g_resource));
+    EXPECT_EQ(grants, atomic_load(&g_as.code_grants));
+    EXPECT_EQ(bad + 1, atomic_load(&g_as.bad_requests));
+    /* The same client, unspoiled: the exchange succeeds, so the check is the verifier's. */
+    g_spoil = SPOIL_NONE;
+    EXPECT_EQ(MCP_OK, mcp_oauth_client_authorize(oc, g_resource));
+    EXPECT_EQ(grants + 1, atomic_load(&g_as.code_grants));
     mcp_oauth_client_destroy(oc);
 
     atomic_store(&g_as.stop, 1);

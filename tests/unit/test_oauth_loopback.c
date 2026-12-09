@@ -426,6 +426,58 @@ UTEST(oauth_loopback, times_out_and_cancels)
     mcp_oauth_loopback_destroy(lb);
 }
 
+#if defined(__linux__)
+#  include <errno.h>
+#  include <sys/resource.h>
+#  include <sys/wait.h>
+
+/*
+ * Out of descriptors, accept fails and leaves the connection queued, so the
+ * listener stays readable: the wait ends with MCP_ERR_IO instead of polling
+ * it again until the timeout. Run in a child, whose descriptors can be used up.
+ */
+UTEST(oauth_loopback, ends_when_accept_keeps_failing)
+{
+    mcp_oauth_loopback *lb = make_loopback(5000);
+    ASSERT_TRUE(lb != NULL);
+    const char *uri = mcp_oauth_loopback_redirect_uri(lb);
+    uint64_t t0 = mcp__mono_ms();
+    pid_t pid = fork();
+    ASSERT_NE(-1, (int)pid);
+    if (pid == 0) {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+            _exit(2);
+        }
+        rl.rlim_cur = rl.rlim_cur < 256 ? rl.rlim_cur : 256;
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+            _exit(3);
+        }
+        while (dup(0) >= 0) {
+        }
+        if (errno != EMFILE) {
+            _exit(4);
+        }
+        char out[256];
+        mcp_status st = mcp_oauth_loopback_authorize(lb, "https://as.example/authorize?state=s",
+                                                     uri, out, sizeof out);
+        _exit(st == MCP_ERR_IO ? 0 : st == MCP_ERR_TIMEOUT ? 5 : 6);
+    }
+    sleep_ms(100);
+    tsock s = tconnect(g_br.port); /* queued; the child cannot accept it */
+    EXPECT_TRUE(s != TBAD);
+    int status = 0;
+    EXPECT_EQ((int)pid, (int)waitpid(pid, &status, 0));
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+    EXPECT_LT(mcp__mono_ms() - t0, (uint64_t)4000);
+    if (s != TBAD) {
+        tclose(s);
+    }
+    mcp_oauth_loopback_destroy(lb);
+}
+#endif
+
 UTEST(oauth_loopback, opens_only_web_urls)
 {
     static const char *const bad[] = {
