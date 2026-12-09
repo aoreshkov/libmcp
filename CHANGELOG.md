@@ -32,6 +32,10 @@ Nothing has been released yet. The first release will be 0.1.0.
   `tools/call` after a HeaderMismatch error), subscriptions, cancellation, blocking wrappers, and
   an in-memory transport. An input handle held with `MCP_PENDING` stays valid until it is answered
   or failed, even if its request ends first; answering it then returns `MCP_ERR_CANCELLED`.
+  When several requests see an expired 2025-11-25 session, they all wait for the one new session
+  and are sent again. Before `initialized`, a server's `ping` is answered and other server
+  requests get `-32601`. `mcp_client_create` refuses `extra_capabilities` with a NULL pointer
+  and a nonzero length.
 - Optional Streamable HTTP client on libcurl (`mcp/http_client.h`).
 - Authorization for servers (`mcp/auth.h`): the Streamable HTTP endpoint can act as an OAuth 2.1
   resource server. It serves the Protected Resource Metadata document (RFC 9728) and answers

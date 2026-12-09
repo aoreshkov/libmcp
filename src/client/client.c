@@ -205,7 +205,14 @@ static mcp_status client_init(mcp_client *c)
     }
     c->era = c->legacy_version.len == 0 ? MCP__ERA_MODERN : MCP__ERA_UNKNOWN;
     c->o.versions = NULL;
-    c->o.extra_capabilities = mcp_arena_strdup(c->arena, c->o.extra_capabilities);
+    mcp_str extra = c->o.extra_capabilities;
+    if (extra.ptr == NULL && extra.len != 0) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    c->o.extra_capabilities = mcp_arena_strdup(c->arena, extra);
+    if (c->o.extra_capabilities.ptr == NULL && extra.len != 0) {
+        return MCP_ERR_NO_MEMORY;
+    }
     if (c->o.max_input_rounds == 0) {
         c->o.max_input_rounds = 8;
     }
@@ -1800,7 +1807,8 @@ static mcp_status reply_to_server(mcp_client *c, const mcp_json *id, mcp_str res
                                                                         : MCP_ERR_INVALID_ARGUMENT);
     mcp_json_builder_free(b);
     if (st == MCP_OK) {
-        st = send_text(c, MCP_STR(""), (mcp_str){text, len}, true);
+        /* Like initialize, a reply before initialized carries no protocol version. */
+        st = send_text(c, MCP_STR(""), (mcp_str){text, len}, c->era != MCP__ERA_INITIALIZING);
     }
     mcp__free(c->alloc, text);
     return st;
@@ -1817,6 +1825,22 @@ static mcp_status fail_server_input(mcp_client_input *in, mcp_status status)
                            unsupported ? MCP_RPC_METHOD_NOT_FOUND : MCP_RPC_INTERNAL_ERROR,
                            unsupported ? MCP_STR("Method not found")
                                        : mcp_str_from_cstr(mcp_status_str(status)));
+}
+
+/* Takes doc. Before initialized a server may only ping (2025-11-25 lifecycle). */
+static mcp_status answer_before_init(mcp_client *c, mcp_json_doc *doc, const mcp__rpc_msg *m)
+{
+    mcp_status st = MCP_OK;
+    if (m->id != NULL && str_is(m->method, MCP_METHOD_PING)) {
+        st = reply_to_server(c, m->id, MCP_STR("{}"), 0, MCP_STR(""));
+    } else if (m->id != NULL) {
+        mcp__client_warn(c, "refused a request from the server before initialized", m->method,
+                         NULL);
+        st = reply_to_server(c, m->id, (mcp_str){NULL, 0}, MCP_RPC_METHOD_NOT_FOUND,
+                             MCP_STR("Method not found"));
+    }
+    mcp_json_doc_free(doc);
+    return st == MCP_ERR_NO_MEMORY ? st : MCP_OK;
 }
 
 /* Takes doc. */
@@ -1912,6 +1936,9 @@ mcp_status mcp_client_deliver(mcp_client *c, uint64_t exchange, mcp_str message)
         if (c->era == MCP__ERA_LEGACY) {
             return handle_server_request(c, exchange, doc, &m);
         }
+        if (c->era == MCP__ERA_INITIALIZING) {
+            return answer_before_init(c, doc, &m);
+        }
         mcp__client_warn(c, "ignored a request from the server", m.method, NULL);
         break;
     case MCP__RPC_INVALID:
@@ -1947,8 +1974,12 @@ void mcp_client_exchange_end(mcp_client *c, uint64_t exchange, mcp_status status
         (void)rq_leave(rq);
         return;
     }
-    if (http_status == 404 && rq->legacy && rq->state == MCP__RQ_QUEUED) {
-        return; /* already waiting for the new session */
+    /* Another request saw the same expiry first: wait for its new session. */
+    if (http_status == 404 && rq->legacy && rq->kind == MCP__RQ_USER && rq->reinits == 0 &&
+        c->era == MCP__ERA_INITIALIZING) {
+        rq->reinits++;
+        rq->state = MCP__RQ_QUEUED;
+        return;
     }
     finish(rq, status != MCP_OK ? status : MCP_ERR_IO);
 }

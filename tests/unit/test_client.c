@@ -830,6 +830,63 @@ static void *short_copy(const void *src, size_t n)
     return p;
 }
 
+/* A legacy-only client whose initialize shows the capabilities it declares. */
+static mcp_status create_with_extra(script *s, mcp_str extra, const mcp_allocator *alloc,
+                                    mcp_client **out)
+{
+    memset(s, 0, sizeof *s);
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.send = s_send;
+    tr.destroy = s_destroy;
+    tr.ctx = s;
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("c");
+    o.info.version = MCP_STR("1");
+    static const mcp_str legacy[] = {{MCP_PROTOCOL_2025_11_25, sizeof MCP_PROTOCOL_2025_11_25 - 1}};
+    o.versions = legacy;
+    o.version_count = 1;
+    o.allocator = alloc;
+    o.extra_capabilities = extra;
+    return mcp_client_create(&o, &tr, out);
+}
+
+UTEST(client, extra_capabilities_copy_is_checked)
+{
+    script s;
+    mcp_client *c = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, create_with_extra(&s, (mcp_str){NULL, 5}, NULL, &c));
+    EXPECT_TRUE(c == NULL);
+    EXPECT_TRUE(s.destroyed);
+
+    /* Large enough to need its own arena block. Any failed allocation fails create. */
+    static char extra[4096];
+    int n = snprintf(extra, sizeof extra, "{\"extensions\":{\"x\":\"%3000s\"}}", "");
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof extra);
+    bool done = false;
+    for (long at = 0; at < 1000 && !done; at++) {
+        test_alloc ta;
+        test_alloc_init(&ta, at);
+        c = NULL;
+        mcp_status st = create_with_extra(&s, (mcp_str){extra, (size_t)n}, &ta.base, &c);
+        if (st == MCP_OK) {
+            done = ta.failures == 0;
+            ta.fail_at = -1; /* create passed it: the rest must not fail */
+            mcp_client_request *rq = NULL;
+            ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+            ASSERT_EQ(1u, s.count);
+            EXPECT_TRUE(has(s.msgs[0].body, "\"extensions\":{\"x\":"));
+            mcp_client_request_free(rq);
+            mcp_client_destroy(c);
+        } else {
+            EXPECT_EQ(MCP_ERR_NO_MEMORY, st);
+            EXPECT_TRUE(c == NULL);
+        }
+        script_free(&s);
+        EXPECT_EQ(0, ta.live);
+    }
+    EXPECT_TRUE(done);
+}
+
 UTEST(client, reads_only_the_callers_struct_size)
 {
     script s;
@@ -1674,6 +1731,74 @@ UTEST(client_era, legacy_server_requests_and_session_expiry)
     EXPECT_EQ(MCP_ERR_IO, mcp_client_request_status(t));
     EXPECT_EQ(404, mcp_client_request_http_status(t));
     EXPECT_EQ(3, g_session_calls);
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, concurrent_404s_wait_for_one_new_session)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, MCP_CLIENT_TRANSPORT_HTTP, legacy_only, 1);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *t1 = NULL;
+    mcp_client_request *t2 = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("a"), MCP_STR(""), NULL, &t1));
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("b"), MCP_STR(""), NULL, &t2));
+    ASSERT_EQ(MCP_OK, reply(&s, 0, init_ok));
+    ASSERT_EQ(4u, s.count); /* initialize, initialized, both calls */
+    EXPECT_TRUE(has(s.msgs[2].body, "\"name\":\"b\""));
+    EXPECT_TRUE(has(s.msgs[3].body, "\"name\":\"a\""));
+    /* Both calls hit the expired session; one new initialize serves both. */
+    mcp_client_exchange_end(c, s.msgs[2].exchange, MCP_ERR_IO, 404);
+    ASSERT_EQ(5u, s.count);
+    EXPECT_TRUE(has(s.msgs[4].body, "\"method\":\"initialize\""));
+    mcp_client_exchange_end(c, s.msgs[3].exchange, MCP_ERR_IO, 404);
+    EXPECT_FALSE(mcp_client_request_done(t1));
+    EXPECT_EQ(5u, s.count);
+    ASSERT_EQ(MCP_OK, reply(&s, 4, init_ok));
+    ASSERT_EQ(8u, s.count);
+    EXPECT_TRUE(has(s.msgs[6].body, "\"name\":\"b\""));
+    EXPECT_TRUE(has(s.msgs[7].body, "\"name\":\"a\""));
+    ASSERT_EQ(MCP_OK, reply(&s, 6, "\"result\":{\"content\":[]}"));
+    ASSERT_EQ(MCP_OK, reply(&s, 7, "\"result\":{\"content\":[]}"));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(t1));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(t2));
+    mcp_client_request_free(t1);
+    mcp_client_request_free(t2);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, ping_before_initialized_is_answered)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, MCP_CLIENT_TRANSPORT_HTTP, legacy_only, 1);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *t = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &t));
+    ASSERT_EQ(1u, s.count);
+    uint64_t ex = s.msgs[0].exchange;
+    /* 2025-11-25 lets the server ping before initialized. */
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, ex,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":\"p\","
+                                                 "\"method\":\"ping\"}")));
+    ASSERT_EQ(2u, s.count);
+    EXPECT_STREQ("{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"result\":{}}", s.msgs[1].body);
+    EXPECT_TRUE(hdr_of(&s.msgs[1], "MCP-Protocol-Version") == NULL);
+    /* Anything else is refused, even with a callback; notifications get nothing. */
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, ex,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":"
+                                                 "\"elicitation/create\",\"params\":{}}")));
+    ASSERT_EQ(3u, s.count);
+    EXPECT_TRUE(has(s.msgs[2].body, "\"id\":3,\"error\":{\"code\":-32601"));
+    ASSERT_EQ(MCP_OK,
+              mcp_client_deliver(c, ex, MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}")));
+    EXPECT_EQ(3u, s.count);
+    EXPECT_EQ(0, g_inputs);
+    ASSERT_EQ(MCP_OK, reply(&s, 0, init_ok));
+    ASSERT_EQ(5u, s.count);
+    EXPECT_TRUE(has(s.msgs[4].body, "\"method\":\"tools/list\""));
     mcp_client_request_free(t);
     mcp_client_destroy(c);
     script_free(&s);
