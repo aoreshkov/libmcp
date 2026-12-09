@@ -232,4 +232,4 @@ to defeat request smuggling and desynchronisation behind proxies:
   connection is closed.
 
 The parser and the adapter are fuzzed (`fuzz/fuzz_http.c`) together with the
-engine's header validation.
+engine's header validation and the requests of a session (`Mcp-Session-Id`).

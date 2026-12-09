@@ -1,0 +1,6 @@
+GET /mcp HTTP/1.1
+Host: localhost:3001
+Accept: text/event-stream
+Mcp-Session-Id: @SID@
+MCP-Protocol-Version: 2025-11-25
+

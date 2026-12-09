@@ -40,6 +40,13 @@ int main(int argc, char **argv)
             }
             len += got;
         }
+        if (ferror(f)) {
+            /* A directory, for one, opens but cannot be read: not an empty input. */
+            fprintf(stderr, "cannot read %s\n", argv[i]);
+            free(buf);
+            fclose(f);
+            return 1;
+        }
         fclose(f);
         (void)LLVMFuzzerTestOneInput(buf, len);
         free(buf);

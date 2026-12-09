@@ -13,7 +13,11 @@ shift
 port=${MCP_CONFORMANCE_PORT:-3001}
 "$server" --port "$port" &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT INT TERM
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+# Stop on Ctrl-C or TERM (the EXIT trap still stops the server); without these
+# the remaining requirement sets would run against a dead server.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 i=0
 until curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; do
   i=$((i + 1))

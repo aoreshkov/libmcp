@@ -1,0 +1,3 @@
+L{"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":"x://fixed"}}
+{"jsonrpc":"2.0","id":3,"method":"resources/subscribe","params":{"uri":"x://t/a?q=1"}}
+{"jsonrpc":"2.0","id":4,"method":"resources/unsubscribe","params":{"uri":"x://t/a?q=1"}}
