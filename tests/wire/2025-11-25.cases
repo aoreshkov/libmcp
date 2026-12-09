@@ -266,3 +266,8 @@ expect JSONRPCErrorResponse
   "id": 17,
   "error": {"code": -32601, "message": "Method not found: resources/subscribe"}
 }
+
+case prompts/get argument longer than the example's buffer
+send {"jsonrpc":"2.0","id":18,"method":"prompts/get","params":{"name":"greet","arguments":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}
+expect JSONRPCErrorResponse
+{"jsonrpc": "2.0", "id": 18, "error": {"code": -32602, "message": "Input too long"}}

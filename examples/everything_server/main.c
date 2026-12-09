@@ -52,6 +52,18 @@ static const unsigned char png_bytes[] = {
 
 static mcp_http_server *g_http;
 
+/* snprintf returns the length the whole text needs, which is past the end of
+   the buffer when the text was cut. Never send that many bytes: refuse a cut
+   text instead, so neither stack memory nor a split character reaches the
+   client. */
+static mcp_status formatted(mcp_call *call, const char *buf, size_t cap, int n, mcp_str *out)
+{
+    bool cut = n < 0 || (size_t)n >= cap;
+    *out = (mcp_str){buf, cut ? 0 : (size_t)n};
+    return cut ? mcp_call_fail(call, MCP_RPC_INVALID_PARAMS, MCP_STR("Input too long"), NULL)
+               : MCP_OK;
+}
+
 static void sleep_ms(unsigned ms)
 {
 #if defined(_WIN32)
@@ -90,7 +102,9 @@ static mcp_status text4(mcp_call *call, const char *a, mcp_str x, const char *b,
 {
     char buf[512];
     int n = snprintf(buf, sizeof buf, "%s%.*s%s%.*s", a, (int)x.len, x.ptr, b, (int)y.len, y.ptr);
-    return mcp_call_add_text(call, (mcp_str){buf, n > 0 ? (size_t)n : 0});
+    mcp_str out;
+    TRY(formatted(call, buf, sizeof buf, n, &out));
+    return mcp_call_add_text(call, out);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -484,7 +498,9 @@ static mcp_status t_mrtr_roots(mcp_call *call, void *user)
     if (n >= 0) {
         char buf[64];
         int len = snprintf(buf, sizeof buf, "Found %ld root(s)", n);
-        return mcp_call_add_text(call, (mcp_str){buf, len > 0 ? (size_t)len : 0});
+        mcp_str out;
+        TRY(formatted(call, buf, sizeof buf, len, &out));
+        return mcp_call_add_text(call, out);
     }
     TRY(ask_roots(call, "client_roots"));
     return MCP_INPUT_REQUIRED;
@@ -544,7 +560,9 @@ static mcp_status t_mrtr_multiple(mcp_call *call, void *user)
         char buf[512];
         int n = snprintf(buf, sizeof buf, "Name: %.*s; Greeting: %.*s; Roots: %ld", (int)name.len,
                          name.ptr, (int)greeting.len, greeting.ptr, roots);
-        return mcp_call_add_text(call, (mcp_str){buf, n > 0 ? (size_t)n : 0});
+        mcp_str out;
+        TRY(formatted(call, buf, sizeof buf, n, &out));
+        return mcp_call_add_text(call, out);
     }
     TRY(ask_text(call, "user_name", "What is your name?", "name"));
     TRY(ask_sampling(call, "greeting", "Generate a greeting", 50));
@@ -565,8 +583,10 @@ static mcp_status t_mrtr_multi_round(mcp_call *call, void *user)
             elicited(mcp_call_input_response(call, MCP_STR("step1")), "name", &value)) {
             char next[300];
             int n = snprintf(next, sizeof next, "round:2:%.*s", (int)value.len, value.ptr);
+            mcp_str st_next;
+            TRY(formatted(call, next, sizeof next, n, &st_next));
             TRY(ask_text(call, "step2", "Step 2: What is your favorite color?", "color"));
-            TRY(mcp_call_set_state(call, next, n > 0 ? (size_t)n : 0));
+            TRY(mcp_call_set_state(call, st_next.ptr, st_next.len));
             return MCP_INPUT_REQUIRED;
         }
         if (st.len > 8 && memcmp(st.ptr, "round:2:", 8) == 0 &&
@@ -641,10 +661,11 @@ static mcp_status r_template(mcp_call *call, void *user)
     mcp_json_mut *o = mcp_json_mut_object(jb);
     char data[160];
     int n = snprintf(data, sizeof data, "Data for ID: %.*s", (int)id.len, id.ptr);
+    mcp_str text_data;
+    TRY(formatted(call, data, sizeof data, n, &text_data));
     TRY(mcp_json_mut_obj_put(jb, o, MCP_STR("id"), mcp_json_mut_string(jb, id)));
     TRY(mcp_json_mut_obj_put(jb, o, MCP_STR("templateTest"), mcp_json_mut_bool(jb, true)));
-    TRY(mcp_json_mut_obj_put(jb, o, MCP_STR("data"),
-                             mcp_json_mut_string(jb, (mcp_str){data, n > 0 ? (size_t)n : 0})));
+    TRY(mcp_json_mut_obj_put(jb, o, MCP_STR("data"), mcp_json_mut_string(jb, text_data)));
     char *out = NULL;
     size_t out_len = 0;
     TRY(mcp_json_mut_write(jb, o, NULL, &out, &out_len));
@@ -683,7 +704,9 @@ static mcp_status p_with_args(mcp_call *call, void *user)
     char buf[512];
     int n = snprintf(buf, sizeof buf, "Prompt with arguments: arg1='%.*s', arg2='%.*s'", (int)a.len,
                      a.ptr, (int)b.len, b.ptr);
-    return mcp_call_add_message_text(call, MCP_ROLE_USER, (mcp_str){buf, n > 0 ? (size_t)n : 0});
+    mcp_str out;
+    TRY(formatted(call, buf, sizeof buf, n, &out));
+    return mcp_call_add_message_text(call, MCP_ROLE_USER, out);
 }
 
 static mcp_status p_embedded_resource(mcp_call *call, void *user)
@@ -724,8 +747,9 @@ static mcp_status p_mrtr(mcp_call *call, void *user)
         char buf[512];
         int n =
             snprintf(buf, sizeof buf, "Prompt with context: %.*s", (int)context.len, context.ptr);
-        return mcp_call_add_message_text(call, MCP_ROLE_USER,
-                                         (mcp_str){buf, n > 0 ? (size_t)n : 0});
+        mcp_str out;
+        TRY(formatted(call, buf, sizeof buf, n, &out));
+        return mcp_call_add_message_text(call, MCP_ROLE_USER, out);
     }
     TRY(ask_text(call, "user_context", "What context should the prompt use?", "context"));
     return MCP_INPUT_REQUIRED;
@@ -965,13 +989,17 @@ int main(int argc, char **argv)
         st = mcp_http_server_create(srv, &ho, &g_http);
     }
     if (st == MCP_OK) {
-        signal(SIGINT, on_signal);
-        signal(SIGTERM, on_signal);
+        (void)signal(SIGINT, on_signal);
+        (void)signal(SIGTERM, on_signal);
         fprintf(stderr, "everything_server: listening on http://%s:%u/mcp\n",
                 ho.host != NULL ? ho.host : "127.0.0.1", (unsigned)mcp_http_server_port(g_http));
         st = mcp_http_server_run(g_http);
-        mcp_http_server_destroy(g_http);
+        /* The handlers must not reach the server once it is freed. */
+        (void)signal(SIGINT, SIG_DFL);
+        (void)signal(SIGTERM, SIG_DFL);
+        mcp_http_server *hs = g_http;
         g_http = NULL;
+        mcp_http_server_destroy(hs);
     }
     if (srv != NULL) {
         mcp_server_end_subscriptions(srv);
