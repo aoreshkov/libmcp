@@ -249,23 +249,23 @@ mcp_status mcp_client_create(const mcp_client_options *options,
         return st;
     }
     /* Only the struct_size bytes the caller has are read; later fields keep their defaults. */
-    mcp_client_options defaults = MCP_CLIENT_OPTIONS_INIT;
-    mcp_client_options o = defaults;
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
     memcpy(&o, options, options->struct_size);
-    if (options->struct_size < offsetof(mcp_client_options, limits) + sizeof(mcp_json_limits)) {
-        o.limits = defaults.limits;
-    }
     o.struct_size = (uint32_t)sizeof o;
+    mcp_json_limits limits;
+    mcp_status lst = mcp__json_limits_resolve(o.limits, &limits);
     const mcp_allocator *alloc = mcp__alloc_or_default(o.allocator);
-    mcp_client *c = mcp__calloc(alloc, 1, sizeof *c);
+    mcp_client *c = lst == MCP_OK ? mcp__calloc(alloc, 1, sizeof *c) : NULL;
     if (c == NULL) {
         if (transport->destroy != NULL) {
             transport->destroy(transport->ctx);
         }
-        return MCP_ERR_NO_MEMORY;
+        return lst != MCP_OK ? lst : MCP_ERR_NO_MEMORY;
     }
     c->alloc = alloc;
     c->o = o;
+    c->limits = limits;
+    c->o.limits = &c->limits;
     memcpy(&c->tr, transport, transport->struct_size);
     c->tr.struct_size = (uint32_t)sizeof c->tr;
     c->http = (c->tr.flags & MCP_CLIENT_TRANSPORT_HTTP) != 0;
@@ -1908,7 +1908,7 @@ mcp_status mcp_client_deliver(mcp_client *c, uint64_t exchange, mcp_str message)
         return MCP_ERR_INVALID_ARGUMENT;
     }
     mcp_json_doc *doc = NULL;
-    mcp_status st = mcp_json_parse(message.ptr, message.len, &c->o.limits, c->alloc, &doc, NULL);
+    mcp_status st = mcp_json_parse(message.ptr, message.len, &c->limits, c->alloc, &doc, NULL);
     if (st == MCP_ERR_NO_MEMORY) {
         return st;
     }

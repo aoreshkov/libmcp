@@ -157,4 +157,25 @@ static inline void mcp__free(const mcp_allocator *a, void *ptr)
     ((p) != NULL && (p)->struct_size > sizeof(type) ? MCP_ERR_UNSUPPORTED                          \
                                                     : MCP_ERR_INVALID_ARGUMENT)
 
+/* An extensible struct the library fills in (such as a transport from its constructor): the caller
+ * sets its struct_size first, which must at least cover the struct_size member. */
+#define MCP__OUT_VALID(p) ((p) != NULL && (p)->struct_size >= sizeof(uint32_t))
+
+/* Writes the first min(caller's struct_size, @p size) bytes of @p src to @p out, a struct that
+ * MCP__OUT_VALID accepted, and sets its struct_size (the first member) to that count. An older
+ * caller's shorter struct is never written past its end. */
+static inline void mcp__out_copy(void *out, const void *src, size_t size)
+{
+    uint32_t have;
+    memcpy(&have, out, sizeof have);
+    uint32_t n = have < size ? have : (uint32_t)size;
+    memcpy(out, src, n);
+    memcpy(out, &n, sizeof n);
+}
+
+/* Copies the struct_size bytes of @p in over the defaults into @p out (NULL @p in: the defaults).
+ * Fails as MCP__OPTS_ERROR would for a bad struct_size. */
+struct mcp_json_limits;
+mcp_status mcp__json_limits_resolve(const struct mcp_json_limits *in, struct mcp_json_limits *out);
+
 #endif /* MCP_INTERNAL_H */

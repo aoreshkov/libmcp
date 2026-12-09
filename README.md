@@ -19,7 +19,7 @@ protocol revision **2026-07-28** (stateless) and also supports **2025-11-25** pe
 Design goals (see [docs/PLAN.md](docs/PLAN.md)):
 
 - **I/O-free protocol engine.** Bytes in, bytes out. Works with any event loop, thread pool or transport.
-- **Portable C.** Public headers are C11 and C++-compatible; the implementation is C17. The core has no OS dependencies.
+- **Portable C.** Public headers are C11 and work from C++11 on; the implementation is C17. The core has no OS dependencies.
 - **Secure by default.** Strict parsing, resource limits on all untrusted input, fuzzed continuously, hardened builds.
 - **Small, permissive dependencies.** Vendored yyjson; optional libcurl for the HTTP client.
 

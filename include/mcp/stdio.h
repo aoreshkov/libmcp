@@ -33,7 +33,7 @@ typedef struct mcp_stdio_options {
     size_t max_line_bytes;
 } mcp_stdio_options;
 
-#define MCP_STDIO_OPTIONS_INIT {.struct_size = (uint32_t)sizeof(mcp_stdio_options)}
+#define MCP_STDIO_OPTIONS_INIT MCP_STRUCT_INIT(mcp_stdio_options)
 
 /**
  * Serves @p srv (already started) until end of input. @p options may be NULL.
@@ -79,13 +79,13 @@ typedef struct mcp_stdio_client_options {
 } mcp_stdio_client_options;
 
 #define MCP_STDIO_CLIENT_OPTIONS_INIT                                                              \
-    {.struct_size = (uint32_t)sizeof(mcp_stdio_client_options), .read_fd = -1, .write_fd = -1}
+    MCP_STRUCT_INIT2(mcp_stdio_client_options, read_fd, -1, write_fd, -1)
 
 /**
- * Launches the server and returns a transport for mcp_client_create(). The
- * client sends newline-delimited messages on the server's stdin and reads
- * its stdout. Destroying the client closes stdin, waits, then terminates the
- * server.
+ * Launches the server and returns a transport for mcp_client_create(). Set
+ * @p out to #MCP_CLIENT_TRANSPORT_INIT first. The client sends newline-delimited messages on the
+ * server's stdin and reads its stdout. Destroying the client closes stdin, waits, then terminates
+ * the server.
  *
  * On Windows the server runs in a Job Object, where the system allows one,
  * that is killed when the client is destroyed or exits, so processes the

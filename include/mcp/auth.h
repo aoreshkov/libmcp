@@ -123,7 +123,7 @@ typedef struct mcp_auth_resource_options {
     void *ctx;                           /**< Passed to both callbacks. */
 } mcp_auth_resource_options;
 
-#define MCP_AUTH_RESOURCE_OPTIONS_INIT {.struct_size = (uint32_t)sizeof(mcp_auth_resource_options)}
+#define MCP_AUTH_RESOURCE_OPTIONS_INIT MCP_STRUCT_INIT(mcp_auth_resource_options)
 
 MCP_END_DECLS
 

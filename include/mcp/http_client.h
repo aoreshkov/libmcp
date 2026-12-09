@@ -43,11 +43,12 @@ typedef struct mcp_http_client_options {
     mcp_oauth_client *oauth;
 } mcp_http_client_options;
 
-#define MCP_HTTP_CLIENT_OPTIONS_INIT {.struct_size = (uint32_t)sizeof(mcp_http_client_options)}
+#define MCP_HTTP_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_http_client_options)
 
 /**
- * Creates a transport for mcp_client_create(). Fails with
- * #MCP_ERR_UNSUPPORTED when libmcp was built without libcurl.
+ * Creates a transport for mcp_client_create(). Set @p out to
+ * #MCP_CLIENT_TRANSPORT_INIT first. Fails with #MCP_ERR_UNSUPPORTED when
+ * libmcp was built without libcurl.
  */
 MCP_NODISCARD MCP_API mcp_status
 mcp_http_client_transport_create(const mcp_http_client_options *options, mcp_client_transport *out);

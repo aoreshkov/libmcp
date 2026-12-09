@@ -18,6 +18,11 @@ libmcp follows [Semantic Versioning 2.0.0](https://semver.org/).
 - Handles are opaque; their layout is never public.
 - Option structs start with `uint32_t struct_size`. The library accepts smaller (older) structs,
   filling defaults for missing fields, and rejects larger (newer) ones with `MCP_ERR_UNSUPPORTED`.
+- A struct the library fills in, such as the transport a constructor returns, works the same way
+  in reverse: the caller sets `struct_size` with the `*_INIT` macro first, and the library writes
+  only that many bytes.
+- One extensible struct never embeds another by value, which would move the outer struct's later
+  fields when the inner one grows. It points to it instead, with NULL meaning the defaults.
 - Enum values are never renumbered; new values are appended.
 - Only `mcp_*` symbols are exported; everything else has hidden visibility.
 

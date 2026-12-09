@@ -43,7 +43,7 @@ static mcp_client *launch(const char *const *argv)
     mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
     so.argv = argv;
     so.shutdown_timeout_ms = 500;
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     if (mcp_stdio_client_transport_create(&so, &tr) != MCP_OK) {
         return NULL;
     }
@@ -106,8 +106,13 @@ UTEST(stdio_client, newer_options_are_unsupported)
     mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
     so.argv = argv;
     so.struct_size = (uint32_t)(sizeof so + 8);
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_stdio_client_transport_create(&so, &tr));
+    /* An output transport not set to MCP_CLIENT_TRANSPORT_INIT is refused before any launch. */
+    so.struct_size = (uint32_t)sizeof so;
+    tr.struct_size = 0;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_stdio_client_transport_create(&so, &tr));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_stdio_client_transport_create(&so, NULL));
 }
 
 UTEST(stdio_client, calls_rounds_progress_and_cancel)
@@ -339,7 +344,7 @@ UTEST(stdio_client, working_directory_and_environment)
     so.envp = envp;
     so.cwd = dir;
     so.shutdown_timeout_ms = 500;
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     mcp_status st = mcp_stdio_client_transport_create(&so, &tr);
     if (st == MCP_ERR_UNSUPPORTED) {
         return; /* no posix_spawn_file_actions_addchdir_np in this C library */
@@ -396,7 +401,7 @@ static void expect_launch_failure(int *utest_result, const char *const *argv, mc
 {
     mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
     so.argv = argv;
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     mcp_status st = mcp_stdio_client_transport_create(&so, &tr);
     if (st == MCP_OK) {
         /* posix_spawn may report a missing program only through the child's exit. */
@@ -419,7 +424,7 @@ UTEST(stdio_client, launch_errors)
     static const char *const not_on_path[] = {"libmcp-no-such-server-7f3a", NULL};
     expect_launch_failure(utest_result, not_on_path, MCP_ERR_NOT_FOUND);
 
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     mcp_stdio_client_options none = MCP_STDIO_CLIENT_OPTIONS_INIT;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_stdio_client_transport_create(&none, &tr));
     static const char *const empty[] = {NULL};
@@ -439,7 +444,7 @@ UTEST(stdio_client, windows_refuses_batch_files_and_descriptors)
     static const char *const argv[] = {".\\mcp_stdio_client_test.cmd", "a&b", NULL};
     mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
     so.argv = argv;
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_stdio_client_transport_create(&so, &tr));
     (void)remove(script);
 

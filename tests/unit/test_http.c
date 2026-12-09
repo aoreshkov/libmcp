@@ -1101,7 +1101,9 @@ UTEST(http_server, unread_responses_do_not_spin_and_time_out)
     o.idle_timeout_ms = 200; /* the stale deadline the loop used to spin on */
     o.drain_timeout_ms = 500;
     o.max_header_bytes = 1024;
-    o.http.max_body_bytes = 1024; /* a small input buffer: the jam comes sooner */
+    mcp_http_options ho = MCP_HTTP_OPTIONS_INIT;
+    ho.max_body_bytes = 1024; /* a small input buffer: the jam comes sooner */
+    o.http = &ho;
     mcp_http_server *hs = NULL;
     ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
     uint16_t port = mcp_http_server_port(hs);
@@ -1162,6 +1164,23 @@ UTEST(http_server, unread_responses_do_not_spin_and_time_out)
 }
 #endif
 
+/* The adapter options the built-in server points at get the usual struct_size checks. */
+UTEST(http_server, adapter_options_struct_size_is_checked)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+    mcp_http_options ho = {0}; /* struct_size left at 0 */
+    o.http = &ho;
+    mcp_http_server *hs = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_server_create(srv, &o, &hs));
+    EXPECT_TRUE(hs == NULL);
+    ho.struct_size = (uint32_t)(sizeof ho + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_http_server_create(srv, &o, &hs));
+    EXPECT_TRUE(hs == NULL);
+    mcp_server_destroy(srv);
+}
+
 /* With max_body_bytes at SIZE_MAX the input limit saturates instead of wrapping. */
 UTEST(http_server, accepts_the_largest_body_limit)
 {
@@ -1170,7 +1189,9 @@ UTEST(http_server, accepts_the_largest_body_limit)
     mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
     o.workers = 1;
     o.header_timeout_ms = 300;
-    o.http.max_body_bytes = SIZE_MAX;
+    mcp_http_options ho = MCP_HTTP_OPTIONS_INIT;
+    ho.max_body_bytes = SIZE_MAX;
+    o.http = &ho;
     mcp_http_server *hs = NULL;
     ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
     mcp__thread th;
@@ -1716,7 +1737,9 @@ UTEST(http_auth, builtin_server_routes_the_metadata)
     a.audiences = audiences;
     a.audience_count = 1;
     mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
-    o.http.auth = &a;
+    mcp_http_options ho = MCP_HTTP_OPTIONS_INIT;
+    ho.auth = &a;
+    o.http = &ho;
     o.workers = 1;
     mcp_http_server *hs = NULL;
     ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));

@@ -393,7 +393,7 @@ int main(int argc, char **argv)
         mcp_json_parse(context, strlen(context), NULL, NULL, &ctx, NULL) != MCP_OK) {
         ctx = NULL;
     }
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     mcp_status st;
     mcp_oauth_client *oauth = NULL;
     if (strcmp(argv[1], "--stdio") == 0) {

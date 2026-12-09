@@ -1138,7 +1138,10 @@ static mcp_status t_send(void *ctx, const mcp_client_message *msg)
 mcp_status mcp_stdio_client_transport_create(const mcp_stdio_client_options *options,
                                              mcp_client_transport *out)
 {
-    if (out == NULL || !MCP__OPTS_VALID(options, mcp_stdio_client_options)) {
+    if (!MCP__OUT_VALID(out)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (!MCP__OPTS_VALID(options, mcp_stdio_client_options)) {
         return MCP__OPTS_ERROR(options, mcp_stdio_client_options);
     }
     mcp_stdio_client_options o = MCP_STDIO_CLIENT_OPTIONS_INIT;
@@ -1167,6 +1170,6 @@ mcp_status mcp_stdio_client_transport_create(const mcp_stdio_client_options *opt
     tr.poll = t_poll;
     tr.destroy = t_destroy;
     tr.ctx = t;
-    *out = tr;
+    mcp__out_copy(out, &tr, sizeof tr);
     return MCP_OK;
 }

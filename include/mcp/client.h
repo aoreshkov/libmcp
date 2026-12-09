@@ -133,7 +133,14 @@ typedef struct mcp_client_transport {
     void (*session)(void *ctx, mcp_str protocol_version);
 } mcp_client_transport;
 
-#define MCP_CLIENT_TRANSPORT_INIT {.struct_size = (uint32_t)sizeof(mcp_client_transport)}
+/**
+ * Initializes a transport, either one the application fills in or the @p out
+ * of a transport constructor (mcp_memory_transport_create(),
+ * mcp_stdio_client_transport_create(), mcp_http_client_transport_create()).
+ * A constructor writes only the struct_size bytes the caller set and refuses
+ * a struct_size of 0 with #MCP_ERR_INVALID_ARGUMENT.
+ */
+#define MCP_CLIENT_TRANSPORT_INIT MCP_STRUCT_INIT(mcp_client_transport)
 
 /**
  * Hands one inbound JSON-RPC message to the engine. @p exchange is the
@@ -205,7 +212,8 @@ typedef struct mcp_client_options {
     const mcp_str *versions;
     /** 0: #MCP_PROTOCOL_LATEST, then 2025-11-25, 2025-06-18 and 2025-03-26. */
     size_t version_count;
-    mcp_json_limits limits; /**< Limits applied to every inbound message. */
+    /** Limits applied to every inbound message, copied by create. NULL: #MCP_JSON_LIMITS_INIT. */
+    const mcp_json_limits *limits;
     /** Answers `elicitation/create`; declares the `elicitation` (form) capability. */
     mcp_client_input_fn on_elicit;
     bool elicit_url; /**< Also declare URL-mode elicitation. Requires @ref on_elicit. */
@@ -233,8 +241,7 @@ typedef struct mcp_client_options {
     void *platform_user; /**< Passed to @ref now_ms_fn. */
 } mcp_client_options;
 
-#define MCP_CLIENT_OPTIONS_INIT                                                                    \
-    {.struct_size = (uint32_t)sizeof(mcp_client_options), .limits = MCP_JSON_LIMITS_INIT}
+#define MCP_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_client_options)
 
 /**
  * Creates a client that owns @p transport (copied). The transport is
@@ -313,8 +320,7 @@ typedef struct mcp_client_request_options {
     bool bypass_cache; /**< Ignore cached results (the response may still be cached). */
 } mcp_client_request_options;
 
-#define MCP_CLIENT_REQUEST_OPTIONS_INIT                                                            \
-    {.struct_size = (uint32_t)sizeof(mcp_client_request_options)}
+#define MCP_CLIENT_REQUEST_OPTIONS_INIT MCP_STRUCT_INIT(mcp_client_request_options)
 
 /**
  * Starts a request. @p params is a JSON object (text), or empty for `{}`;
@@ -496,7 +502,7 @@ typedef struct mcp_server mcp_server;
  * embedding. With @p http true it behaves like Streamable HTTP: the server
  * sees the request metadata headers and validates them, and each request is
  * its own cancellable exchange. Otherwise it behaves like stdio. The server
- * must outlive the client.
+ * must outlive the client. Set @p out to #MCP_CLIENT_TRANSPORT_INIT first.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_memory_transport_create(mcp_server *server, bool http,
                                                              mcp_client_transport *out);

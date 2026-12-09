@@ -114,8 +114,9 @@ struct mcp_session {
 
 struct mcp_server {
     const mcp_allocator *alloc;
-    mcp_arena *arena; /* server-lifetime copies */
-    mcp_server_options opts;
+    mcp_arena *arena;        /* server-lifetime copies */
+    mcp_server_options opts; /* opts.limits points at limits */
+    mcp_json_limits limits;
     mcp_str *versions; /* stateless revisions, preferred first */
     size_t version_count;
     mcp_str *legacy_versions; /* session-based revisions, preferred first */
@@ -285,9 +286,17 @@ MCP__HIDDEN void mcp__send_and_free(const mcp_sink *sink, mcp_json_builder *b, m
 MCP__HIDDEN void mcp__conn_remove(mcp_conn *conn, mcp_call *call);
 MCP__HIDDEN void mcp__conn_unref(mcp_conn *conn);
 
-/* subs.c: subscriptions/listen */
+/* Whether the caller may watch @p uri (mcp_server_options.subscribe_check; none: yes). */
+static inline bool mcp__subscribe_allowed(const mcp_server *srv, mcp_str uri, const mcp_inbound *in)
+{
+    return srv->opts.subscribe_check == NULL ||
+           srv->opts.subscribe_check(srv->opts.subscribe_user, uri, in->principal, in->scopes);
+}
+
+/* subs.c: subscriptions/listen. URIs the caller may not watch are left out of the filter. */
 MCP__HIDDEN mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **doc,
-                                     const mcp_json *id, const mcp_json *params, mcp_conn *conn);
+                                     const mcp_json *id, const mcp_json *params,
+                                     const mcp_inbound *in);
 /* Ends subscriptions detached from a connection (a NULL-terminated cnext chain),
    with their final response if graceful. */
 MCP__HIDDEN void mcp__sub_end_chain(mcp__sub *chain, bool graceful);

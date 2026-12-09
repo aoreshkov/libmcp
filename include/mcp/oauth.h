@@ -177,7 +177,7 @@ typedef struct mcp_oauth_client_options {
     void (*save_registration)(void *user, const mcp_oauth_credentials *registration);
 } mcp_oauth_client_options;
 
-#define MCP_OAUTH_CLIENT_OPTIONS_INIT {.struct_size = (uint32_t)sizeof(mcp_oauth_client_options)}
+#define MCP_OAUTH_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_oauth_client_options)
 
 /**
  * Creates an OAuth client. Fails with #MCP_ERR_UNSUPPORTED when libmcp was
@@ -272,8 +272,7 @@ typedef struct mcp_oauth_loopback_options {
     void *user; /**< Passed to open_url. */
 } mcp_oauth_loopback_options;
 
-#define MCP_OAUTH_LOOPBACK_OPTIONS_INIT                                                            \
-    {.struct_size = (uint32_t)sizeof(mcp_oauth_loopback_options)}
+#define MCP_OAUTH_LOOPBACK_OPTIONS_INIT MCP_STRUCT_INIT(mcp_oauth_loopback_options)
 
 /**
  * Starts listening at `127.0.0.1`. @p options may be NULL for the defaults.

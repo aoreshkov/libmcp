@@ -964,7 +964,10 @@ static void h_destroy(void *ctx)
 mcp_status mcp_http_client_transport_create(const mcp_http_client_options *options,
                                             mcp_client_transport *out)
 {
-    if (out == NULL || !MCP__OPTS_VALID(options, mcp_http_client_options)) {
+    if (!MCP__OUT_VALID(out)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (!MCP__OPTS_VALID(options, mcp_http_client_options)) {
         return MCP__OPTS_ERROR(options, mcp_http_client_options);
     }
     /* Only the struct_size bytes the caller has are read; later fields keep their defaults. */
@@ -1015,7 +1018,7 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
     tr.session = h_session;
     tr.ctx = t;
     tr.flags = MCP_CLIENT_TRANSPORT_HTTP;
-    *out = tr;
+    mcp__out_copy(out, &tr, sizeof tr);
     return MCP_OK;
 }
 

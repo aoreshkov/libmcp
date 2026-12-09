@@ -34,7 +34,7 @@ so it can be proposed as an official SDK later.
 
 ## Coding standard (summary)
 
-- C17 implementation; public headers C11 + C++-compatible. No VLAs, no compiler extensions in headers.
+- C17 implementation; public headers C11, and usable from C++11 on (`tests/headers/cxx.cpp` is built as C++11, 17 and 20). No VLAs, no compiler extensions in headers.
 - Public symbols `mcp_*`, internal `mcp__*` (hidden). Macros `MCP_*`.
 - Every fallible function returns `mcp_status`; no `errno`, no global state, no `abort()` in the library.
 - All size arithmetic through the checked helpers in `src/core/internal.h`.

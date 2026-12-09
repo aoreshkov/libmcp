@@ -10,6 +10,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as described 
 
 Nothing has been released yet. The first release will be 0.1.0.
 
+### Changed
+
+Migration notes for code written against earlier snapshots of `main`:
+
+- `mcp_server_options.limits` and `mcp_client_options.limits` are now `const mcp_json_limits *`,
+  and `mcp_http_server_options.http` is `const mcp_http_options *`. NULL means the defaults, and
+  create copies the struct. Instead of `o.limits.max_depth = 32;`, set up an `mcp_json_limits`
+  with `MCP_JSON_LIMITS_INIT`, change it, and pass `o.limits = &lim;`. A by-value member would
+  have moved the later fields of the outer struct whenever the inner struct grew. The client now
+  refuses a bad `limits.struct_size` at create, as the server already did.
+- The transport constructors (`mcp_memory_transport_create`, `mcp_stdio_client_transport_create`
+  and `mcp_http_client_transport_create`) need `out` set to `MCP_CLIENT_TRANSPORT_INIT` first.
+  They write only its `struct_size` bytes, so an application built against an older, shorter
+  `mcp_client_transport` is never written past its end. A `struct_size` of 0 is refused with
+  `MCP_ERR_INVALID_ARGUMENT`.
+- The `*_INIT` macros now work from C++11 on: in C++ they expand to a lambda that
+  value-initializes the struct and sets its members, instead of designated initializers, which
+  C++ has only from C++20 (and then warns about the members left out).
+
 ### Added
 
 - Core library (`mcp/core.h`, `mcp/json.h`): status codes, string slices, strict UTF-8 validation,
@@ -21,6 +40,9 @@ Nothing has been released yet. The first release will be 0.1.0.
   `subscriptions/listen`, and runtime list changes. `mcp_server_create` refuses an invalid
   `limits.struct_size`. An `mcp_call_set_state` refused for size keeps the earlier state. On a
   2025-11-25 or older session, a missing client capability is answered with `-32602` (HTTP 200).
+  An optional `subscribe_check` callback decides which resource URIs a caller may watch, given
+  its principal and scopes: a refused `resources/subscribe` gets the same error as an unknown
+  resource, and a `subscriptions/listen` filter leaves the URI out of its acknowledgement.
 - stdio transport (`mcp/stdio.h`) for servers and clients. The client launches the server with
   `posix_spawnp` on POSIX, or on Windows with `CreateProcessW` in a Job Object over overlapped pipes.
   Its pipes are created close-on-exec where `pipe2` exists, so a process spawned on another thread

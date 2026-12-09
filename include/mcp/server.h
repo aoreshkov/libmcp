@@ -70,8 +70,9 @@ typedef struct mcp_server_options {
      * either era turns that era off.
      */
     const mcp_str *versions;
-    size_t version_count;            /**< 0: 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26. */
-    mcp_json_limits limits;          /**< Limits applied to every inbound message. */
+    size_t version_count; /**< 0: 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26. */
+    /** Limits applied to every inbound message, copied by create. NULL: #MCP_JSON_LIMITS_INIT. */
+    const mcp_json_limits *limits;
     size_t page_size;                /**< Items per list page. Default 100. */
     mcp_cache_hint discover_cache;   /**< `ttlMs`/`cacheScope` of `server/discover`. */
     mcp_cache_hint list_cache;       /**< Default hint of list results and resource reads. */
@@ -96,6 +97,19 @@ typedef struct mcp_server_options {
     unsigned list_changed;
     /** Declares `resources.subscribe`: clients may watch resources for updates. */
     bool resource_updates;
+    /**
+     * Decides whether the caller may watch @p uri, for `resources/subscribe`
+     * and for each URI of a `subscriptions/listen` filter. @p principal and
+     * @p scopes are those of the request (empty without authorization).
+     * Return false to refuse: `resources/subscribe` gets the same error as
+     * an unknown resource, and a listen filter leaves the URI out of what it
+     * acknowledges. Refuse unknown and forbidden URIs alike, so a refusal
+     * does not tell the client which resources exist. Called on the
+     * dispatching thread; must not call back into the server. NULL: every
+     * URI is accepted, including resources not added yet.
+     */
+    bool (*subscribe_check)(void *user, mcp_str uri, mcp_str principal, mcp_str scopes);
+    void *subscribe_user; /**< Passed to @ref subscribe_check. */
 } mcp_server_options;
 
 #define MCP_SERVER_OPTIONS_INIT                                                                    \
@@ -105,7 +119,7 @@ typedef struct mcp_server_options {
      {NULL, 0},                                                                                    \
      NULL,                                                                                         \
      0,                                                                                            \
-     MCP_JSON_LIMITS_INIT,                                                                         \
+     NULL,                                                                                         \
      100,                                                                                          \
      {0, MCP_CACHE_PRIVATE},                                                                       \
      {0, MCP_CACHE_PRIVATE},                                                                       \
@@ -121,7 +135,9 @@ typedef struct mcp_server_options {
      NULL,                                                                                         \
      NULL,                                                                                         \
      0u,                                                                                           \
-     false}
+     false,                                                                                        \
+     NULL,                                                                                         \
+     NULL}
 
 MCP_NODISCARD MCP_API mcp_status mcp_server_create(const mcp_server_options *options,
                                                    mcp_server **out);
@@ -180,7 +196,7 @@ typedef struct mcp_tool_def {
     void *user;
 } mcp_tool_def;
 
-#define MCP_TOOL_DEF_INIT {.struct_size = (uint32_t)sizeof(mcp_tool_def)}
+#define MCP_TOOL_DEF_INIT MCP_STRUCT_INIT(mcp_tool_def)
 
 /** A static resource. */
 typedef struct mcp_resource_def {
@@ -200,7 +216,7 @@ typedef struct mcp_resource_def {
     void *user;
 } mcp_resource_def;
 
-#define MCP_RESOURCE_DEF_INIT {.struct_size = (uint32_t)sizeof(mcp_resource_def), .size = -1}
+#define MCP_RESOURCE_DEF_INIT MCP_STRUCT_INIT1(mcp_resource_def, size, -1)
 
 /** A resource template (RFC 6570). Reads of matching URIs go to its handler. */
 typedef struct mcp_resource_template_def {
@@ -219,7 +235,7 @@ typedef struct mcp_resource_template_def {
     void *user;
 } mcp_resource_template_def;
 
-#define MCP_RESOURCE_TEMPLATE_DEF_INIT {.struct_size = (uint32_t)sizeof(mcp_resource_template_def)}
+#define MCP_RESOURCE_TEMPLATE_DEF_INIT MCP_STRUCT_INIT(mcp_resource_template_def)
 
 typedef struct mcp_prompt_arg {
     mcp_str name; /**< Required. */
@@ -241,7 +257,7 @@ typedef struct mcp_prompt_def {
     void *user;
 } mcp_prompt_def;
 
-#define MCP_PROMPT_DEF_INIT {.struct_size = (uint32_t)sizeof(mcp_prompt_def)}
+#define MCP_PROMPT_DEF_INIT MCP_STRUCT_INIT(mcp_prompt_def)
 
 MCP_NODISCARD MCP_API mcp_status mcp_server_add_tool(mcp_server *srv, const mcp_tool_def *def);
 MCP_NODISCARD MCP_API mcp_status mcp_server_add_resource(mcp_server *srv,
@@ -333,7 +349,7 @@ typedef struct mcp_inbound {
     mcp_str scopes;
 } mcp_inbound;
 
-#define MCP_INBOUND_INIT {.struct_size = (uint32_t)sizeof(mcp_inbound)}
+#define MCP_INBOUND_INIT MCP_STRUCT_INIT(mcp_inbound)
 
 /**
  * Processes one inbound message. Returns #MCP_OK if the exchange finished
