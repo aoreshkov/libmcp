@@ -56,6 +56,9 @@ MCP__HIDDEN mcp__http_parse mcp__http_parse_head(const char *buf, size_t len,
 /* Case-insensitive ASCII comparison. */
 MCP__HIDDEN bool mcp__http_ieq(mcp_str a, mcp_str b);
 
+/* A URL host that names loopback: localhost, [::1] or 127.x.y.z. */
+MCP__HIDDEN bool mcp__http_host_is_loopback(mcp_str host);
+
 /* First header named `name`, or NULL. */
 MCP__HIDDEN const mcp_header *mcp__http_find(const mcp_header *headers, size_t count, mcp_str name);
 

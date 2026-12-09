@@ -15,6 +15,7 @@
 
 #include <string.h>
 
+#include "http_parser.h"
 #include "internal.h"
 #include "oauth_internal.h"
 
@@ -727,23 +728,6 @@ static size_t add_scopes(mcp__buf *b, mcp_str add, bool *ok)
     return n;
 }
 
-/* localhost, [::1] or 127.x.y.z. */
-static bool host_loopback(mcp_str h)
-{
-    if (ci_eq(h, MCP_STR("localhost")) || mcp_str_eq(h, MCP_STR("[::1]"))) {
-        return true;
-    }
-    if (h.len < 4 || memcmp(h.ptr, "127.", 4) != 0) {
-        return false;
-    }
-    for (size_t i = 4; i < h.len; i++) {
-        if (h.ptr[i] != '.' && (h.ptr[i] < '0' || h.ptr[i] > '9')) {
-            return false;
-        }
-    }
-    return true;
-}
-
 /*
  * An https URL, or with @p loopback_http http to a loopback host (RFC 8252
  * §8.3); no fragment. URLs that a server's challenge or metadata names get
@@ -757,7 +741,8 @@ static bool url_secure(mcp_str s, oc_url *u, bool loopback_http)
     if (!url_parse(s, u) || u->fragment) {
         return false;
     }
-    return ci_eq(u->scheme, MCP_STR("https")) || (loopback_http && host_loopback(u->host));
+    return ci_eq(u->scheme, MCP_STR("https")) ||
+           (loopback_http && mcp__http_host_is_loopback(u->host));
 }
 
 bool mcp__oauth_url_secure(const char *url)
@@ -769,7 +754,7 @@ bool mcp__oauth_url_secure(const char *url)
 static bool url_local(const char *s)
 {
     oc_url u;
-    return s != NULL && url_parse(mcp_str_from_cstr(s), &u) && host_loopback(u.host);
+    return s != NULL && url_parse(mcp_str_from_cstr(s), &u) && mcp__http_host_is_loopback(u.host);
 }
 
 /* ---- HTTP ----------------------------------------------------------------------------- */

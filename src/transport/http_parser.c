@@ -53,6 +53,22 @@ bool mcp__http_ieq(mcp_str a, mcp_str b)
     return true;
 }
 
+bool mcp__http_host_is_loopback(mcp_str host)
+{
+    if (mcp__http_ieq(host, MCP_STR("localhost")) || mcp_str_eq(host, MCP_STR("[::1]"))) {
+        return true;
+    }
+    if (host.len < 4 || memcmp(host.ptr, "127.", 4) != 0) {
+        return false;
+    }
+    for (size_t i = 4; i < host.len; i++) {
+        if (host.ptr[i] != '.' && (host.ptr[i] < '0' || host.ptr[i] > '9')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 const mcp_header *mcp__http_find(const mcp_header *headers, size_t count, mcp_str name)
 {
     for (size_t i = 0; i < count; i++) {

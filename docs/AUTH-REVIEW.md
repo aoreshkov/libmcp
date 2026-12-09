@@ -7,7 +7,16 @@ phase P5 in [PLAN.md](PLAN.md) and must be done before 1.0.
 
 - **Repository:** <https://github.com/aoreshkov/libmcp>
 - **Commit under review:** fixed when the review starts. The module has had an internal pre-review
-  by the authors' tooling, and its fixes are in.
+  by the authors' tooling, and its fixes are in. A later whole-SDK review made these changes to
+  the module, which are worth a look:
+  - The resource server and the OAuth client share one loopback-host test,
+    `mcp__http_host_is_loopback` in `src/transport/http_parser.c`. The resource server now accepts
+    any `127.x.y.z`, as the client already did.
+  - The resource server leaves trailing slashes out of the derived metadata URI, as the client does.
+  - The loopback helper's wait ends with `MCP_ERR_IO` when `accept` fails in a lasting way, such as
+    running out of descriptors (`mcp__sock_accept_retry` in `src/transport/sock.h`).
+  - New tests: the redirect's `state`, repeated parameters and `iss`, and a test authorization
+    server that checks the PKCE S256 challenge.
 - **Licence:** Apache-2.0
 - **Reporting:** for anything exploitable, use the private channel described in
   [SECURITY.md](../SECURITY.md). Everything else can go in a written report or in issues.
@@ -18,7 +27,7 @@ About 3,800 lines in all.
 
 | Part | Files | What it does |
 |---|---|---|
-| Resource server | `src/auth/rs.c`, `src/auth/auth_internal.h`, `include/mcp/auth.h`; the hooks in `src/transport/http.c` (`mcp__auth_rs_*`, `respond_auth`) | Bearer checks for an MCP server. Serves the Protected Resource Metadata (RFC 9728). Answers `400`, `401` and `403` per RFC 6750. Hands the token to the integrator's `verify` callback, then checks audience (RFC 8707) and expiry itself. Binds the subject into MRTR `requestState` and legacy sessions. |
+| Resource server | `src/auth/rs.c`, `src/auth/auth_internal.h`, `include/mcp/auth.h`, `mcp__http_host_is_loopback` in `src/transport/http_parser.c`; the hooks in `src/transport/http.c` (`mcp__auth_rs_*`, `respond_auth`) | Bearer checks for an MCP server. Serves the Protected Resource Metadata (RFC 9728). Answers `400`, `401` and `403` per RFC 6750. Hands the token to the integrator's `verify` callback, then checks audience (RFC 8707) and expiry itself. Binds the subject into MRTR `requestState` and legacy sessions. |
 | OAuth 2.1 client | `src/auth/oauth_client.c`, `src/auth/oauth_internal.h`, `include/mcp/oauth.h`; the hooks in `src/transport/http_client.c` (`auth_headers`, `run_auth`, the 401/403 handling, `WWW-Authenticate` capture) | Discovery: PRM, then RFC 8414 or OpenID metadata. Then PKCE S256, `state`, RFC 9207 `iss`, RFC 8707 `resource`, pre-registered clients, Client ID Metadata Documents, Dynamic Client Registration (RFC 7591), refresh, and step-up on `insufficient_scope`. Tokens are held in memory and reported to the application for storage. libcurl does all HTTPS. |
 | Loopback redirect helper | `src/auth/loopback.c`, the loopback part of `include/mcp/oauth.h`, `src/transport/sock.h` | The RFC 8252 §7.3 redirect listener on `127.0.0.1`, and a browser launcher: `xdg-open` through `sh`, `/usr/bin/open`, or `ShellExecuteW`. |
 
@@ -122,7 +131,8 @@ tests/conformance/run_client.sh                      # auth/* client scenarios, 
 ```
 
 - `tests/unit/test_oauth.c` runs the client end to end against the library's own resource server,
-  a minimal authorization server, and a scripted browser.
+  a minimal authorization server that checks PKCE S256, and a scripted browser. It also feeds the
+  client redirects with a wrong `state`, a repeated `state` and a foreign `iss`.
 - `tests/unit/test_oauth_loopback.c` covers the redirect helper and the launcher.
 - The conformance suite runs 39 `auth/*` client scenarios: 25 for 2026-07-28 and 14 for 2025-11-25.
   All of them pass in CI.

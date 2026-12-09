@@ -1695,6 +1695,24 @@ UTEST(http_auth, options_are_validated)
     EXPECT_TRUE(mcp_str_eq(mcp_http_endpoint_metadata_path(ep),
                            MCP_STR("/.well-known/oauth-protected-resource")));
     mcp_http_endpoint_destroy(ep);
+    /* Any 127.x.y.z host is loopback, as for the OAuth client; another http host is not. */
+    a.resource = MCP_STR("http://127.0.0.2:8080/mcp");
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &ep));
+    mcp_http_endpoint_destroy(ep);
+    a.resource = MCP_STR("http://127.example:8080/mcp");
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_endpoint_create(srv, &o, &ep));
+    /* Trailing slashes are left out of the derived URI, as the client leaves them out. */
+    a.resource = MCP_STR("https://mcp.example.com/mcp//");
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &ep));
+    EXPECT_TRUE(mcp_str_eq(mcp_http_endpoint_metadata_path(ep),
+                           MCP_STR("/.well-known/oauth-protected-resource/mcp")));
+    {
+        resp r;
+        EXPECT_EQ(401, call_with(ep, NULL, "text", &r));
+        EXPECT_TRUE(strstr(r.headers, "resource_metadata=\"" PRM_URL "\"") != NULL);
+    }
+    mcp_http_endpoint_destroy(ep);
+    a.resource = MCP_STR("http://127.0.0.1:8080/");
     a.metadata_url = MCP_STR("https://mcp.example.com/meta/prm.json");
     ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &ep));
     EXPECT_TRUE(mcp_str_eq(mcp_http_endpoint_metadata_path(ep), MCP_STR("/meta/prm.json")));

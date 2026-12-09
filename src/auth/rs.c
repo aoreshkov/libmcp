@@ -161,16 +161,11 @@ static bool parse_url(mcp_str u, url_parts *p)
     return h != 0;
 }
 
-static bool loopback(mcp_str host)
-{
-    return mcp__http_ieq(host, MCP_STR("localhost")) || mcp_str_eq(host, MCP_STR("127.0.0.1")) ||
-           mcp_str_eq(host, MCP_STR("[::1]"));
-}
-
 /* https, or http on a loopback host. */
 static bool server_url(mcp_str u, url_parts *p)
 {
-    return parse_url(u, p) && (mcp__http_ieq(p->scheme, MCP_STR("https")) || loopback(p->host));
+    return parse_url(u, p) &&
+           (mcp__http_ieq(p->scheme, MCP_STR("https")) || mcp__http_host_is_loopback(p->host));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -259,10 +254,17 @@ static mcp_status build_metadata(mcp__auth_rs *rs, const mcp_auth_resource_optio
     return rs->metadata.ptr != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
 }
 
-/* The path-inserted well-known URI (RFC 9728 section 3.1), and its path. */
+/*
+ * The path-inserted well-known URI (RFC 9728 section 3.1), and its path.
+ * Trailing slashes are dropped from the resource path, as the client does
+ * when it derives the same URI.
+ */
 static mcp_status derive_metadata_url(mcp__auth_rs *rs, const url_parts *res)
 {
-    mcp_str path = mcp_str_eq(res->path, MCP_STR("/")) ? MCP_STR("") : res->path;
+    mcp_str path = res->path;
+    while (path.len != 0 && path.ptr[path.len - 1] == '/') {
+        path.len--;
+    }
     size_t wk = sizeof MCP__AUTH_WELL_KNOWN - 1;
     size_t head = res->scheme.len + 3 + res->authority.len;
     char *p = mcp_arena_alloc(rs->arena, head + wk + path.len + 1, 1);

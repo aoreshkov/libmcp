@@ -90,6 +90,43 @@ static inline bool mcp__sock_would_block(void)
 #endif
 }
 
+/*
+ * After a failed accept(): true when trying again later can succeed without
+ * help, because nothing was pending or the failure belonged to one connection
+ * that is gone from the queue. False for a lasting failure such as running
+ * out of descriptors or buffers: the connection stays queued, so the
+ * listening socket stays readable and a loop that polls it again would spin.
+ */
+static inline bool mcp__sock_accept_retry(void)
+{
+    if (mcp__sock_would_block()) {
+        return true;
+    }
+#if defined(_WIN32)
+    int e = WSAGetLastError();
+    return e == WSAECONNRESET || e == WSAECONNABORTED;
+#else
+    switch (errno) {
+    case ECONNABORTED:
+    case EPROTO:
+    case EPERM: /* Linux: refused by a firewall rule */
+#  if defined(__linux__)
+    /* Linux passes the new connection's pending network errors to accept. */
+    case ENETDOWN:
+    case ENOPROTOOPT:
+    case EHOSTDOWN:
+    case ENONET:
+    case EHOSTUNREACH:
+    case EOPNOTSUPP:
+    case ENETUNREACH:
+#  endif
+        return true;
+    default:
+        return false;
+    }
+#endif
+}
+
 static inline long mcp__sock_recv(mcp__sock s, void *buf, size_t len)
 {
 #if defined(_WIN32)

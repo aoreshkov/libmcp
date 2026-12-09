@@ -96,7 +96,7 @@ typedef struct mcp_auth_resource_options {
     /**
      * The canonical URI of the MCP endpoint (RFC 8707), as clients reach it:
      * `https://mcp.example.com/mcp`. `http` is accepted for loopback hosts
-     * only. Required.
+     * (`localhost`, `127.x.y.z`, `[::1]`) only. Required.
      */
     mcp_str resource;
     /** Issuer identifiers of the authorization servers. At least one. */
@@ -115,7 +115,8 @@ typedef struct mcp_auth_resource_options {
     mcp_str resource_documentation; /**< URL of developer documentation. Optional. */
     /**
      * Where the metadata document is served. Empty: the path-inserted
-     * well-known URI, `https://mcp.example.com/.well-known/oauth-protected-resource/mcp`.
+     * well-known URI, `https://mcp.example.com/.well-known/oauth-protected-resource/mcp`,
+     * with any trailing slash of the resource path left out, as clients do.
      */
     mcp_str metadata_url;
     mcp_auth_verify_fn verify;           /**< Required. */

@@ -50,7 +50,9 @@ Nothing has been released yet. The first release will be 0.1.0.
   scopes. Handlers get the subject from `mcp_call_principal()` and the scopes from
   `mcp_call_has_scope()`. HTTP sessions are now bound to the principal that started them, so the
   subject must be unique across the issuers `verify` accepts. A grant setter that fails leaves
-  the grant unchanged.
+  the grant unchanged. `http` resources are accepted on any `127.x.y.z` host, as in the OAuth
+  client. The derived metadata URI leaves out trailing slashes of the resource path, as clients
+  do, so `https://h/mcp/` serves its metadata at `/.well-known/oauth-protected-resource/mcp`.
 - Authorization for clients (`mcp/oauth.h`, with libcurl): set `mcp_http_client_options.oauth`
   and the transport sends a Bearer token, authorizing when the server answers `401` or `403`.
   It discovers the Protected Resource Metadata and the authorization server metadata (RFC 9728,
@@ -76,7 +78,9 @@ Nothing has been released yet. The first release will be 0.1.0.
   URI and the `authorize` callback: it listens at `127.0.0.1` (RFC 8252), opens the system browser
   (`mcp_oauth_open_browser()`), and captures the redirect that carries the request's `state`. It
   works without libcurl. When every connection slot is busy, a new connection replaces a silent
-  one, so another local process can't keep the browser out.
+  one, so another local process can't keep the browser out. When connections can't be accepted
+  at all, for example because the process is out of file descriptors, the wait fails with
+  `MCP_ERR_IO` instead of spinning until it times out.
 - Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
   GET stream), input requests sent as server-to-client requests, a client era probe with
   `initialize` fallback, and SSE resumption.
