@@ -50,6 +50,25 @@ if(MCP_HAS_HTTP_CLIENT)
 else()
   set(MCP_PC_REQUIRES_PRIVATE "")
 endif()
+# The .pc file finds the prefix from its own directory, so the install can be
+# moved. Climb as many levels as CMAKE_INSTALL_LIBDIR/pkgconfig has (lib/pkgconfig
+# is two, the multiarch lib/x86_64-linux-gnu/pkgconfig three). An absolute libdir
+# or includedir cannot be moved: it is written as it is.
+if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+  set(MCP_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+  set(MCP_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+else()
+  file(RELATIVE_PATH _mcp_pc_up "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+    "${CMAKE_INSTALL_PREFIX}")
+  string(REGEX REPLACE "/$" "" _mcp_pc_up "${_mcp_pc_up}")
+  set(MCP_PC_PREFIX "\${pcfiledir}/${_mcp_pc_up}")
+  set(MCP_PC_LIBDIR "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
+endif()
+if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+  set(MCP_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+else()
+  set(MCP_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
 configure_file("${PROJECT_SOURCE_DIR}/cmake/mcp.pc.in" "${PROJECT_BINARY_DIR}/mcp.pc" @ONLY)
 install(FILES "${PROJECT_BINARY_DIR}/mcp.pc" DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 
