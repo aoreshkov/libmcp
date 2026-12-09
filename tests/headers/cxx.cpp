@@ -2,7 +2,9 @@
 // Public headers must be consumable from C++11 on, with every *_INIT macro
 // expanding to the same values as in C. Built once per standard (see
 // tests/CMakeLists.txt) and run as a test; nothing is linked from libmcp.
-#include <cstdio>
+// <stdio.h>, not <cstdio>: the MSVC C++ library refuses a clang-cl older than
+// the one it was built for, and the C runtime headers carry no such check.
+#include <stdio.h>
 
 #include "mcp/mcp.h"
 
@@ -11,7 +13,7 @@ static int failures = 0;
 #define CHECK(cond)                                                                                \
     do {                                                                                           \
         if (!(cond)) {                                                                             \
-            std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #cond);                        \
+            fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #cond);                             \
             failures++;                                                                            \
         }                                                                                          \
     } while (0)
@@ -78,7 +80,7 @@ int main()
     CHECK(tr.struct_size == sizeof tr && tr.send == nullptr);
 
     if (failures == 0) {
-        std::printf("C++ %ld: all initializers match\n", static_cast<long>(__cplusplus));
+        printf("C++ %ld: all initializers match\n", static_cast<long>(__cplusplus));
     }
     return failures == 0 ? 0 : 1;
 }
