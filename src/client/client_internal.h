@@ -131,8 +131,9 @@ struct mcp_client_request {
 
 struct mcp_client {
     const mcp_allocator *alloc;
-    mcp_arena *arena; /* options that live as long as the client */
-    mcp_client_options o;
+    mcp_arena *arena;     /* options that live as long as the client */
+    mcp_client_options o; /* o.limits points at limits */
+    mcp_json_limits limits;
     mcp_client_transport tr;
     bool http;
     mcp_str *versions;

@@ -1304,7 +1304,8 @@ static void handle_set_level(const exchange *ex, mcp_session *s, const mcp_json 
     ex_result(ex, mcp_json_mut_object(ex->b));
 }
 
-static void handle_subscribe(const exchange *ex, mcp_session *s, const mcp_json *params, bool on)
+static void handle_subscribe(const exchange *ex, const mcp_inbound *in, const mcp_json *params,
+                             bool on)
 {
     mcp_str uri;
     if (mcp_json_get_string(mcp_json_obj_get(params, MCP_STR("uri")), &uri) != MCP_OK ||
@@ -1313,6 +1314,17 @@ static void handle_subscribe(const exchange *ex, mcp_session *s, const mcp_json 
                  NULL);
         return;
     }
+    if (on && !mcp__subscribe_allowed(ex->srv, uri, in)) {
+        /* Answered like an unknown resource, so a refusal does not reveal that it exists. */
+        mcp_json_mut *data = mcp_json_mut_object(ex->b);
+        if (mcp_json_mut_obj_put(ex->b, data, MCP_STR("uri"), mcp_json_mut_string(ex->b, uri)) !=
+            MCP_OK) {
+            data = NULL;
+        }
+        ex_error(ex, MCP_RPC_INVALID_PARAMS, MCP_STR("Resource not found"), data);
+        return;
+    }
+    mcp_session *s = in->session;
     mcp_status st = mcp__session_subscribe(s, uri, on);
     if (st == MCP_ERR_LIMIT_EXCEEDED) {
         ex_error(ex, MCP_RPC_INVALID_PARAMS, MCP_STR("Too many resource subscriptions"), NULL);
@@ -1358,7 +1370,7 @@ static mcp_status handle_legacy_request(exchange *ex, mcp_json_doc **doc, const 
         break;
     case MCP__M_RESOURCES_SUBSCRIBE:
     case MCP__M_RESOURCES_UNSUBSCRIBE:
-        handle_subscribe(ex, s, msg->params, method == MCP__M_RESOURCES_SUBSCRIBE);
+        handle_subscribe(ex, in, msg->params, method == MCP__M_RESOURCES_SUBSCRIBE);
         break;
     case MCP__M_TOOLS_LIST:
         handle_list(ex, msg->params, &ex->cat->tools, "tools");
@@ -1445,7 +1457,7 @@ static mcp_status handle_request(exchange *ex, mcp_json_doc **doc, const mcp__rp
         handle_list(ex, msg->params, &ex->cat->prompts, "prompts");
         break;
     case MCP__M_SUBSCRIPTIONS_LISTEN: {
-        mcp_status st = mcp__sub_open(srv, ex->sink, doc, msg->id, msg->params, in->conn);
+        mcp_status st = mcp__sub_open(srv, ex->sink, doc, msg->id, msg->params, in);
         if (st == MCP_PENDING || st == MCP_OK) {
             return st; /* open, or already ended (its connection was closing) */
         }
@@ -1489,8 +1501,8 @@ mcp_status mcp_server_dispatch(mcp_server *srv, const mcp_inbound *in, const mcp
 
     mcp_json_doc *doc = NULL;
     mcp_json_error jerr;
-    mcp_status st = mcp_json_parse(in->message.ptr, in->message.len, &srv->opts.limits, srv->alloc,
-                                   &doc, &jerr);
+    mcp_status st =
+        mcp_json_parse(in->message.ptr, in->message.len, &srv->limits, srv->alloc, &doc, &jerr);
     mcp_status result = MCP_OK;
     if (st == MCP_ERR_NO_MEMORY) {
         ex_error(&ex, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);

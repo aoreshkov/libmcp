@@ -23,10 +23,12 @@ o.healthz = true;                /* GET /healthz → 200, for the proxy's health
    browser access (Origin). Without these, only loopback names are accepted. */
 static const mcp_str hosts[]   = {MCP_STR_INIT("mcp.example.com")};
 static const mcp_str origins[] = {MCP_STR_INIT("https://app.example.com")};
-o.http.allowed_hosts = hosts;
-o.http.allowed_host_count = 1;
-o.http.allowed_origins = origins;
-o.http.allowed_origin_count = 1;
+mcp_http_options http = MCP_HTTP_OPTIONS_INIT;  /* copied by mcp_http_server_create */
+http.allowed_hosts = hosts;
+http.allowed_host_count = 1;
+http.allowed_origins = origins;
+http.allowed_origin_count = 1;
+o.http = &http;
 
 mcp_http_server *hs;
 if (mcp_http_server_create(srv, &o, &hs) == MCP_OK) {

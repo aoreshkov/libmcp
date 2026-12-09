@@ -114,7 +114,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     o.on_roots = answer;
     o.now_ms_fn = now;
     o.request_timeout_ms = 5000;
-    o.limits.max_depth = 32;
+    static const mcp_json_limits limits = {.struct_size = (uint32_t)sizeof limits,
+                                           .max_depth = 32,
+                                           .max_input_bytes = (size_t)4 * 1024 * 1024,
+                                           .max_string_bytes = (size_t)1024 * 1024,
+                                           .max_container_items = 100000};
+    o.limits = &limits;
     static const mcp_str legacy[] = {{"2025-11-25", 10}, {"2025-06-18", 10}};
     if ((data[0] & 2) != 0) {
         o.versions = legacy;

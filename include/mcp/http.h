@@ -79,7 +79,7 @@ typedef struct mcp_http_options {
     const mcp_auth_resource_options *auth;
 } mcp_http_options;
 
-#define MCP_HTTP_OPTIONS_INIT {.struct_size = (uint32_t)sizeof(mcp_http_options)}
+#define MCP_HTTP_OPTIONS_INIT MCP_STRUCT_INIT(mcp_http_options)
 
 /** One HTTP request, as received. Everything is borrowed for the call. */
 typedef struct mcp_http_request {
@@ -96,7 +96,7 @@ typedef struct mcp_http_request {
     mcp_str principal;
 } mcp_http_request;
 
-#define MCP_HTTP_REQUEST_INIT {.struct_size = (uint32_t)sizeof(mcp_http_request)}
+#define MCP_HTTP_REQUEST_INIT MCP_STRUCT_INIT(mcp_http_request)
 
 /** Pass as @p body_len to ::mcp_http_responder.start for a streamed body. */
 #define MCP_HTTP_STREAM SIZE_MAX
@@ -199,22 +199,21 @@ typedef struct mcp_http_server mcp_http_server;
 
 typedef struct mcp_http_server_options {
     uint32_t struct_size;
-    const char *host;           /**< Address to bind. NULL: "127.0.0.1". */
-    uint16_t port;              /**< 0: an ephemeral port (see mcp_http_server_port()). */
-    const char *path;           /**< MCP endpoint path. NULL: "/mcp". */
-    mcp_http_options http;      /**< Adapter options. */
-    unsigned workers;           /**< Handler threads. 0: 4. */
-    size_t max_connections;     /**< Further connections wait in the backlog. 0: 256. */
-    size_t max_header_bytes;    /**< Request line and headers. 0: 16 KiB. */
-    uint32_t header_timeout_ms; /**< To receive a complete request. 0: 10 s. */
-    uint32_t idle_timeout_ms;   /**< Keep-alive idle time. 0: 60 s. */
-    uint32_t sse_keepalive_ms;  /**< Comment interval on open streams. 0: 15 s. */
-    uint32_t drain_timeout_ms;  /**< On stop, wait for in-flight responses. 0: 10 s. */
-    bool healthz;               /**< Answer `GET /healthz` with 200. */
+    const char *host;             /**< Address to bind. NULL: "127.0.0.1". */
+    uint16_t port;                /**< 0: an ephemeral port (see mcp_http_server_port()). */
+    const char *path;             /**< MCP endpoint path. NULL: "/mcp". */
+    const mcp_http_options *http; /**< Adapter options, copied by create. NULL: the defaults. */
+    unsigned workers;             /**< Handler threads. 0: 4. */
+    size_t max_connections;       /**< Further connections wait in the backlog. 0: 256. */
+    size_t max_header_bytes;      /**< Request line and headers. 0: 16 KiB. */
+    uint32_t header_timeout_ms;   /**< To receive a complete request. 0: 10 s. */
+    uint32_t idle_timeout_ms;     /**< Keep-alive idle time. 0: 60 s. */
+    uint32_t sse_keepalive_ms;    /**< Comment interval on open streams. 0: 15 s. */
+    uint32_t drain_timeout_ms;    /**< On stop, wait for in-flight responses. 0: 10 s. */
+    bool healthz;                 /**< Answer `GET /healthz` with 200. */
 } mcp_http_server_options;
 
-#define MCP_HTTP_SERVER_OPTIONS_INIT                                                               \
-    {.struct_size = (uint32_t)sizeof(mcp_http_server_options), .http = MCP_HTTP_OPTIONS_INIT}
+#define MCP_HTTP_SERVER_OPTIONS_INIT MCP_STRUCT_INIT(mcp_http_server_options)
 
 /** Binds and listens. @p options may be NULL. */
 MCP_NODISCARD MCP_API mcp_status mcp_http_server_create(mcp_server *srv,

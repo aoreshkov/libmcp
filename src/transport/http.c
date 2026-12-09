@@ -1007,7 +1007,7 @@ mcp_status mcp_http_handle(mcp_http_endpoint *ep, const mcp_http_request *req,
     bool post = mcp_str_eq(req->method, MCP_STR("POST"));
     mcp_str body = post && req->body.len <= ep->max_body ? req->body : MCP_STR("");
     mcp__auth_outcome ao;
-    mcp__auth_rs_check(ep->auth, h, hn, body, &ep->srv->opts.limits, (int64_t)time(NULL), &ao);
+    mcp__auth_rs_check(ep->auth, h, hn, body, &ep->srv->limits, (int64_t)time(NULL), &ao);
     mcp_status st = MCP_OK;
     if (ao.status != 0) {
         respond_auth(res, &ao);

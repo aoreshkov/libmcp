@@ -82,16 +82,24 @@ include(CheckLanguage)
 check_language(CXX)
 if(CMAKE_CXX_COMPILER)
   enable_language(CXX)
-  add_library(mcp_header_cxx OBJECT headers/cxx.cpp)
-  target_include_directories(mcp_header_cxx PRIVATE
-    "${PROJECT_SOURCE_DIR}/include" "${MCP_GENERATED_INCLUDE_DIR}")
-  set_target_properties(mcp_header_cxx PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS OFF)
-  if(MSVC)
-    target_compile_options(mcp_header_cxx PRIVATE /W4 /permissive-)
-  else()
-    target_compile_options(mcp_header_cxx PRIVATE -Wall -Wextra -Wpedantic
-      $<$<BOOL:${MCP_WARNINGS_AS_ERRORS}>:-Werror>)
-  endif()
+  # The oldest supported standard, the first with constexpr lambdas, and the first with
+  # designated initializers. MSVC has no C++11 mode: its oldest is C++14.
+  foreach(std 11 17 20)
+    set(t mcp_header_cxx${std})
+    add_executable(${t} headers/cxx.cpp)
+    target_include_directories(${t} PRIVATE
+      "${PROJECT_SOURCE_DIR}/include" "${MCP_GENERATED_INCLUDE_DIR}")
+    set_target_properties(${t} PROPERTIES CXX_STANDARD ${std} CXX_STANDARD_REQUIRED ON
+      CXX_EXTENSIONS OFF)
+    if(MSVC)
+      target_compile_options(${t} PRIVATE /W4 /permissive- /Zc:__cplusplus
+        $<$<BOOL:${MCP_WARNINGS_AS_ERRORS}>:/WX>)
+    else()
+      target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic
+        $<$<BOOL:${MCP_WARNINGS_AS_ERRORS}>:-Werror>)
+    endif()
+    add_test(NAME header_cxx${std} COMMAND ${t})
+  endforeach()
 endif()
 
 # ---- Schema validator (test-only) -------------------------------------------------

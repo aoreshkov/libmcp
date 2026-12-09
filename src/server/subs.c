@@ -137,8 +137,8 @@ static bool filter_flag(const mcp_json *filter, const char *key, bool *ok)
 }
 
 /* Parses the filter into s and renders the honored subset into `ack`. */
-static mcp_status parse_filter(mcp__sub *s, const mcp_json *filter, mcp_json_builder *b,
-                               mcp_json_mut *ack)
+static mcp_status parse_filter(mcp__sub *s, const mcp_json *filter, const mcp_inbound *in,
+                               mcp_json_builder *b, mcp_json_mut *ack)
 {
     const mcp_server *srv = s->srv;
     bool ok = mcp_json_type_of(filter) == MCP_JSON_OBJECT;
@@ -178,6 +178,9 @@ static mcp_status parse_filter(mcp__sub *s, const mcp_json *filter, mcp_json_bui
                 if (mcp_json_get_string(u, &text) != MCP_OK) {
                     return MCP_ERR_INTERNAL; /* validated above */
                 }
+                if (!mcp__subscribe_allowed(srv, text, in)) {
+                    continue; /* not honored, so not acknowledged */
+                }
                 s->uris[s->uri_count] = mcp_arena_strdup(s->arena, text);
                 if (s->uris[s->uri_count].ptr == NULL) {
                     return MCP_ERR_NO_MEMORY;
@@ -192,8 +195,9 @@ static mcp_status parse_filter(mcp__sub *s, const mcp_json *filter, mcp_json_bui
 }
 
 mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **doc,
-                         const mcp_json *id, const mcp_json *params, mcp_conn *conn)
+                         const mcp_json *id, const mcp_json *params, const mcp_inbound *in)
 {
+    mcp_conn *conn = in->conn;
     mcp__sub *s = mcp__calloc(srv->alloc, 1, sizeof *s);
     if (s == NULL) {
         return MCP_ERR_NO_MEMORY;
@@ -210,7 +214,7 @@ mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **d
     mcp_json_mut *ack = NULL;
     if (st == MCP_OK) {
         ack = mcp_json_mut_object(b);
-        st = parse_filter(s, mcp_json_obj_get(params, MCP_STR("notifications")), b, ack);
+        st = parse_filter(s, mcp_json_obj_get(params, MCP_STR("notifications")), in, b, ack);
     }
     if (st != MCP_OK) {
         mcp_json_builder_free(b);

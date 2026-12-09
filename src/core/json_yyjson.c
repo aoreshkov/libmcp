@@ -153,7 +153,7 @@ static void set_error(mcp_json_error *err, mcp_status status, size_t offset, con
     (void)snprintf(err->message, sizeof err->message, "%s", msg != NULL ? msg : "");
 }
 
-static mcp_status resolve_limits(const mcp_json_limits *in, mcp_json_limits *out)
+mcp_status mcp__json_limits_resolve(const mcp_json_limits *in, mcp_json_limits *out)
 {
     const mcp_json_limits def = MCP_JSON_LIMITS_INIT;
     *out = def;
@@ -422,7 +422,7 @@ mcp_status mcp_json_parse(const char *data, size_t len, const mcp_json_limits *l
         return MCP_ERR_INVALID_ARGUMENT;
     }
     mcp_json_limits lim;
-    mcp_status st = resolve_limits(limits, &lim);
+    mcp_status st = mcp__json_limits_resolve(limits, &lim);
     if (st != MCP_OK) {
         set_error(err, st, 0, "invalid mcp_json_limits.struct_size");
         return st;

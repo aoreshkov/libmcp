@@ -1144,20 +1144,24 @@ UTEST(server, json_limits_struct_size_is_checked_at_create)
     o.info.name = MCP_STR("t");
     o.info.version = MCP_STR("1");
     mcp_server *srv = NULL;
-    o.limits = (mcp_json_limits){.max_depth = 64}; /* struct_size left at 0 */
+    mcp_json_limits lim = {.max_depth = 64}; /* struct_size left at 0 */
+    o.limits = &lim;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_server_create(&o, &srv));
     EXPECT_TRUE(srv == NULL);
-    o.limits = (mcp_json_limits)MCP_JSON_LIMITS_INIT;
-    o.limits.struct_size = (uint32_t)(sizeof o.limits + 8);
+    lim = (mcp_json_limits)MCP_JSON_LIMITS_INIT;
+    lim.struct_size = (uint32_t)(sizeof lim + 8);
     EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_server_create(&o, &srv));
     EXPECT_TRUE(srv == NULL);
 
     /* An older, shorter mcp_json_limits: only its own fields are read. */
-    o.limits = (mcp_json_limits)MCP_JSON_LIMITS_INIT;
-    o.limits.struct_size = (uint32_t)offsetof(mcp_json_limits, max_input_bytes);
-    o.limits.max_depth = 4;       /* enough for the request below, not for six levels */
-    o.limits.max_input_bytes = 1; /* beyond struct_size: ignored */
+    lim = (mcp_json_limits)MCP_JSON_LIMITS_INIT;
+    lim.struct_size = (uint32_t)offsetof(mcp_json_limits, max_input_bytes);
+    lim.max_depth = 4;       /* enough for the request below, not for six levels */
+    lim.max_input_bytes = 1; /* beyond struct_size: ignored */
     ASSERT_EQ(MCP_OK, mcp_server_create(&o, &srv));
+    /* Copied by create: later changes to the caller's struct are not seen. */
+    lim = (mcp_json_limits)MCP_JSON_LIMITS_INIT;
+    lim.max_input_bytes = 1;
     ASSERT_EQ(MCP_OK, mcp_server_start(srv));
     capture c = {0};
     ASSERT_EQ(MCP_OK, dispatch(srv, &c,
@@ -1277,6 +1281,127 @@ UTEST(server, legacy_missing_capability_is_invalid_params)
     EXPECT_EQ(0u, c.flags[0] & MCP_SINK_REJECTED); /* HTTP 200, as legacy errors travel */
     cap_reset(&c);
     mcp_session_destroy(s);
+    mcp_server_destroy(srv);
+}
+
+/* Records the subscribe_check calls; refuses everything outside "x://pub". */
+typedef struct sub_seen {
+    int calls;
+    char principal[16];
+    char scopes[16];
+} sub_seen;
+
+static void copy_str(char *dst, size_t cap, mcp_str s)
+{
+    size_t n = s.len < cap - 1 ? s.len : cap - 1;
+    if (n != 0) {
+        memcpy(dst, s.ptr, n);
+    }
+    dst[n] = '\0';
+}
+
+static bool sub_check(void *user, mcp_str uri, mcp_str principal, mcp_str scopes)
+{
+    sub_seen *w = user;
+    w->calls++;
+    copy_str(w->principal, sizeof w->principal, principal);
+    copy_str(w->scopes, sizeof w->scopes, scopes);
+    return mcp_str_eq(uri, MCP_STR("x://pub"));
+}
+
+static mcp_status send_as(mcp_server *srv, mcp_session *s, mcp_conn *conn, capture *c,
+                          const char *json)
+{
+    mcp_inbound in = MCP_INBOUND_INIT;
+    in.message = mcp_str_from_cstr(json);
+    in.session = s;
+    in.conn = conn;
+    in.principal = MCP_STR("alice");
+    in.scopes = MCP_STR("read");
+    mcp_sink sink = {cap_send, cap_done, c};
+    return mcp_server_dispatch(srv, &in, &sink);
+}
+
+UTEST(server, subscribe_check_decides_which_uris_are_watched)
+{
+    sub_seen w;
+    memset(&w, 0, sizeof w);
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.resource_updates = true;
+    o.list_changed = MCP_LIST_TOOLS;
+    o.subscribe_check = sub_check;
+    o.subscribe_user = &w;
+    mcp_server *srv = new_server(&o);
+    ASSERT_TRUE(srv != NULL);
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+
+    /* resources/subscribe in a session of 2025-11-25. */
+    mcp_session *s = NULL;
+    ASSERT_EQ(MCP_OK, mcp_session_create(srv, &s));
+    capture notes = {0};
+    mcp_sink note_sink = {cap_send, NULL, &notes};
+    mcp_session_set_sink(s, &note_sink);
+    capture c = {0};
+    ASSERT_EQ(MCP_OK, send_as(srv, s, NULL, &c,
+                              "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+                              "\"params\":{\"protocolVersion\":\"2025-11-25\","
+                              "\"capabilities\":{},\"clientInfo\":{\"name\":\"c\","
+                              "\"version\":\"1\"}}}"));
+    ASSERT_EQ(MCP_OK, send_as(srv, s, NULL, &c,
+                              "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"));
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK, send_as(srv, s, NULL, &c,
+                              "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/subscribe\","
+                              "\"params\":{\"uri\":\"x://secret\"}}"));
+    ASSERT_EQ((size_t)1, c.count);
+    /* The same answer as an unknown resource. */
+    EXPECT_TRUE(strstr(c.msgs[0], "\"code\":-32602") != NULL);
+    EXPECT_TRUE(strstr(c.msgs[0], "\"message\":\"Resource not found\"") != NULL);
+    EXPECT_TRUE(strstr(c.msgs[0], "\"data\":{\"uri\":\"x://secret\"}") != NULL);
+    EXPECT_EQ(1, w.calls);
+    EXPECT_STREQ("alice", w.principal);
+    EXPECT_STREQ("read", w.scopes);
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK, send_as(srv, s, NULL, &c,
+                              "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/subscribe\","
+                              "\"params\":{\"uri\":\"x://pub\"}}"));
+    EXPECT_TRUE(strstr(cap_last(&c), "\"result\":{}") != NULL);
+    EXPECT_EQ(2, w.calls);
+    cap_reset(&c);
+    /* Unsubscribing is never refused, and does not ask. */
+    ASSERT_EQ(MCP_OK, send_as(srv, s, NULL, &c,
+                              "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/unsubscribe\","
+                              "\"params\":{\"uri\":\"x://secret\"}}"));
+    EXPECT_TRUE(strstr(cap_last(&c), "\"result\":{}") != NULL);
+    EXPECT_EQ(2, w.calls);
+    cap_reset(&c);
+
+    /* subscriptions/listen: a refused URI is left out of the acknowledged filter. */
+    mcp_conn *conn = NULL;
+    ASSERT_EQ(MCP_OK, mcp_conn_create(srv, &conn));
+    capture l = {0};
+    ASSERT_EQ(MCP_PENDING,
+              send_as(srv, NULL, conn, &l,
+                      "{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"subscriptions/listen\","
+                      "\"params\":{" META ",\"notifications\":{\"resourceSubscriptions\":"
+                      "[\"x://secret\",\"x://pub\"]}}}"));
+    ASSERT_EQ((size_t)1, l.count);
+    EXPECT_TRUE(strstr(l.msgs[0], "\"resourceSubscriptions\":[\"x://pub\"]") != NULL);
+    EXPECT_EQ(4, w.calls);
+
+    /* Only the accepted URI is watched, by the session and by the stream. */
+    EXPECT_EQ(MCP_OK, mcp_server_notify_resource_updated(srv, MCP_STR("x://secret")));
+    EXPECT_EQ((size_t)0, notes.count);
+    EXPECT_EQ((size_t)1, l.count);
+    EXPECT_EQ(MCP_OK, mcp_server_notify_resource_updated(srv, MCP_STR("x://pub")));
+    EXPECT_EQ((size_t)1, notes.count);
+    EXPECT_EQ((size_t)2, l.count);
+
+    mcp_conn_end_subscriptions(conn);
+    mcp_conn_destroy(conn);
+    cap_reset(&l);
+    mcp_session_destroy(s);
+    cap_reset(&notes);
     mcp_server_destroy(srv);
 }
 

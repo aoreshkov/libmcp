@@ -291,7 +291,7 @@ static void m_destroy(void *ctx)
 
 mcp_status mcp_memory_transport_create(mcp_server *server, bool http, mcp_client_transport *out)
 {
-    if (server == NULL || out == NULL) {
+    if (server == NULL || !MCP__OUT_VALID(out)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     const mcp_allocator *alloc = mcp_allocator_default();
@@ -322,6 +322,6 @@ mcp_status mcp_memory_transport_create(mcp_server *server, bool http, mcp_client
     tr.destroy = m_destroy;
     tr.ctx = t;
     tr.flags = http ? MCP_CLIENT_TRANSPORT_HTTP : 0;
-    *out = tr;
+    mcp__out_copy(out, &tr, sizeof tr);
     return MCP_OK;
 }

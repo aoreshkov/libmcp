@@ -936,6 +936,35 @@ UTEST(client, reads_only_the_callers_struct_size)
     script_free(&s);
 }
 
+UTEST(client, json_limits_struct_size_is_checked_at_create)
+{
+    script s;
+    memset(&s, 0, sizeof s);
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.send = s_send;
+    tr.destroy = s_destroy;
+    tr.ctx = &s;
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("c");
+    o.info.version = MCP_STR("1");
+    mcp_json_limits lim = {.max_depth = 8}; /* struct_size left at 0 */
+    o.limits = &lim;
+    mcp_client *c = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_create(&o, &tr, &c));
+    EXPECT_TRUE(c == NULL);
+    EXPECT_TRUE(s.destroyed); /* the transport is consumed on failure too */
+    s.destroyed = false;
+    lim.struct_size = (uint32_t)(sizeof lim + 8);
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_create(&o, &tr, &c));
+    EXPECT_TRUE(s.destroyed);
+    s.destroyed = false;
+    lim.struct_size = (uint32_t)offsetof(mcp_json_limits, max_input_bytes); /* an older struct */
+    ASSERT_EQ(MCP_OK, mcp_client_create(&o, &tr, &c));
+    mcp_client_destroy(c);
+    EXPECT_TRUE(s.destroyed);
+    script_free(&s);
+}
+
 UTEST(client, invalid_tool_headers_are_excluded)
 {
     script s;
@@ -1275,7 +1304,7 @@ static mcp_server *e2e_server(void)
 
 static mcp_client *e2e_client(mcp_server *srv, bool http, const mcp_allocator *alloc)
 {
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     if (mcp_memory_transport_create(srv, http, &tr) != MCP_OK) {
         return NULL;
     }
@@ -1286,6 +1315,58 @@ static mcp_client *e2e_client(mcp_server *srv, bool http, const mcp_allocator *a
     o.on_elicit = on_elicit;
     mcp_client *c = NULL;
     return mcp_client_create(&o, &tr, &c) == MCP_OK ? c : NULL;
+}
+
+static size_t bytes_not(const void *p, size_t n, unsigned char v)
+{
+    size_t bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        bad += ((const unsigned char *)p)[i] != v;
+    }
+    return bad;
+}
+
+/* A transport constructor writes only the struct_size bytes its caller set, so an older, shorter
+ * mcp_client_transport is never written past its end, and refuses a struct_size of 0. */
+UTEST(client, transport_constructors_write_only_the_callers_struct_size)
+{
+    mcp_server *srv = e2e_server();
+    ASSERT_TRUE(srv != NULL);
+    struct {
+        mcp_client_transport tr;
+        unsigned char after[32];
+    } box;
+    memset(&box, 0xAB, sizeof box);
+    box.tr.struct_size = 0; /* not initialized with MCP_CLIENT_TRANSPORT_INIT */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_memory_transport_create(srv, false, &box.tr));
+    EXPECT_EQ(0u, bytes_not((const char *)&box + 4, sizeof box - 4, 0xAB));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_memory_transport_create(srv, false, NULL));
+
+    /* A caller built when the struct ended before `session`. */
+    size_t old = offsetof(mcp_client_transport, session);
+    box.tr.struct_size = (uint32_t)old;
+    ASSERT_EQ(MCP_OK, mcp_memory_transport_create(srv, false, &box.tr));
+    EXPECT_EQ(old, (size_t)box.tr.struct_size);
+    EXPECT_EQ(0u, bytes_not((const char *)&box + old, sizeof box - old, 0xAB));
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("old");
+    o.info.version = MCP_STR("1");
+    mcp_client *c = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_create(&o, &box.tr, &c)); /* the short transport works */
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+
+    /* A caller built against a newer, longer struct: this library's part is filled in. */
+    memset(&box, 0xAB, sizeof box);
+    box.tr.struct_size = (uint32_t)sizeof box;
+    ASSERT_EQ(MCP_OK, mcp_memory_transport_create(srv, false, &box.tr));
+    EXPECT_EQ(sizeof box.tr, (size_t)box.tr.struct_size);
+    EXPECT_EQ(0u, bytes_not(box.after, sizeof box.after, 0xAB));
+    box.tr.destroy(box.tr.ctx);
+    mcp_server_destroy(srv);
 }
 
 static bool text_is(const mcp_client_request *rq, const char *want)
@@ -1825,7 +1906,7 @@ UTEST(client_era, scripted_transport_session_hook)
 
 static mcp_client *legacy_e2e_client(mcp_server *srv, const mcp_str *versions, size_t n)
 {
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     if (mcp_memory_transport_create(srv, false, &tr) != MCP_OK) {
         return NULL;
     }

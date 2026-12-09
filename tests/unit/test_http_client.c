@@ -30,7 +30,7 @@ UTEST(http_client, unavailable_without_libcurl)
 {
     mcp_http_client_options o = MCP_HTTP_CLIENT_OPTIONS_INIT;
     o.url = "http://127.0.0.1:1/mcp";
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_http_client_transport_create(&o, &tr));
 }
 
@@ -44,6 +44,16 @@ UTEST(http_client, unavailable_without_libcurl)
 #    include <sys/socket.h>
 #    include <unistd.h>
 #  endif
+
+UTEST(http_client, output_transport_needs_its_struct_size)
+{
+    mcp_http_client_options o = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    o.url = "http://127.0.0.1:1/mcp";
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.struct_size = 0; /* not initialized with MCP_CLIENT_TRANSPORT_INIT */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_client_transport_create(&o, &tr));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_client_transport_create(&o, NULL));
+}
 
 static mcp_status h_echo(mcp_call *call, void *user)
 {
@@ -193,7 +203,7 @@ static mcp_client *connect_to(const char *url, const mcp_header *headers, size_t
     ho.headers = headers;
     ho.header_count = count;
     ho.connect_timeout_ms = 2000;
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     if (mcp_http_client_transport_create(&ho, &tr) != MCP_OK) {
         return NULL;
     }
@@ -343,7 +353,7 @@ UTEST(http_client, legacy_session_loopback)
     mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
     ho.url = url;
     ho.connect_timeout_ms = 2000;
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     ASSERT_EQ(MCP_OK, mcp_http_client_transport_create(&ho, &tr));
     static const mcp_str legacy[] = {{MCP_PROTOCOL_2025_11_25, sizeof MCP_PROTOCOL_2025_11_25 - 1}};
     mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
@@ -624,7 +634,7 @@ static mcp_client *fake_client(fake *f, uint32_t connect_timeout_ms, bool fail_a
         ho.configure = configure_fail;
         ho.user = f;
     }
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     if (mcp_http_client_transport_create(&ho, &tr) != MCP_OK) {
         return NULL;
     }
@@ -682,7 +692,7 @@ UTEST(http_client, failed_resume_ends_its_exchange)
 
 UTEST(http_client, errors)
 {
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     mcp_http_client_options o = MCP_HTTP_CLIENT_OPTIONS_INIT;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_client_transport_create(&o, &tr)); /* no URL */
     o.url = "http://127.0.0.1:1/mcp";

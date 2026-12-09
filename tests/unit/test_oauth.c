@@ -620,7 +620,7 @@ static mcp_client *connect_with(const char *url, mcp_oauth_client *oc)
     ho.url = url;
     ho.connect_timeout_ms = 2000;
     ho.oauth = oc;
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     if (mcp_http_client_transport_create(&ho, &tr) != MCP_OK) {
         return NULL;
     }
@@ -748,7 +748,7 @@ UTEST(oauth, options_are_validated)
     /* A transport with OAuth: https, or http on loopback only. */
     mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
     ho.oauth = oc;
-    mcp_client_transport tr;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     ho.url = "http://mcp.example/mcp";
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_client_transport_create(&ho, &tr));
     ho.url = "http://localhost:9/mcp";
@@ -791,7 +791,9 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     a.verify = verify;
     a.operation_scopes = op_scopes;
     so.port = port;
-    so.http.auth = &a;
+    mcp_http_options ho = MCP_HTTP_OPTIONS_INIT;
+    ho.auth = &a;
+    so.http = &ho;
     ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &so, &hs));
     mcp__thread th, as_th;
     ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));

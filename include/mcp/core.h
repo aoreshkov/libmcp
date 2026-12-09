@@ -13,7 +13,12 @@
  * - Option structs start with `uint32_t struct_size` and are initialised with the
  *   matching `*_INIT` macro, so fields can be added without breaking the ABI. The
  *   library reads only `struct_size` bytes, filling defaults for later fields, and
- *   refuses a struct larger than it knows with ::MCP_ERR_UNSUPPORTED.
+ *   refuses a struct larger than it knows with ::MCP_ERR_UNSUPPORTED. A struct the
+ *   library fills in (a transport from its constructor) is initialised the same
+ *   way, and the library writes only `struct_size` bytes of it. An option struct
+ *   points to another extensible struct (NULL: its defaults) rather than
+ *   embedding it, and the library copies it at create.
+ * - The `*_INIT` macros work in C11 and in C++11 and later.
  */
 #ifndef MCP_CORE_H
 #define MCP_CORE_H
@@ -79,6 +84,46 @@ typedef struct mcp_str {
 #else
 #  define MCP_STR(lit) ((mcp_str){"" lit, sizeof(lit) - 1})
 #endif
+
+/**
+ * @name Extensible-struct initializers
+ * What the `*_INIT` macros expand to: a struct of type @p T with its
+ * struct_size set, the listed members set, and everything else zero. C uses
+ * designated initializers. C++ gets them only in C++20, and compilers then
+ * warn about the members left out, so there a lambda value-initializes the
+ * struct and assigns the members instead (C++11 and later; a constant
+ * expression from C++17).
+ * @{
+ */
+#if defined(__cplusplus)
+#  define MCP_STRUCT_INIT(T)                                                                       \
+      ([]() -> T {                                                                                 \
+        T mcp_init_v_{};                                                                           \
+        mcp_init_v_.struct_size = static_cast<uint32_t>(sizeof(T));                                \
+        return mcp_init_v_;                                                                        \
+      }())
+#  define MCP_STRUCT_INIT1(T, m1, v1)                                                              \
+      ([]() -> T {                                                                                 \
+        T mcp_init_v_{};                                                                           \
+        mcp_init_v_.struct_size = static_cast<uint32_t>(sizeof(T));                                \
+        mcp_init_v_.m1 = (v1);                                                                     \
+        return mcp_init_v_;                                                                        \
+      }())
+#  define MCP_STRUCT_INIT2(T, m1, v1, m2, v2)                                                      \
+      ([]() -> T {                                                                                 \
+        T mcp_init_v_{};                                                                           \
+        mcp_init_v_.struct_size = static_cast<uint32_t>(sizeof(T));                                \
+        mcp_init_v_.m1 = (v1);                                                                     \
+        mcp_init_v_.m2 = (v2);                                                                     \
+        return mcp_init_v_;                                                                        \
+      }())
+#else
+#  define MCP_STRUCT_INIT(T) {.struct_size = (uint32_t)sizeof(T)}
+#  define MCP_STRUCT_INIT1(T, m1, v1) {.struct_size = (uint32_t)sizeof(T), .m1 = (v1)}
+#  define MCP_STRUCT_INIT2(T, m1, v1, m2, v2)                                                      \
+      {.struct_size = (uint32_t)sizeof(T), .m1 = (v1), .m2 = (v2)}
+#endif
+/** @} */
 
 /** Brace initializer for an ::mcp_str member of a static or aggregate initializer. */
 #define MCP_STR_INIT(lit) {"" lit, sizeof(lit) - 1}

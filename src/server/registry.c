@@ -577,17 +577,10 @@ static mcp_status copy_options(mcp_server *srv, mcp_server_options o)
     if (o.max_state_bytes == 0) {
         o.max_state_bytes = (size_t)16 * 1024;
     }
-    /* The parser would refuse a bad limits.struct_size on every message, blaming the client. */
-    if (o.limits.struct_size < sizeof(uint32_t)) {
-        return MCP_ERR_INVALID_ARGUMENT;
-    }
-    if (o.limits.struct_size > sizeof(mcp_json_limits)) {
-        return MCP_ERR_UNSUPPORTED; /* caller compiled against a newer libmcp */
-    }
-    mcp_json_limits limits = MCP_JSON_LIMITS_INIT;
-    memcpy(&limits, &o.limits, o.limits.struct_size);
-    limits.struct_size = (uint32_t)sizeof limits;
-    o.limits = limits;
+    /* Checked here: the parser would refuse a bad struct_size on every message, blaming the
+     * client. */
+    MCP__TRY(mcp__json_limits_resolve(o.limits, &srv->limits));
+    o.limits = &srv->limits;
     mcp_arena *a = srv->arena;
     o.info.name = mcp_arena_strdup(a, o.info.name);
     o.info.version = mcp_arena_strdup(a, o.info.version);

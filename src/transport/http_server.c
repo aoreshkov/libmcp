@@ -716,6 +716,14 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
     if (options != NULL) {
         memcpy(&o, options, options->struct_size < sizeof o ? options->struct_size : sizeof o);
     }
+    mcp_http_options http = MCP_HTTP_OPTIONS_INIT;
+    if (o.http != NULL) {
+        if (!MCP__OPTS_VALID(o.http, mcp_http_options)) {
+            return MCP__OPTS_ERROR(o.http, mcp_http_options);
+        }
+        memcpy(&http, o.http, o.http->struct_size);
+        http.struct_size = (uint32_t)sizeof http;
+    }
     const char *path = o.path != NULL ? o.path : "/mcp";
     if (path[0] != '/') {
         return MCP_ERR_INVALID_ARGUMENT;
@@ -731,7 +739,7 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
     hs->nworkers = o.workers != 0 ? o.workers : 4;
     hs->max_conns = o.max_connections != 0 ? o.max_connections : 256;
     hs->max_header = o.max_header_bytes != 0 ? o.max_header_bytes : (size_t)16 * 1024;
-    hs->max_body = o.http.max_body_bytes != 0 ? o.http.max_body_bytes : (size_t)4 * 1024 * 1024;
+    hs->max_body = http.max_body_bytes != 0 ? http.max_body_bytes : (size_t)4 * 1024 * 1024;
     if (mcp__add_overflow(hs->max_header, hs->max_body, &hs->max_in)) {
         hs->max_in = SIZE_MAX;
     }
@@ -757,7 +765,7 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
         st = MCP_ERR_NO_MEMORY;
     }
     if (st == MCP_OK) {
-        st = mcp_http_endpoint_create(srv, &o.http, &hs->ep);
+        st = mcp_http_endpoint_create(srv, &http, &hs->ep);
     }
 #if defined(_WIN32)
     if (st == MCP_OK) {
