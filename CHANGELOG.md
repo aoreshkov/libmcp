@@ -23,6 +23,11 @@ Nothing has been released yet. The first release will be 0.1.0.
   2025-11-25 or older session, a missing client capability is answered with `-32602` (HTTP 200).
 - stdio transport (`mcp/stdio.h`) for servers and clients. The client launches the server with
   `posix_spawnp` on POSIX, or on Windows with `CreateProcessW` in a Job Object over overlapped pipes.
+  Its pipes are created close-on-exec where `pipe2` exists, so a process spawned on another thread
+  cannot inherit them. A server that writes many short lines no longer slows the client down. A
+  message that cannot be queued in full is not queued at all. Sockets of the built-in HTTP server
+  and the OAuth loopback listener are not inherited by child processes on Windows, as on POSIX.
+  Timed waits use the monotonic clock, so a wall-clock change does not stretch them.
 - Streamable HTTP (`mcp/http.h`): a framework-neutral adapter and a built-in HTTP/1.1 server with
   a hardened request parser. Destroying an endpoint waits for deferred handlers of cancelled
   requests to complete. The built-in server drops a client that leaves a complete response unread

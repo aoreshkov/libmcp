@@ -179,6 +179,99 @@ UTEST(stdio_client, large_messages_both_ways)
     mcp_client_destroy(c);
 }
 
+/* Progress values seen, in order; a nested wait may run from the callback. */
+static struct {
+    double last;
+    int count;
+    int out_of_order;
+    int nest_at;
+    mcp_client_request *nested;
+    mcp_status nested_status;
+} g_burst;
+
+static void on_burst(mcp_client_request *rq, double progress, double total, mcp_str message,
+                     void *user)
+{
+    (void)rq;
+    (void)total;
+    (void)message;
+    (void)user;
+    if (!(progress > g_burst.last)) {
+        g_burst.out_of_order++;
+    }
+    g_burst.last = progress;
+    g_burst.count++;
+    if (g_burst.nested != NULL && g_burst.count == g_burst.nest_at) {
+        /* Polls again from inside a delivered line: the rest must follow in order, once. */
+        mcp_client_request *n = g_burst.nested;
+        g_burst.nested = NULL;
+        g_burst.nested_status = mcp_client_wait(n);
+    }
+}
+
+UTEST(stdio_client, many_lines_per_read_arrive_once_in_order)
+{
+    static const char *const argv[] = {MCP_TEST_STDIO_PEER, NULL};
+    mcp_client *c = launch(argv);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.on_progress = on_burst;
+    memset(&g_burst, 0, sizeof g_burst);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK,
+              mcp_client_call_tool(c, MCP_STR("burst"), MCP_STR("{\"count\":20000}"), &o, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_TRUE(first_text(rq, "done"));
+    EXPECT_EQ(20000, g_burst.count);
+    EXPECT_EQ(0, g_burst.out_of_order);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+}
+
+UTEST(stdio_client, a_nested_poll_keeps_line_order)
+{
+    static const char *const argv[] = {MCP_TEST_STDIO_PEER, NULL};
+    mcp_client *c = launch(argv);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.on_progress = on_burst;
+    memset(&g_burst, 0, sizeof g_burst);
+    mcp_client_request *a = NULL;
+    mcp_client_request *b = NULL;
+    ASSERT_EQ(MCP_OK,
+              mcp_client_call_tool(c, MCP_STR("burst"), MCP_STR("{\"count\":5000}"), &o, &a));
+    ASSERT_EQ(MCP_OK,
+              mcp_client_call_tool(c, MCP_STR("echo"), MCP_STR("{\"text\":\"b\"}"), NULL, &b));
+    /* The server answers b after a's burst, so waiting for b from a's 100th
+     * progress line delivers the other 4900 inside the callback. */
+    g_burst.nest_at = 100;
+    g_burst.nested = b;
+    g_burst.nested_status = MCP_ERR_INTERNAL;
+    EXPECT_EQ(MCP_OK, mcp_client_wait(a));
+    EXPECT_EQ(MCP_OK, g_burst.nested_status);
+    EXPECT_TRUE(first_text(a, "done"));
+    EXPECT_TRUE(first_text(b, "b"));
+    EXPECT_EQ(5000, g_burst.count);
+    EXPECT_EQ(0, g_burst.out_of_order);
+    mcp_client_request_free(a);
+    mcp_client_request_free(b);
+    mcp_client_destroy(c);
+}
+
+UTEST(stdio_client, a_flood_of_empty_lines_is_skipped)
+{
+    static const char *const argv[] = {MCP_TEST_STDIO_PEER, "blank-lines", NULL};
+    mcp_client *c = launch(argv);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK,
+              mcp_client_call_tool(c, MCP_STR("echo"), MCP_STR("{\"text\":\"after\"}"), NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_TRUE(first_text(rq, "after"));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+}
+
 UTEST(stdio_client, arguments_reach_the_server_unchanged)
 {
     /* Each needs quoting or escaping on Windows. */

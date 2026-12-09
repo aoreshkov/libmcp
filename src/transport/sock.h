@@ -53,10 +53,13 @@ static inline void mcp__sock_close(mcp__sock s)
 #endif
 }
 
+/* Non-blocking, and not inherited by child processes (FD_CLOEXEC on POSIX, no
+ * HANDLE_FLAG_INHERIT on Windows) so a child cannot keep a port or peer open. */
 static inline bool mcp__sock_nonblocking(mcp__sock s)
 {
 #if defined(_WIN32)
     u_long on = 1;
+    (void)SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
     return ioctlsocket(s, (long)FIONBIO, &on) == 0; // FIONBIO is unsigned long, cmd is long
 #else
     int fl = fcntl(s, F_GETFL, 0);

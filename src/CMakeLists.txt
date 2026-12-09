@@ -71,6 +71,23 @@ set_source_files_properties(core/crypto_monocypher.c PROPERTIES
 set_source_files_properties(core/json_yyjson.c PROPERTIES
   INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/yyjson")
 target_compile_definitions(mcp_objects PRIVATE MCP_BUILDING_LIBRARY)
+# pipe2(O_CLOEXEC) closes the window in which a spawn on another thread could
+# inherit the stdio client's pipes. glibc and the BSDs hide it under the
+# feature macros stdio_client.c uses, so that file then declares it itself.
+if(NOT WIN32)
+  include(CheckSymbolExists)
+  set(CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+  check_symbol_exists(pipe2 "unistd.h" MCP_HAVE_PIPE2)
+  set(CMAKE_REQUIRED_DEFINITIONS -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1)
+  check_symbol_exists(pipe2 "unistd.h" MCP_PIPE2_DECLARED)
+  unset(CMAKE_REQUIRED_DEFINITIONS)
+  if(MCP_HAVE_PIPE2)
+    set_property(SOURCE transport/stdio_client.c APPEND PROPERTY COMPILE_DEFINITIONS MCP_HAVE_PIPE2=1)
+    if(NOT MCP_PIPE2_DECLARED)
+      set_property(SOURCE transport/stdio_client.c APPEND PROPERTY COMPILE_DEFINITIONS MCP_DECLARE_PIPE2=1)
+    endif()
+  endif()
+endif()
 set_target_properties(mcp_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
 mcp_target_warnings(mcp_objects)
 mcp_target_hardening(mcp_objects)

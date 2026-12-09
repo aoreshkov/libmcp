@@ -4,86 +4,20 @@
 // NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 #  define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#  define _DARWIN_C_SOURCE /* pthread_cond_timedwait_relative_np (sys.h) */
+#endif
 
 #include "mcp/stdio.h"
 
 #include "buf.h"
 #include "internal.h"
+#include "sys.h"
 
-#if defined(_WIN32)
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  include <windows.h>
-#else
+#if !defined(_WIN32)
 #  include <errno.h>
-#  include <pthread.h>
 #  include <unistd.h>
-#endif
-
-/* ---- Mutex and condition variable ------------------------------------------ */
-
-#if defined(_WIN32)
-typedef struct sync_t {
-    SRWLOCK lock;
-    CONDITION_VARIABLE cond;
-} sync_t;
-static void sync_init(sync_t *s)
-{
-    InitializeSRWLock(&s->lock);
-    InitializeConditionVariable(&s->cond);
-}
-static void sync_dispose(sync_t *s)
-{
-    (void)s;
-}
-static void sync_lock(sync_t *s)
-{
-    AcquireSRWLockExclusive(&s->lock);
-}
-static void sync_unlock(sync_t *s)
-{
-    ReleaseSRWLockExclusive(&s->lock);
-}
-static void sync_wait(sync_t *s)
-{
-    SleepConditionVariableSRW(&s->cond, &s->lock, INFINITE, 0);
-}
-static void sync_broadcast(sync_t *s)
-{
-    WakeAllConditionVariable(&s->cond);
-}
-#else
-typedef struct sync_t {
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
-} sync_t;
-static void sync_init(sync_t *s)
-{
-    pthread_mutex_init(&s->lock, NULL);
-    pthread_cond_init(&s->cond, NULL);
-}
-static void sync_dispose(sync_t *s)
-{
-    pthread_cond_destroy(&s->cond);
-    pthread_mutex_destroy(&s->lock);
-}
-static void sync_lock(sync_t *s)
-{
-    pthread_mutex_lock(&s->lock);
-}
-static void sync_unlock(sync_t *s)
-{
-    pthread_mutex_unlock(&s->lock);
-}
-static void sync_wait(sync_t *s)
-{
-    pthread_cond_wait(&s->cond, &s->lock);
-}
-static void sync_broadcast(sync_t *s)
-{
-    pthread_cond_broadcast(&s->cond);
-}
 #endif
 
 /* ---- Default I/O on the process's standard streams --------------------------- */
@@ -148,9 +82,10 @@ static mcp_status std_write(void *user, const void *buf, size_t len)
 
 typedef struct stdio_state {
     mcp_stdio_options o;
-    sync_t sync;
-    size_t outstanding; /* exchanges whose done() has not run; guarded by sync */
-    bool write_failed;  /* guarded by sync */
+    mcp__mutex mu;
+    mcp__cond cv;
+    size_t outstanding; /* exchanges whose done() has not run; guarded by mu */
+    bool write_failed;  /* guarded by mu */
 } stdio_state;
 
 static mcp_status sink_send(void *ctx, mcp_str message, unsigned flags)
@@ -158,7 +93,7 @@ static mcp_status sink_send(void *ctx, mcp_str message, unsigned flags)
     (void)flags;
     stdio_state *s = ctx;
     mcp_status st = MCP_OK;
-    sync_lock(&s->sync);
+    mcp__mutex_lock(&s->mu);
     if (s->write_failed) {
         st = MCP_ERR_IO;
     } else {
@@ -170,17 +105,17 @@ static mcp_status sink_send(void *ctx, mcp_str message, unsigned flags)
             s->write_failed = true;
         }
     }
-    sync_unlock(&s->sync);
+    mcp__mutex_unlock(&s->mu);
     return st;
 }
 
 static void sink_done(void *ctx)
 {
     stdio_state *s = ctx;
-    sync_lock(&s->sync);
+    mcp__mutex_lock(&s->mu);
     s->outstanding--;
-    sync_broadcast(&s->sync);
-    sync_unlock(&s->sync);
+    mcp__cond_broadcast(&s->cv);
+    mcp__mutex_unlock(&s->mu);
 }
 
 static bool blank(mcp_str line)
@@ -203,9 +138,9 @@ static void dispatch_line(mcp_server *srv, stdio_state *s, mcp_conn *conn, mcp_s
     if (blank(line)) {
         return;
     }
-    sync_lock(&s->sync);
+    mcp__mutex_lock(&s->mu);
     s->outstanding++;
-    sync_unlock(&s->sync);
+    mcp__mutex_unlock(&s->mu);
     mcp_inbound in = MCP_INBOUND_INIT;
     in.message = line;
     in.conn = conn;
@@ -254,7 +189,8 @@ mcp_status mcp_stdio_serve(mcp_server *srv, const mcp_stdio_options *options)
         mcp_conn_destroy(conn);
         return MCP_ERR_NO_MEMORY;
     }
-    sync_init(&s.sync);
+    mcp__mutex_init(&s.mu);
+    mcp__cond_init(&s.cv);
     mcp_sink unsolicited = {sink_send, NULL, &s};
     mcp_session_set_sink(session, &unsolicited);
 
@@ -310,14 +246,15 @@ mcp_status mcp_stdio_serve(mcp_server *srv, const mcp_stdio_options *options)
     /* End of input: cancel what is still running and wait for it to finish. */
     mcp_session_destroy(session);
     mcp_conn_cancel_all(conn);
-    sync_lock(&s.sync);
+    mcp__mutex_lock(&s.mu);
     while (s.outstanding != 0) {
-        sync_wait(&s.sync);
+        mcp__cond_wait(&s.cv, &s.mu);
     }
     bool write_failed = s.write_failed;
-    sync_unlock(&s.sync);
+    mcp__mutex_unlock(&s.mu);
     mcp_conn_destroy(conn);
-    sync_dispose(&s.sync);
+    mcp__cond_dispose(&s.cv);
+    mcp__mutex_dispose(&s.mu);
     if (result == MCP_OK && write_failed) {
         result = MCP_ERR_IO;
     }

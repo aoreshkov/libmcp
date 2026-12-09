@@ -5,6 +5,7 @@
  *   (none) or "serve"   serve tools; "args" returns the arguments after "serve"
  *   "exit-after-line"   read one line, then exit
  *   "stubborn"          ignore EOF on stdin (and SIGTERM) until killed
+ *   "blank-lines"       write 4 MiB of empty lines, then serve
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 // NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
@@ -54,6 +55,22 @@ static mcp_status confirm(mcp_call *call, void *user)
         return st == MCP_OK ? MCP_INPUT_REQUIRED : st;
     }
     return mcp_call_add_text(call, MCP_STR("confirmed"));
+}
+
+/* {"count":n}: n progress notifications (1..n), then the text "done". */
+static mcp_status burst(mcp_call *call, void *user)
+{
+    (void)user;
+    int64_t n = 0;
+    if (mcp_json_get_int64(mcp_json_obj_get(mcp_call_arguments(call), MCP_STR("count")), &n) !=
+        MCP_OK) {
+        n = 0;
+    }
+    mcp_status st = MCP_OK;
+    for (int64_t i = 1; st == MCP_OK && i <= n; i++) {
+        st = mcp_call_progress(call, (double)i, (double)n, MCP_STR(""));
+    }
+    return st == MCP_OK ? mcp_call_add_text(call, MCP_STR("done")) : st;
 }
 
 /* Deferred until "finish" runs: it reports whether the client cancelled it. */
@@ -123,7 +140,7 @@ static int serve(void)
         const char *name;
         mcp_handler_fn fn;
     } tools[] = {{"echo", echo}, {"confirm", confirm}, {"park", park}, {"finish", finish},
-                 {"args", args}, {"cwd", cwd},         {"env", env}};
+                 {"args", args}, {"cwd", cwd},         {"env", env},   {"burst", burst}};
     mcp_status st = MCP_OK;
     for (size_t i = 0; st == MCP_OK && i < sizeof tools / sizeof tools[0]; i++) {
         mcp_tool_def t = MCP_TOOL_DEF_INIT;
@@ -149,6 +166,20 @@ int main(int argc, char **argv)
     if (strcmp(mode, "exit-after-line") == 0) {
         char line[256];
         return fgets(line, (int)sizeof line, stdin) != NULL ? 0 : 1;
+    }
+    if (strcmp(mode, "blank-lines") == 0) {
+        /* Many lines in each read: the client must not move its buffer per line. */
+        static char blank[65536];
+        memset(blank, '\n', sizeof blank);
+        for (int i = 0; i < 64; i++) {
+            if (fwrite(blank, 1, sizeof blank, stdout) != sizeof blank) {
+                return 1;
+            }
+        }
+        if (fflush(stdout) != 0) {
+            return 1;
+        }
+        return serve();
     }
     if (strcmp(mode, "stubborn") == 0) {
 #if defined(_WIN32)
