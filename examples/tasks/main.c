@@ -1,0 +1,209 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * The Tasks extension (io.modelcontextprotocol/tasks), both sides in one
+ * process: a server whose long-running tool answers with a task and finishes
+ * it on a worker thread, and a client that follows the task to its result.
+ *
+ *   ./tasks
+ *
+ * The two are wired with the in-memory transport; over stdio or Streamable
+ * HTTP the code is the same apart from the transport.
+ */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L /* nanosleep */
+#endif
+
+#include <stdio.h>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <process.h> /* _beginthreadex */
+#  include <windows.h>
+#else
+#  include <pthread.h>
+#  include <time.h>
+#endif
+
+#include "mcp/mcp.h"
+
+static void sleep_ms(unsigned ms)
+{
+#if defined(_WIN32)
+    Sleep(ms);
+#else
+    struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+#endif
+}
+
+/* ---- Server --------------------------------------------------------------- */
+
+/* The work behind one task: runs on its own thread and completes the call. */
+#if defined(_WIN32)
+static unsigned __stdcall render_job(void *arg)
+#else
+static void *render_job(void *arg)
+#endif
+{
+    mcp_call *call = arg;
+    mcp_status st = MCP_OK;
+    for (int step = 1; step <= 3 && st == MCP_OK; step++) {
+        if (mcp_call_is_cancelled(call)) {
+            break; /* tasks/cancel, or the task expired: the result is dropped */
+        }
+        char msg[32];
+        snprintf(msg, sizeof msg, "rendering part %d of 3", step);
+        st = mcp_call_set_task_message(call, mcp_str_from_cstr(msg)); /* seen by tasks/get */
+        sleep_ms(150);
+    }
+    if (st == MCP_OK) {
+        st = mcp_call_add_text(call, MCP_STR("render complete: 3 parts"));
+    }
+    mcp_call_complete(call, st); /* settles the task: completed, or failed on an error */
+    return 0;
+}
+
+static bool start_thread(mcp_call *call)
+{
+#if defined(_WIN32)
+    uintptr_t h = _beginthreadex(NULL, 0, render_job, call, 0, NULL);
+    if (h != 0) {
+        CloseHandle((HANDLE)h);
+    }
+    return h != 0;
+#else
+    pthread_t th;
+    if (pthread_create(&th, NULL, render_job, call) != 0) {
+        return false;
+    }
+    (void)pthread_detach(th);
+    return true;
+#endif
+}
+
+/*
+ * A tool that may run as a task. When the client allows it, the handler
+ * answers with a CreateTaskResult at once and hands the call to a worker;
+ * otherwise it does the work before returning, like any tool.
+ */
+static mcp_status tool_render(mcp_call *call, void *user)
+{
+    (void)user;
+    if (mcp_call_tasks_available(call) && mcp_call_create_task(call) == MCP_OK) {
+        mcp_str id = mcp_call_task_id(call);
+        printf("server: created task %.*s\n", (int)id.len, id.ptr);
+        if (!start_thread(call)) {
+            return MCP_ERR_INTERNAL; /* the task fails with an internal error */
+        }
+        return MCP_PENDING; /* the worker completes the call */
+    }
+    sleep_ms(450);
+    return mcp_call_add_text(call, MCP_STR("render complete: 3 parts (no task)"));
+}
+
+static mcp_server *make_server(void)
+{
+    mcp_task_options to = MCP_TASK_OPTIONS_INIT;
+    to.ttl_ms = 60000;         /* a finished task stays retrievable this long */
+    to.poll_interval_ms = 100; /* suggested to clients that poll */
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.info.name = MCP_STR("tasks-example-server");
+    o.info.version = MCP_STR("0.1.0");
+    o.tasks = &to; /* enables the extension */
+    mcp_server *srv = NULL;
+    if (mcp_server_create(&o, &srv) != MCP_OK) {
+        return NULL;
+    }
+    mcp_tool_def t = MCP_TOOL_DEF_INIT;
+    t.name = MCP_STR("render");
+    t.description = MCP_STR("Renders a scene; long-running, so it runs as a task");
+    t.task_support = MCP_TASK_OPTIONAL;
+    t.fn = tool_render;
+    if (mcp_server_add_tool(srv, &t) != MCP_OK || mcp_server_start(srv) != MCP_OK) {
+        mcp_server_destroy(srv);
+        return NULL;
+    }
+    return srv;
+}
+
+/* ---- Client --------------------------------------------------------------- */
+
+static const char *status_name(mcp_task_status s)
+{
+    switch (s) {
+    case MCP_TASK_WORKING:
+        return "working";
+    case MCP_TASK_INPUT_REQUIRED:
+        return "input_required";
+    case MCP_TASK_COMPLETED:
+        return "completed";
+    case MCP_TASK_FAILED:
+        return "failed";
+    case MCP_TASK_CANCELLED:
+        return "cancelled";
+    }
+    return "?";
+}
+
+/* Called when the request becomes a task and whenever its status or message changes. */
+static void on_task(mcp_client_request *request, mcp_str task_id, mcp_task_status status,
+                    mcp_str message, void *user)
+{
+    (void)request;
+    (void)user;
+    printf("client: task %.*s is %s%s%.*s\n", (int)task_id.len, task_id.ptr, status_name(status),
+           message.len != 0 ? ": " : "", (int)message.len, message.ptr);
+}
+
+int main(void)
+{
+    mcp_server *srv = make_server();
+    if (srv == NULL) {
+        fprintf(stderr, "tasks: cannot create the server\n");
+        return 1;
+    }
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    mcp_status st = mcp_memory_transport_create(srv, false, &tr);
+    mcp_client *c = NULL;
+    if (st == MCP_OK) {
+        mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+        o.info.name = MCP_STR("tasks-example-client");
+        o.info.version = MCP_STR("0.1.0");
+        o.tasks = true; /* declares the extension and follows tasks to their end */
+        st = mcp_client_create(&o, &tr, &c);
+    }
+
+    mcp_client_request *rq = NULL;
+    if (st == MCP_OK) {
+        mcp_client_request_options ro = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+        ro.on_task = on_task;
+        st = mcp_client_call_tool(c, MCP_STR("render"), MCP_STR(""), &ro, &rq);
+    }
+    if (st == MCP_OK) {
+        /*
+         * Waits for the task's result. Meanwhile the client polls tasks/get
+         * and listens for notifications/tasks, so each status change wakes
+         * it. A request's timeout, cancellation or free sends tasks/cancel.
+         */
+        st = mcp_client_wait(rq);
+    }
+    if (st == MCP_OK) {
+        mcp_str text = MCP_STR("");
+        const mcp_json *content = mcp_json_arr_get(
+            mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("content")), 0);
+        if (mcp_json_get_string(mcp_json_obj_get(content, MCP_STR("text")), &text) == MCP_OK) {
+            printf("client: result: %.*s\n", (int)text.len, text.ptr);
+        }
+    }
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    mcp_server_cancel_tasks(srv); /* none is left running here; a real server waits for them */
+    mcp_server_destroy(srv);
+    if (st != MCP_OK) {
+        fprintf(stderr, "tasks: %s\n", mcp_status_str(st));
+        return 1;
+    }
+    return 0;
+}
