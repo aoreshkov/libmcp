@@ -15,6 +15,9 @@
  * Invariants: a finished request has a result exactly when it succeeded and
  * an error object exactly on MCP_ERR_RPC; nothing leaks (ASan).
  */
+/* Fuzzing covers deprecated features too. */
+#define MCP_NO_DEPRECATION_WARNINGS
+
 #include <stdlib.h>
 #include <string.h>
 

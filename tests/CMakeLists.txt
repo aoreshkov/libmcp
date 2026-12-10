@@ -82,6 +82,28 @@ target_include_directories(mcp_header_c11 PRIVATE
 set_target_properties(mcp_header_c11 PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
 mcp_target_warnings(mcp_header_c11)
 
+# Deprecated API warns (and MCP_NO_DEPRECATION_WARNINGS silences it).
+add_library(mcp_deprecated_optout OBJECT headers/deprecated.c)
+add_library(mcp_deprecated_probe OBJECT EXCLUDE_FROM_ALL headers/deprecated.c)
+foreach(t mcp_deprecated_optout mcp_deprecated_probe)
+  target_include_directories(${t} PRIVATE
+    "${PROJECT_SOURCE_DIR}/include" "${MCP_GENERATED_INCLUDE_DIR}")
+endforeach()
+target_compile_definitions(mcp_deprecated_optout PRIVATE MCP_NO_DEPRECATION_WARNINGS)
+mcp_target_warnings(mcp_deprecated_optout)
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+  target_compile_options(mcp_deprecated_probe PRIVATE /we4996)
+  set(mcp_deprecation_regex "Logging is deprecated")
+else()
+  target_compile_options(mcp_deprecated_probe PRIVATE -Werror=deprecated-declarations)
+  set(mcp_deprecation_regex "Sampling is deprecated.*Logging is deprecated")
+endif()
+add_test(NAME deprecation_warnings
+  COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target mcp_deprecated_probe
+    --config $<CONFIG>)
+set_tests_properties(deprecation_warnings PROPERTIES
+  PASS_REGULAR_EXPRESSION "${mcp_deprecation_regex}")
+
 include(CheckLanguage)
 check_language(CXX)
 if(CMAKE_CXX_COMPILER)

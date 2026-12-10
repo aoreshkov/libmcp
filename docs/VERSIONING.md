@@ -32,6 +32,12 @@ Each release documents the MCP protocol revisions it supports (currently `2026-0
 `2025-11-25`). Deprecated protocol features are marked `MCP_DEPRECATED` in headers for at least the
 specification's deprecation window, and are removed only in a major release.
 
+- The compile-time warnings cover functions in C and C++, and struct members in C only.
+- `MCP_NO_DEPRECATION_WARNINGS`, defined before including any libmcp header, silences them, for
+  applications that must keep supporting such a feature.
+- At run time, the `on_deprecation` hooks of the server, client and OAuth client options report
+  the first use of each deprecated feature (`mcp_deprecation` in `mcp/protocol.h`).
+
 ## Breaking-change process
 
 Breaking changes need an issue labelled `breaking`, a migration note in [`CHANGELOG.md`](../CHANGELOG.md), and, after 1.0,

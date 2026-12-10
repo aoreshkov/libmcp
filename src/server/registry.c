@@ -751,6 +751,11 @@ mcp_status mcp_server_create(const mcp_server_options *options, mcp_server **out
         mcp_server_destroy(srv);
         return st;
     }
+    if (srv->opts.logging) {
+        mcp__server_deprecated(srv, MCP_DEPRECATION_LOGGING,
+                               "the server declares logging (mcp_server_options.logging); "
+                               "log to stderr or use OpenTelemetry");
+    }
     *out = srv;
     return MCP_OK;
 }

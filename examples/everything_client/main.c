@@ -24,6 +24,9 @@
  * pre-registered credentials of MCP_CONFORMANCE_CONTEXT ("client_id",
  * "client_secret", "issuer") when present.
  */
+/* The conformance scenarios include deprecated features (sampling, roots). */
+#define MCP_NO_DEPRECATION_WARNINGS
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

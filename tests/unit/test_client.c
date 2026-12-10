@@ -5,6 +5,9 @@
  * x-mcp-header filtering); the in-memory transport runs the client against
  * the server engine end to end.
  */
+/* These tests cover deprecated features (logging, sampling, roots) too. */
+#define MCP_NO_DEPRECATION_WARNINGS
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2108,4 +2111,233 @@ UTEST(client_e2e, legacy_resource_subscriptions)
     mcp_client_request_free(rq);
     mcp_client_destroy(c);
     mcp_server_destroy(srv);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Extra _meta, trace context and the deprecation hook                       */
+/* ------------------------------------------------------------------------- */
+
+#define TP_A "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01"
+#define TP_B "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+static mcp_client_request_options traced(const char *meta, const char *traceparent)
+{
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.meta = mcp_str_from_cstr(meta);
+    o.trace.traceparent = mcp_str_from_cstr(traceparent);
+    return o;
+}
+
+UTEST(client, request_meta_and_trace_context)
+{
+    script s;
+    mcp_client *c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, true);
+    ASSERT_TRUE(c != NULL);
+    /* The options' strings are copied: the caller's buffers may change. */
+    char meta[] = "{\"com.example/flag\":true,\"note\":{\"a\":[1]}}";
+    char tp[] = TP_A;
+    char ts[] = "rojo=00f067aa0ba902b7";
+    char bg[] = "userId=alice";
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.meta = mcp_str_from_cstr(meta);
+    o.trace.traceparent = mcp_str_from_cstr(tp);
+    o.trace.tracestate = mcp_str_from_cstr(ts);
+    o.trace.baggage = mcp_str_from_cstr(bg);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), &o, &rq));
+    memset(meta, 'x', sizeof meta - 1);
+    memset(tp, 'x', sizeof tp - 1);
+    memset(ts, 'x', sizeof ts - 1);
+    memset(bg, 'x', sizeof bg - 1);
+    ASSERT_EQ(1u, s.count);
+    const char *body = s.msgs[0].body;
+    EXPECT_TRUE(has(body, "\"com.example/flag\":true"));
+    EXPECT_TRUE(has(body, "\"note\":{\"a\":[1]}"));
+    EXPECT_TRUE(has(body, "\"traceparent\":\"" TP_A "\""));
+    EXPECT_TRUE(has(body, "\"tracestate\":\"rojo=00f067aa0ba902b7\""));
+    EXPECT_TRUE(has(body, "\"baggage\":\"userId=alice\""));
+    EXPECT_TRUE(has(body, "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\""));
+    /* Every round of the request carries them. */
+    ASSERT_EQ(MCP_OK, reply(&s, 0,
+                            "\"result\":{\"resultType\":\"input_required\","
+                            "\"requestState\":\"st\"}"));
+    ASSERT_EQ(2u, s.count);
+    body = s.msgs[1].body;
+    EXPECT_TRUE(has(body, "\"requestState\":\"st\""));
+    EXPECT_TRUE(has(body, "\"com.example/flag\":true"));
+    EXPECT_TRUE(has(body, "\"traceparent\":\"" TP_A "\""));
+    EXPECT_TRUE(has(body, "\"baggage\":\"userId=alice\""));
+    mcp_client_request_free(rq);
+
+    /* The trace context is not part of the cache key. */
+    mcp_client_request_options a = traced("", TP_A);
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), &a, &rq));
+    ASSERT_EQ(3u, s.count);
+    EXPECT_FALSE(has(s.msgs[2].body, "tracestate"));
+    EXPECT_EQ(MCP_OK, reply(&s, 2,
+                            "\"result\":{\"resultType\":\"complete\",\"ttlMs\":1000,"
+                            "\"cacheScope\":\"private\",\"tools\":[]}"));
+    mcp_client_request_free(rq);
+    mcp_client_request_options b = traced("", TP_B);
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), &b, &rq));
+    EXPECT_TRUE(mcp_client_request_cached(rq));
+    EXPECT_EQ(3u, s.count);
+    mcp_client_request_free(rq);
+
+    /* Members of params._meta given by the application stay, under the engine's. */
+    ASSERT_EQ(MCP_OK, mcp_client_request_start(c, MCP_STR("x/y"),
+                                               MCP_STR("{\"_meta\":{\"own\":1}}"), &a, &rq));
+    EXPECT_TRUE(has(s.msgs[3].body, "\"own\":1"));
+    EXPECT_TRUE(has(s.msgs[3].body, "\"traceparent\":\"" TP_A "\""));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, request_meta_and_trace_are_checked)
+{
+    script s;
+    mcp_client *c = make_client(&s, 0, false);
+    ASSERT_TRUE(c != NULL);
+    static const char *const bad_meta[] = {
+        "{\"progressToken\":1}",
+        "{\"io.modelcontextprotocol/logLevel\":\"debug\"}",
+        "{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}",
+        "{\"traceparent\":\"" TP_A "\"}",
+        "{\"baggage\":\"k=v\"}",
+        "[1]",
+        "\"text\"",
+        "{",
+    };
+    mcp_client_request *rq = NULL;
+    for (size_t i = 0; i < sizeof bad_meta / sizeof bad_meta[0]; i++) {
+        mcp_client_request_options o = traced(bad_meta[i], NULL);
+        rq = (mcp_client_request *)&s; /* must be reset */
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_ping(c, &o, &rq));
+        EXPECT_TRUE(rq == NULL);
+    }
+    /* A tracestate needs a traceparent; syntax is checked; NULL with a length. */
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.trace.tracestate = MCP_STR("rojo=1");
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_ping(c, &o, &rq));
+    o = traced("", "00-00000000000000000000000000000000-00f067aa0ba902b7-01");
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_ping(c, &o, &rq));
+    o = (mcp_client_request_options)MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.meta = (mcp_str){NULL, 3};
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_ping(c, &o, &rq));
+    o = (mcp_client_request_options)MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.trace.baggage = (mcp_str){NULL, 3};
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_ping(c, &o, &rq));
+    EXPECT_EQ(0u, s.count);
+    /* An empty object is fine. */
+    o = traced("{}", NULL);
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, &o, &rq));
+    EXPECT_EQ(1u, s.count);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, legacy_requests_carry_meta_and_trace_context)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, 0, legacy_only, 1);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request_options o = traced("{\"com.example/flag\":true}", TP_A);
+    o.trace.baggage = MCP_STR("k=v");
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("x"), MCP_STR(""), &o, &rq));
+    ASSERT_EQ(1u, s.count);
+    EXPECT_TRUE(has(s.msgs[0].body, "\"method\":\"initialize\""));
+    EXPECT_FALSE(has(s.msgs[0].body, "traceparent"));
+    ASSERT_EQ(MCP_OK, reply(&s, 0, init_ok));
+    ASSERT_EQ(3u, s.count);
+    const char *body = s.msgs[2].body;
+    EXPECT_TRUE(has(body, "\"method\":\"tools/call\""));
+    EXPECT_TRUE(has(body, "\"com.example/flag\":true"));
+    EXPECT_TRUE(has(body, "\"traceparent\":\"" TP_A "\""));
+    EXPECT_TRUE(has(body, "\"baggage\":\"k=v\""));
+    EXPECT_FALSE(has(body, "io.modelcontextprotocol/protocolVersion"));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+typedef struct client_dep_log {
+    unsigned count[8];
+    unsigned total;
+} client_dep_log;
+
+static void client_on_dep(void *user, mcp_deprecation feature, mcp_str detail)
+{
+    client_dep_log *d = user;
+    if ((unsigned)feature < 8 && detail.len != 0) {
+        d->count[feature]++;
+    }
+    d->total++;
+}
+
+static mcp_status on_input_none(mcp_client_input *in, void *user)
+{
+    (void)in;
+    (void)user;
+    return MCP_OK;
+}
+
+static mcp_client *make_dep_client(script *s, client_dep_log *d, bool deprecated)
+{
+    memset(s, 0, sizeof *s);
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.attach = s_attach;
+    tr.send = s_send;
+    tr.destroy = s_destroy;
+    tr.ctx = s;
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("c");
+    o.info.version = MCP_STR("1");
+    o.versions = modern_only;
+    o.version_count = 1;
+    o.on_deprecation = client_on_dep;
+    o.deprecation_user = d;
+    if (deprecated) {
+        o.on_sample = on_input_none;
+        o.on_roots = on_input_none;
+    }
+    mcp_client *c = NULL;
+    return mcp_client_create(&o, &tr, &c) == MCP_OK ? c : NULL;
+}
+
+UTEST(client, deprecation_hook_reports_each_feature_once)
+{
+    script s;
+    client_dep_log d;
+    memset(&d, 0, sizeof d);
+    mcp_client *c = make_dep_client(&s, &d, false);
+    ASSERT_TRUE(c != NULL);
+    EXPECT_EQ(0u, d.total);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    mcp_client_request_free(rq);
+    EXPECT_EQ(0u, d.total);
+    mcp_client_destroy(c);
+    script_free(&s);
+
+    c = make_dep_client(&s, &d, true);
+    ASSERT_TRUE(c != NULL);
+    EXPECT_EQ(1u, d.count[MCP_DEPRECATION_SAMPLING]);
+    EXPECT_EQ(1u, d.count[MCP_DEPRECATION_ROOTS]);
+    EXPECT_EQ(2u, d.total);
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.log = true;
+    o.log_level = MCP_LOG_ERROR;
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(MCP_OK, mcp_client_ping(c, &o, &rq));
+        mcp_client_request_free(rq);
+        ASSERT_EQ(MCP_OK, mcp_client_set_log_level(c, MCP_LOG_INFO, NULL, &rq));
+        mcp_client_request_free(rq);
+    }
+    EXPECT_EQ(1u, d.count[MCP_DEPRECATION_LOGGING]);
+    EXPECT_EQ(3u, d.total);
+    mcp_client_destroy(c);
+    script_free(&s);
 }

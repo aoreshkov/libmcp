@@ -99,10 +99,12 @@ typedef struct mcp_server_options {
     size_t version_count; /**< 0: 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26. */
     /** Limits applied to every inbound message, copied by create. NULL: #MCP_JSON_LIMITS_INIT. */
     const mcp_json_limits *limits;
-    size_t page_size;                /**< Items per list page. Default 100. */
-    mcp_cache_hint discover_cache;   /**< `ttlMs`/`cacheScope` of `server/discover`. */
-    mcp_cache_hint list_cache;       /**< Default hint of list results and resource reads. */
-    bool logging;                    /**< Declare the `logging` capability. */
+    size_t page_size;              /**< Items per list page. Default 100. */
+    mcp_cache_hint discover_cache; /**< `ttlMs`/`cacheScope` of `server/discover`. */
+    mcp_cache_hint list_cache;     /**< Default hint of list results and resource reads. */
+    /** Declare the `logging` capability. Deprecated feature: log to stderr or use OpenTelemetry. */
+    MCP_DEPRECATED_MEMBER(MCP__MSG_LOGGING)
+    bool logging;
     bool omit_server_info;           /**< Do not add `serverInfo` to result `_meta`. */
     const mcp_state_key *state_keys; /**< Key ring; [0] seals. NULL: a random per-process key. */
     size_t state_key_count;          /**< Number of entries in @ref state_keys. */
@@ -142,35 +144,55 @@ typedef struct mcp_server_options {
      * `tasks/cancel` are served. NULL: no tasks.
      */
     const mcp_task_options *tasks;
+    /**
+     * Reports the first use of each deprecated protocol feature: the
+     * `logging` option (at create), and handlers that ask the client for
+     * sampling or roots. NULL: not reported.
+     */
+    mcp_deprecation_fn on_deprecation;
+    void *deprecation_user; /**< Passed to @ref on_deprecation. */
 } mcp_server_options;
 
-#define MCP_SERVER_OPTIONS_INIT                                                                    \
-    {(uint32_t)sizeof(mcp_server_options),                                                         \
-     NULL,                                                                                         \
-     {{NULL, 0}, {NULL, 0}, {NULL, 0}, {NULL, 0}},                                                 \
-     {NULL, 0},                                                                                    \
-     NULL,                                                                                         \
-     0,                                                                                            \
-     NULL,                                                                                         \
-     100,                                                                                          \
-     {0, MCP_CACHE_PRIVATE},                                                                       \
-     {0, MCP_CACHE_PRIVATE},                                                                       \
-     false,                                                                                        \
-     false,                                                                                        \
-     NULL,                                                                                         \
-     0,                                                                                            \
-     600000u,                                                                                      \
-     8u,                                                                                           \
-     16u,                                                                                          \
-     (size_t)16 * 1024,                                                                            \
-     NULL,                                                                                         \
-     NULL,                                                                                         \
-     NULL,                                                                                         \
-     0u,                                                                                           \
-     false,                                                                                        \
-     NULL,                                                                                         \
-     NULL,                                                                                         \
-     NULL}
+#ifdef __cplusplus
+#  define MCP_SERVER_OPTIONS_INIT                                                                  \
+      {(uint32_t)sizeof(mcp_server_options),                                                       \
+       NULL,                                                                                       \
+       {{NULL, 0}, {NULL, 0}, {NULL, 0}, {NULL, 0}},                                               \
+       {NULL, 0},                                                                                  \
+       NULL,                                                                                       \
+       0,                                                                                          \
+       NULL,                                                                                       \
+       100,                                                                                        \
+       {0, MCP_CACHE_PRIVATE},                                                                     \
+       {0, MCP_CACHE_PRIVATE},                                                                     \
+       false,                                                                                      \
+       false,                                                                                      \
+       NULL,                                                                                       \
+       0,                                                                                          \
+       600000u,                                                                                    \
+       8u,                                                                                         \
+       16u,                                                                                        \
+       (size_t)16 * 1024,                                                                          \
+       NULL,                                                                                       \
+       NULL,                                                                                       \
+       NULL,                                                                                       \
+       0u,                                                                                         \
+       false,                                                                                      \
+       NULL,                                                                                       \
+       NULL,                                                                                       \
+       NULL,                                                                                       \
+       NULL,                                                                                       \
+       NULL}
+#else
+/* Designated, so that the deprecated `logging` member is not named. */
+#  define MCP_SERVER_OPTIONS_INIT                                                                  \
+      {.struct_size = (uint32_t)sizeof(mcp_server_options),                                        \
+       .page_size = 100,                                                                           \
+       .state_ttl_ms = 600000u,                                                                    \
+       .max_input_rounds = 8u,                                                                     \
+       .max_input_requests = 16u,                                                                  \
+       .max_state_bytes = (size_t)16 * 1024}
+#endif
 
 MCP_NODISCARD MCP_API mcp_status mcp_server_create(const mcp_server_options *options,
                                                    mcp_server **out);
@@ -567,6 +589,20 @@ MCP_API mcp_str mcp_call_scopes(const mcp_call *call);
 /** True if @p scope was granted to the caller (see mcp/auth.h). */
 MCP_API bool mcp_call_has_scope(const mcp_call *call, mcp_str scope);
 /**
+ * The request's `_meta` object, NULL if absent: for extension keys. The
+ * engine has already checked and applied the members it owns.
+ */
+MCP_API const mcp_json *mcp_call_meta(const mcp_call *call);
+/**
+ * The OpenTelemetry trace context of the request, to continue the caller's
+ * trace. Values that are not strings or not valid W3C syntax are left out
+ * (a tracestate goes with its traceparent), as W3C Trace Context asks of a
+ * receiver; the request itself is not refused. The strings point into the
+ * request and live as long as @p call. Returns true if a traceparent was
+ * found.
+ */
+MCP_API bool mcp_call_trace_context(const mcp_call *call, mcp_trace_context *out);
+/**
  * Percent-decoded value of a URI template variable of a resource read.
  * #MCP_ERR_NOT_FOUND if the variable is unknown or was not in the URI.
  */
@@ -592,11 +628,15 @@ MCP_API mcp_json_builder *mcp_call_builder(mcp_call *call);
 MCP_NODISCARD MCP_API mcp_status mcp_call_progress(mcp_call *call, double progress, double total,
                                                    mcp_str message);
 
+/* Logging is a deprecated feature; these keep working during the deprecation window. */
 /** True if a message at @p level would be sent (logging on, level requested). */
+MCP_DEPRECATED(MCP__MSG_LOGGING)
 MCP_API bool mcp_call_log_enabled(const mcp_call *call, mcp_log_level level);
 /** Sends `notifications/message` if enabled. @p logger may be empty. */
+MCP_DEPRECATED(MCP__MSG_LOGGING)
 MCP_NODISCARD MCP_API mcp_status mcp_call_log(mcp_call *call, mcp_log_level level, mcp_str logger,
                                               mcp_json_mut *data);
+MCP_DEPRECATED(MCP__MSG_LOGGING)
 MCP_NODISCARD MCP_API mcp_status mcp_call_log_text(mcp_call *call, mcp_log_level level,
                                                    mcp_str logger, mcp_str text);
 

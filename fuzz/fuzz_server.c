@@ -24,6 +24,9 @@
  * has ended (a call can finish on a later line, or when the session ends),
  * and its own channel receives only notifications.
  */
+/* Fuzzing covers deprecated features too. */
+#define MCP_NO_DEPRECATION_WARNINGS
+
 #include <stdlib.h>
 #include <string.h>
 

@@ -97,6 +97,11 @@ static bool version_is_legacy(mcp_str v)
 /* Creation                                                                  */
 /* ------------------------------------------------------------------------- */
 
+static void client_deprecated(mcp_client *c, mcp_deprecation feature, const char *detail)
+{
+    mcp__deprecated(c->o.on_deprecation, c->o.deprecation_user, &c->deprecations, feature, detail);
+}
+
 static mcp_status build_caps(mcp_client *c, mcp_json_builder *b, mcp_json_mut **out)
 {
     mcp_json_mut *caps = mcp_json_mut_object(b);
@@ -277,6 +282,16 @@ mcp_status mcp_client_create(const mcp_client_options *options,
     if (c->tr.attach != NULL) {
         c->tr.attach(c->tr.ctx, c);
     }
+    if (c->o.on_sample != NULL) {
+        client_deprecated(c, MCP_DEPRECATION_SAMPLING,
+                          "the client declares sampling (mcp_client_options.on_sample); "
+                          "servers should integrate with the LLM provider's API directly");
+    }
+    if (c->o.on_roots != NULL) {
+        client_deprecated(c, MCP_DEPRECATION_ROOTS,
+                          "the client declares roots (mcp_client_options.on_roots); pass "
+                          "directories via tool parameters, resource URIs or configuration");
+    }
     *out = c;
     return MCP_OK;
 }
@@ -398,6 +413,7 @@ static void rq_destroy(mcp_client_request *rq)
     release_inputs(rq);
     mcp_json_doc_free(rq->doc);
     mcp_json_doc_free(rq->params_doc);
+    mcp_json_doc_free(rq->meta_doc);
     mcp__free(c->alloc, rq->input_responses);
     mcp__free(c->alloc, rq->request_state);
     mcp_arena_destroy(rq->arena);
@@ -608,6 +624,54 @@ static mcp_status put_client_info(const mcp_client *c, mcp_json_builder *b, mcp_
     return mcp_json_mut_obj_put(b, obj, key, info);
 }
 
+/* params._meta, created if missing. */
+static mcp_json_mut *meta_object(mcp_json_builder *b, mcp_json_mut *params)
+{
+    mcp_json_mut *meta = mcp_json_mut_obj_get(params, MCP_STR("_meta"));
+    if (mcp_json_mut_type_of(meta) != MCP_JSON_OBJECT) {
+        meta = mcp_json_mut_object(b);
+        if (mcp_json_mut_obj_put(b, params, MCP_STR("_meta"), meta) != MCP_OK) {
+            return NULL;
+        }
+    }
+    return meta;
+}
+
+/* The application's extra _meta members and trace context, in both eras. */
+static mcp_status put_app_meta(const mcp_client_request *rq, mcp_json_builder *b,
+                               mcp_json_mut *params)
+{
+    const mcp_trace_context *t = &rq->o.trace;
+    if (rq->meta_doc == NULL && t->traceparent.len == 0 && t->baggage.len == 0) {
+        return MCP_OK;
+    }
+    mcp_json_mut *meta = meta_object(b, params);
+    if (meta == NULL) {
+        return mcp_json_builder_status(b);
+    }
+    mcp_json_iter it;
+    const mcp_json *v;
+    mcp_str key;
+    if (rq->meta_doc != NULL && mcp_json_obj_iter_init(mcp_json_doc_root(rq->meta_doc), &it)) {
+        while ((v = mcp_json_obj_iter_next(&it, &key)) != NULL) {
+            MCP__TRY(mcp_json_mut_obj_put(b, meta, key, mcp_json_mut_copy(b, v)));
+        }
+    }
+    const struct {
+        const char *key;
+        mcp_str value;
+    } trace[] = {{MCP_META_TRACEPARENT, t->traceparent},
+                 {MCP_META_TRACESTATE, t->tracestate},
+                 {MCP_META_BAGGAGE, t->baggage}};
+    for (size_t i = 0; i < MCP__ARRAY_LEN(trace); i++) {
+        if (trace[i].value.len != 0) {
+            MCP__TRY(mcp_json_mut_obj_put(b, meta, mcp_str_from_cstr(trace[i].key),
+                                          mcp_json_mut_string(b, trace[i].value)));
+        }
+    }
+    return MCP_OK;
+}
+
 /* Legacy era: only a progress token goes into _meta. */
 static mcp_status put_legacy_meta(const mcp_client_request *rq, mcp_json_builder *b,
                                   mcp_json_mut *params)
@@ -721,7 +785,10 @@ static mcp_status compose(mcp_client *c, mcp_client_request *rq, char **text, si
     mcp_json_builder *b = NULL;
     MCP__TRY(mcp_json_builder_create(c->alloc, &b));
     mcp_json_mut *params = mcp_json_mut_parse(b, rq->params);
-    mcp_status st = rq->legacy ? put_legacy_meta(rq, b, params) : put_meta(c, rq, b, params);
+    mcp_status st = put_app_meta(rq, b, params);
+    if (st == MCP_OK) {
+        st = rq->legacy ? put_legacy_meta(rq, b, params) : put_meta(c, rq, b, params);
+    }
     if (st == MCP_OK && !rq->legacy && rq->input_responses != NULL) {
         st = mcp_json_mut_obj_put(
             b, params, MCP_STR("inputResponses"),
@@ -790,6 +857,63 @@ static void send_round(mcp_client_request *rq)
 /* Starting requests                                                         */
 /* ------------------------------------------------------------------------- */
 
+/* _meta members the engine sets, or that only the trace option may set. */
+static bool reserved_meta_key(mcp_str key)
+{
+    static const char *const keys[] = {MCP_META_PROTOCOL_VERSION, MCP_META_CLIENT_CAPABILITIES,
+                                       MCP_META_CLIENT_INFO,      MCP_META_LOG_LEVEL,
+                                       MCP_META_SERVER_INFO,      MCP_META_SUBSCRIPTION_ID,
+                                       MCP_META_PROGRESS_TOKEN,   MCP_META_TRACEPARENT,
+                                       MCP_META_TRACESTATE,       MCP_META_BAGGAGE};
+    for (size_t i = 0; i < MCP__ARRAY_LEN(keys); i++) {
+        if (str_is(key, keys[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Checks o.meta and o.trace and copies them out of the caller's memory. */
+static mcp_status copy_app_meta(mcp_client_request *rq)
+{
+    mcp_client *c = rq->c;
+    mcp_str meta = rq->o.meta;
+    mcp_trace_context t = rq->o.trace;
+    rq->o.meta = (mcp_str){NULL, 0};
+    rq->o.trace = (mcp_trace_context){{NULL, 0}, {NULL, 0}, {NULL, 0}};
+    if ((meta.ptr == NULL && meta.len != 0) || (t.traceparent.ptr == NULL && t.traceparent.len) ||
+        (t.tracestate.ptr == NULL && t.tracestate.len) ||
+        (t.baggage.ptr == NULL && t.baggage.len) || !mcp_trace_context_valid(&t)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (meta.len != 0) {
+        mcp_status st = mcp_json_parse(meta.ptr, meta.len, NULL, c->alloc, &rq->meta_doc, NULL);
+        if (st != MCP_OK) {
+            return st == MCP_ERR_NO_MEMORY ? st : MCP_ERR_INVALID_ARGUMENT;
+        }
+        const mcp_json *root = mcp_json_doc_root(rq->meta_doc);
+        mcp_json_iter it;
+        mcp_str key;
+        if (!mcp_json_obj_iter_init(root, &it)) {
+            return MCP_ERR_INVALID_ARGUMENT;
+        }
+        while (mcp_json_obj_iter_next(&it, &key) != NULL) {
+            if (reserved_meta_key(key)) {
+                return MCP_ERR_INVALID_ARGUMENT;
+            }
+        }
+    }
+    rq->o.trace.traceparent = mcp_arena_strdup(rq->arena, t.traceparent);
+    rq->o.trace.tracestate = mcp_arena_strdup(rq->arena, t.tracestate);
+    rq->o.trace.baggage = mcp_arena_strdup(rq->arena, t.baggage);
+    if ((t.traceparent.len != 0 && rq->o.trace.traceparent.ptr == NULL) ||
+        (t.tracestate.len != 0 && rq->o.trace.tracestate.ptr == NULL) ||
+        (t.baggage.len != 0 && rq->o.trace.baggage.ptr == NULL)) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    return MCP_OK;
+}
+
 static mcp_status rq_create(mcp_client *c, mcp_str method, mcp_str params,
                             const mcp_client_request_options *o, mcp_client_request **out)
 {
@@ -846,6 +970,16 @@ static mcp_status rq_create(mcp_client *c, mcp_str method, mcp_str params,
         rq->name = json_str(mcp_json_obj_get(root, MCP_STR("name")));
     } else if (str_is(method, MCP_METHOD_RESOURCES_READ)) {
         rq->name = json_str(mcp_json_obj_get(root, MCP_STR("uri")));
+    }
+    st = copy_app_meta(rq);
+    if (st != MCP_OK) {
+        rq_destroy(rq);
+        return st;
+    }
+    if (rq->o.log) {
+        client_deprecated(c, MCP_DEPRECATION_LOGGING,
+                          "a request asked for log messages (mcp_client_request_options.log); "
+                          "servers should log to stderr or use OpenTelemetry");
     }
     if (rq->o.on_progress != NULL) {
         rq->progress_token = ++c->next_token;
@@ -1284,6 +1418,9 @@ mcp_status mcp_client_set_log_level(mcp_client *c, mcp_log_level level,
         }
         return MCP_ERR_INVALID_ARGUMENT;
     }
+    client_deprecated(c, MCP_DEPRECATION_LOGGING,
+                      "the client sent logging/setLevel; servers should log to stderr or use "
+                      "OpenTelemetry");
     return start_simple(c, MCP_METHOD_LOGGING_SET_LEVEL, "level", mcp_str_from_cstr(name), NULL,
                         MCP_STR(""), o, out);
 }
