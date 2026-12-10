@@ -243,9 +243,13 @@ typedef struct mcp_client_options {
      * Declares the Tasks extension (`io.modelcontextprotocol/tasks`) and
      * follows tasks to their end (see above). The polls are timed by
      * mcp_client_poll() and mcp_client_wait(), at the interval the server
-     * suggests. A request's timeout covers the whole task. Requests in
-     * flight when the client is destroyed leave their tasks to expire on
-     * the server: cancel them first. A client that declares the extension
+     * suggests. The client also subscribes to the task's
+     * `notifications/tasks` (`subscriptions/listen`). While the server
+     * agrees, a notification fetches the task at once, and the regular
+     * polls slow down to one every 30 seconds as a fallback. A request's
+     * timeout covers the whole task. Requests in flight when the client is
+     * destroyed leave their tasks to expire on the server: cancel them
+     * first. A client that declares the extension
      * through @ref extra_capabilities instead gets the `CreateTaskResult`
      * as the request's result, and drives the task itself (see
      * mcp_client_get_task()).
@@ -438,14 +442,25 @@ MCP_NODISCARD MCP_API mcp_status mcp_client_unsubscribe_resource(
     mcp_client *client, mcp_str uri, const mcp_client_request_options *options,
     mcp_client_request **out);
 
-/** What a `subscriptions/listen` request asks for. */
+/** What a `subscriptions/listen` request asks for. Initialize with #MCP_LISTEN_FILTER_INIT. */
 typedef struct mcp_listen_filter {
+    uint32_t struct_size;
     bool tools_list_changed;
     bool prompts_list_changed;
     bool resources_list_changed;
     const mcp_str *resource_uris; /**< `resourceSubscriptions`. */
     size_t resource_uri_count;
+    /**
+     * `taskIds` (Tasks extension): `notifications/tasks` for these tasks.
+     * Needs the extension declared (mcp_client_options.tasks or
+     * extra_capabilities). A client with mcp_client_options.tasks
+     * subscribes to the tasks it follows itself.
+     */
+    const mcp_str *task_ids;
+    size_t task_id_count;
 } mcp_listen_filter;
+
+#define MCP_LISTEN_FILTER_INIT MCP_STRUCT_INIT(mcp_listen_filter)
 
 /**
  * Opens a `subscriptions/listen` stream. Notifications, starting with the

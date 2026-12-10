@@ -36,6 +36,9 @@ Migration notes for code written against earlier snapshots of `main`:
   application that must keep supporting these features defines `MCP_NO_DEPRECATION_WARNINGS`
   before including any libmcp header. In C, `MCP_SERVER_OPTIONS_INIT` now uses designated
   initializers so that it does not name the deprecated member.
+- `mcp_listen_filter` starts with `struct_size`, like the other extensible structs: initialize it
+  with `MCP_LISTEN_FILTER_INIT` instead of `{0}`. `mcp_client_listen` refuses a `struct_size` of
+  0 with `MCP_ERR_INVALID_ARGUMENT`.
 
 ### Added
 
@@ -61,8 +64,11 @@ Migration notes for code written against earlier snapshots of `main`:
   `mcp_server_cancel_tasks` cancel cooperatively. Tasks are bound to the caller's principal,
   expire after their TTL, and outlive the connection of their request. A client that did not
   declare the extension gets `-32021`; a required-task tool is refused before its handler runs.
-  The 2025-11-25 `initialize` result does not advertise the extension. Not yet:
-  `notifications/tasks`.
+  The 2025-11-25 `initialize` result does not advertise the extension. A `subscriptions/listen`
+  with `taskIds` acknowledges the caller's own tasks and sends `notifications/tasks` for them,
+  each carrying the task as `tasks/get` would return it: the current state first, then every
+  change of status or status message. A tasks server offers `subscriptions/listen` even without
+  list-changed or resource notifications.
 - Tasks extension, client side. With `mcp_client_options.tasks` the client declares the
   extension and follows a `tools/call` answered with a task to its end. It polls `tasks/get` at
   the server's suggested interval, answers input requests through the usual callbacks and
@@ -72,6 +78,10 @@ Migration notes for code written against earlier snapshots of `main`:
   reports status changes; `mcp_client_request_task_id` gives the id. `mcp_client_get_task`,
   `mcp_client_update_task` and `mcp_client_cancel_task` drive a task by hand; a client that
   declares the extension through `extra_capabilities` gets the `CreateTaskResult` as its result.
+  The client also subscribes to each task it follows with `subscriptions/listen`. While the
+  server agrees, a notification fetches the task at once and the regular polls slow down to one
+  every 30 seconds as a fallback; the subscription ends with the request.
+  `mcp_listen_filter.task_ids` subscribes by hand.
 - stdio transport (`mcp/stdio.h`) for servers and clients. The client launches the server with
   `posix_spawnp` on POSIX, or on Windows with `CreateProcessW` in a Job Object over overlapped pipes.
   Its pipes are created close-on-exec where `pipe2` exists, so a process spawned on another thread

@@ -133,7 +133,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         return 0;
     }
     mcp_client_request *rq[4] = {NULL, NULL, NULL, NULL};
-    mcp_listen_filter filter = {0};
+    mcp_listen_filter filter = MCP_LISTEN_FILTER_INIT;
     filter.tools_list_changed = true;
     ignore(mcp_client_list_tools(c, MCP_STR(""), NULL, &rq[0]));
     ignore(mcp_client_call_tool(c, MCP_STR("echo"), MCP_STR("{\"region\":\"x y\",\"n\":3}"), NULL,
