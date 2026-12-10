@@ -1287,6 +1287,54 @@ UTEST(server, legacy_missing_capability_is_invalid_params)
     mcp_server_destroy(srv);
 }
 
+UTEST(server, legacy_session_keeps_the_capabilities_it_was_told)
+{
+    mcp_server *srv = new_server(NULL);
+    ASSERT_TRUE(srv != NULL);
+    ASSERT_EQ(MCP_OK, add_tool(srv, "only", h_text, NULL));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    mcp_session *s = NULL;
+    ASSERT_EQ(MCP_OK, mcp_session_create(srv, &s));
+    capture c = {0};
+    /* Answered before initialize too. */
+    ASSERT_EQ(MCP_OK,
+              legacy_send(srv, s, &c, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"ping\"}"));
+    ASSERT_EQ((size_t)1, c.count);
+    EXPECT_TRUE(strstr(c.msgs[0], "\"result\":{}") != NULL);
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c,
+                                  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+                                  "\"params\":{\"protocolVersion\":\"2025-11-25\","
+                                  "\"capabilities\":{},\"clientInfo\":{\"name\":\"c\","
+                                  "\"version\":\"1\"}}}"));
+    ASSERT_TRUE(strstr(c.msgs[0], "\"tools\":{") != NULL);
+    cap_reset(&c);
+    /* The last tool goes: the session still has the capability, with an empty list. */
+    ASSERT_EQ(MCP_OK, mcp_server_remove_tool(srv, MCP_STR("only")));
+    ASSERT_EQ(MCP_OK,
+              legacy_send(srv, s, &c, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"));
+    ASSERT_EQ((size_t)1, c.count);
+    EXPECT_TRUE(strstr(c.msgs[0], "\"tools\":[]") != NULL);
+    cap_reset(&c);
+    /* A session initialized now is not told about tools. */
+    mcp_session *s2 = NULL;
+    ASSERT_EQ(MCP_OK, mcp_session_create(srv, &s2));
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s2, &c,
+                                  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+                                  "\"params\":{\"protocolVersion\":\"2025-11-25\","
+                                  "\"capabilities\":{},\"clientInfo\":{\"name\":\"c\","
+                                  "\"version\":\"1\"}}}"));
+    EXPECT_TRUE(strstr(c.msgs[0], "\"tools\"") == NULL);
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK,
+              legacy_send(srv, s2, &c, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"));
+    EXPECT_TRUE(strstr(c.msgs[0], "-32601") != NULL);
+    cap_reset(&c);
+    mcp_session_destroy(s2);
+    mcp_session_destroy(s);
+    mcp_server_destroy(srv);
+}
+
 /* Records the subscribe_check calls; refuses everything outside "x://pub". */
 typedef struct sub_seen {
     int calls;

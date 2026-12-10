@@ -370,10 +370,22 @@ static bool is_tasks_method(mcp__method m)
     return m == MCP__M_TASKS_GET || m == MCP__M_TASKS_UPDATE || m == MCP__M_TASKS_CANCEL;
 }
 
-/* The same for a request of a legacy session. */
-static bool legacy_method_available(const mcp_server *srv, const mcp__catalog *cat, mcp__method m)
+/* The same for a request of a legacy session. A capability the session was
+   told about stays: its list is empty rather than gone. */
+static bool legacy_method_available(const mcp_server *srv, const mcp__catalog *cat,
+                                    const mcp_session *s, mcp__method m)
 {
     switch (m) {
+    case MCP__M_TOOLS_LIST:
+    case MCP__M_TOOLS_CALL:
+        return (s->server_caps & MCP__SCAP_TOOLS) != 0 || mcp__catalog_has_tools(srv, cat);
+    case MCP__M_RESOURCES_LIST:
+    case MCP__M_RESOURCES_READ:
+    case MCP__M_RESOURCES_TEMPLATES_LIST:
+        return (s->server_caps & MCP__SCAP_RESOURCES) != 0 || mcp__catalog_has_resources(srv, cat);
+    case MCP__M_PROMPTS_LIST:
+    case MCP__M_PROMPTS_GET:
+        return (s->server_caps & MCP__SCAP_PROMPTS) != 0 || mcp__catalog_has_prompts(srv, cat);
     case MCP__M_PING:
         return true;
     case MCP__M_LOGGING_SET_LEVEL:
@@ -1247,10 +1259,12 @@ static mcp_status handle_call(const exchange *ex, mcp_json_doc **doc, const mcp_
     if (st != MCP_PENDING) {
         mcp__call_settle(call, st); /* finishes, or sends a legacy call's input requests */
     }
-    /* A call that became a task has answered its request: the exchange is over. */
-    bool finished = mcp__atomic_load(&call->finished) != 0;
+    /* MCP_OK promises that done has run. A handler completing on another
+       thread sets finished before it sends and runs done, so finished alone
+       would report an exchange over while its response is still on the way. */
+    bool answered = mcp__atomic_load(&call->answered) != 0;
     mcp__call_release(call); /* dispatch's reference */
-    return finished ? MCP_OK : MCP_PENDING;
+    return answered ? MCP_OK : MCP_PENDING;
 }
 
 /* -32021 naming the Tasks extension. */
@@ -1385,7 +1399,11 @@ static void handle_initialize(exchange *ex, const mcp__rpc_msg *msg, const mcp_i
     }
     /* Activate last: the transport may publish the session as soon as it is active. */
     if (st == MCP_OK) {
-        st = mcp__session_activate(s, chosen, caps, info);
+        unsigned server_caps =
+            (mcp__catalog_has_tools(srv, ex->cat) ? MCP__SCAP_TOOLS : 0u) |
+            (mcp__catalog_has_resources(srv, ex->cat) ? MCP__SCAP_RESOURCES : 0u) |
+            (mcp__catalog_has_prompts(srv, ex->cat) ? MCP__SCAP_PROMPTS : 0u);
+        st = mcp__session_activate(s, chosen, caps, info, server_caps);
     }
     if (st != MCP_OK) {
         ex_error(ex, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
@@ -1459,7 +1477,7 @@ static mcp_status handle_legacy_request(exchange *ex, mcp_json_doc **doc, const 
         }
     }
     ex->cat = mcp__catalog_acquire(srv);
-    if (method == MCP__M_UNKNOWN || !legacy_method_available(srv, ex->cat, method)) {
+    if (method == MCP__M_UNKNOWN || !legacy_method_available(srv, ex->cat, s, method)) {
         ex_error2(ex, MCP_RPC_METHOD_NOT_FOUND, MCP_STR("Method not found: "), msg->method);
         ex_done(ex);
         return MCP_OK;
@@ -1523,6 +1541,14 @@ static mcp_status handle_request(exchange *ex, mcp_json_doc **doc, const mcp__rp
     }
     if (mcp_session_is_active(in->session)) {
         return handle_legacy_request(ex, doc, msg, method, in);
+    }
+    if (method == MCP__M_PING && !in->http && in->session != NULL &&
+        srv->legacy_version_count != 0) {
+        /* The session-based lifecycle allows pings before initialize. Over HTTP
+           a message without a session is a stateless one. */
+        ex_result(ex, mcp_json_mut_object(ex->b));
+        ex_done(ex);
+        return MCP_OK;
     }
     mcp_str hdr_version = {NULL, 0};
     if (in->http && !check_standard_headers(ex, in, msg->method, &hdr_version)) {

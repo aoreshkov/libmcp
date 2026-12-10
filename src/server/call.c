@@ -398,6 +398,7 @@ void mcp__call_finish(mcp_call *call, mcp_status status)
     if (call->sink.done != NULL) {
         call->sink.done(call->sink.ctx);
     }
+    mcp__atomic_store(&call->answered, 1);
 }
 
 void mcp_call_complete(mcp_call *call, mcp_status status)

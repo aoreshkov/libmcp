@@ -223,7 +223,9 @@ MCP_NODISCARD MCP_API mcp_status mcp_http_server_create(mcp_server *srv,
 MCP_API uint16_t mcp_http_server_port(const mcp_http_server *hs);
 /**
  * Serves until mcp_http_server_stop(); then drains and returns #MCP_OK, or
- * #MCP_ERR_IO if waiting for socket events failed.
+ * #MCP_ERR_IO if waiting for socket events failed. A server runs once:
+ * stopping closes its listener, and a later call returns
+ * #MCP_ERR_INVALID_ARGUMENT, as does a call while it is running.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_http_server_run(mcp_http_server *hs);
 /**

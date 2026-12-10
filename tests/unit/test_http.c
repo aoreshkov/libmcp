@@ -976,6 +976,26 @@ UTEST(http_server, keep_alive_chunked_errors_and_drain)
     EXPECT_TRUE(strncmp(buf, "HTTP/1.1 408", 12) == 0);
     tclose(s);
 
+    /* A body over the limit gets 413, readable although the body is left
+       unread: closing at once would reset the connection and could lose it. */
+    s = tconnect(port);
+    ASSERT_TRUE(s != TBAD);
+    {
+        static char big[32768 + 256];
+        int hl = snprintf(big, sizeof big,
+                          "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                          "Content-Length: 999999999\r\n\r\n");
+        memset(big + hl, 'x', sizeof big - 1 - (size_t)hl);
+        big[sizeof big - 1] = '\0';
+        ASSERT_TRUE(tsend(s, big));
+        tsleep_ms(100); /* answered: more body arrives after the server stopped reading */
+        (void)tsend(s, big + hl);
+    }
+    tsleep_ms(200); /* read only after the server is done with the connection */
+    trecv_until(s, buf, sizeof buf, "too large\n");
+    EXPECT_TRUE(strncmp(buf, "HTTP/1.1 413", 12) == 0);
+    tclose(s);
+
     /* An open subscription ends gracefully on stop. */
     s = tconnect(port);
     ASSERT_TRUE(s != TBAD);
@@ -992,6 +1012,8 @@ UTEST(http_server, keep_alive_chunked_errors_and_drain)
     mcp__thread_join(&th);
     EXPECT_EQ(MCP_OK, g_run_status);
     EXPECT_EQ((size_t)0, mcp_server_subscription_count(srv));
+    /* Stopping closed the listener: the server does not run again. */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_server_run(hs));
     mcp_http_server_destroy(hs);
     mcp_server_destroy(srv);
 }

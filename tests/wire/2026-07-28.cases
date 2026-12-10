@@ -85,12 +85,12 @@ expect UnsupportedProtocolVersionError
 }
 
 case unknown method
-send {"jsonrpc":"2.0","id":7,"method":"ping"}
+send {"jsonrpc":"2.0","id":7,"method":"no/such/method"}
 expect JSONRPCErrorResponse
 {
   "jsonrpc": "2.0",
   "id": 7,
-  "error": {"code": -32601, "message": "Method not found: ping"}
+  "error": {"code": -32601, "message": "Method not found: no/such/method"}
 }
 
 case invalid log level

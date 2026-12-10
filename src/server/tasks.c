@@ -43,7 +43,9 @@ struct mcp__task {
     mcp__task *prev;
     mcp__task *next; /* the server list; after unlisting, a release chain */
     bool listed;
-    bool parked; /* the call waits for input; clearing it takes over the call */
+    bool parked;         /* the call waits for input; clearing it takes over the call */
+    bool attaching;      /* listed, but the call is still a request (create_task) */
+    bool cancel_pending; /* dropped while attaching: cancel the call once it is ours */
     task_status status;
     char id[33];
     char *principal;
@@ -147,6 +149,9 @@ static void drop_call_locked(mcp__task *t, release_list *r)
         r->calls = t->call;
         t->call = NULL;
         free_inputs(t);
+    } else if (t->attaching) {
+        /* Still a request: cancelling it now would also suppress its answer. */
+        t->cancel_pending = true;
     } else {
         mcp__atomic_store(&t->call->cancelled, 1);
     }
@@ -498,6 +503,7 @@ mcp_status mcp_call_create_task(mcp_call *call)
     } else {
         mcp__atomic_add(&t->refs, 1); /* the call's */
         t->listed = true;
+        t->attaching = true;
         t->call = call;
         t->next = srv->tasks;
         if (srv->tasks != NULL) {
@@ -513,7 +519,16 @@ mcp_status mcp_call_create_task(mcp_call *call)
         mcp__task_unref(t);
         return st;
     }
-    if (!mcp__conn_detach(call)) {
+    bool detached = mcp__conn_detach(call);
+    mcp__spin_lock(&srv->tasks_lock);
+    t->attaching = false;
+    if (detached && t->cancel_pending) {
+        /* Cancelled or forgotten as a task meanwhile: it is answered as one
+           below, and the handler sees the cancellation. */
+        mcp__atomic_store(&call->cancelled, 1);
+    }
+    mcp__spin_unlock(&srv->tasks_lock);
+    if (!detached) {
         /* Cancelled as a request first: it stays one. */
         mcp__spin_lock(&srv->tasks_lock);
         t->call = NULL;
@@ -537,6 +552,7 @@ mcp_status mcp_call_create_task(mcp_call *call)
     if (sink.done != NULL) {
         sink.done(sink.ctx);
     }
+    mcp__atomic_store(&call->answered, 1);
     return MCP_OK;
 }
 

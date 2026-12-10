@@ -106,6 +106,7 @@ struct mcp_session {
     const mcp_json *caps;
     const mcp_json *client_info;
     unsigned caps_bits;
+    unsigned server_caps;  /* MCP__SCAP_* advertised in the initialize result */
     mcp__atomic log_level; /* logging/setLevel threshold */
     mcp__atomic next_request_id;
     mcp_sink notify;   /* unsolicited messages; send NULL when unset */
@@ -199,7 +200,8 @@ struct mcp_call {
     mcp__atomic refs;
     mcp__atomic cancelled;
     mcp__atomic finished;
-    mcp_call *prev; /* conn list, guarded by conn->lock */
+    mcp__atomic answered; /* set once the sink's done has run (or would have) */
+    mcp_call *prev;       /* conn list, guarded by conn->lock */
     mcp_call *next;
     mcp_session *session; /* legacy calls: holds a reference */
     mcp_call *sprev;      /* session lists, guarded by session->lock */
@@ -350,8 +352,12 @@ MCP__HIDDEN void mcp__sub_end_chain(mcp__sub *chain, bool graceful);
 MCP__HIDDEN void mcp__subs_task_changed(mcp_server *srv, mcp_str task_id);
 
 /* session.c: legacy sessions */
+/* Server capabilities a legacy session was told about: they stay for its lifetime. */
+#define MCP__SCAP_TOOLS 1u
+#define MCP__SCAP_RESOURCES 2u
+#define MCP__SCAP_PROMPTS 4u
 MCP__HIDDEN mcp_status mcp__session_activate(mcp_session *s, mcp_str version, const mcp_json *caps,
-                                             const mcp_json *client_info);
+                                             const mcp_json *client_info, unsigned server_caps);
 MCP__HIDDEN void mcp__session_set_ready(mcp_session *s);
 MCP__HIDDEN mcp_status mcp__session_subscribe(mcp_session *s, mcp_str uri, bool on);
 MCP__HIDDEN void mcp__session_ref(mcp_session *s);

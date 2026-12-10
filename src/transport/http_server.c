@@ -45,6 +45,8 @@
 #define MCP__HS_READ_CHUNK 16384u
 #define MCP__HS_MAX_OUT ((size_t)32 * 1024 * 1024) /* per connection, beyond: drop the client */
 #define MCP__HS_WRITE_TIMEOUT 5000u                /* ms without progress on a complete response */
+#define MCP__HS_LINGER_MS 2000u                    /* ms to drain unread input before closing */
+#define MCP__HS_LINGER_BYTES ((size_t)1024 * 1024) /* input discarded before giving up */
 
 /* ------------------------------------------------------------------------- */
 /* State                                                                     */
@@ -81,6 +83,9 @@ struct hconn {
     bool sent_continue;
     bool read_closed; /* the peer closed or reset */
     bool close_timer; /* PH_CLOSING: deadline set */
+    bool linger;      /* PH_CLOSING: input is left unread; drain it before closing */
+    bool lingering;   /* flushed and shut down for writing: discarding input */
+    size_t drained;   /* lingering: bytes discarded */
     /* Shared, under mu. */
     mcp__mutex mu;
     char *out;
@@ -119,6 +124,7 @@ struct mcp_http_server {
     bool healthz;
     hconn **conns;
     size_t nconns;
+    uint64_t accept_after; /* ms; accepting pauses until then after EMFILE and the like */
     /* Worker queue. */
     mcp__mutex qmu;
     mcp__cond qcond;
@@ -512,17 +518,14 @@ static void conn_parse(mcp_http_server *hs, hconn *c, uint64_t now)
             in_consume(c, head_len);
             if (body != 0) {
                 c->phase = PH_CLOSING; /* do not read an unwanted body */
+                c->linger = true;
             }
             return;
         }
-        if (body > hs->max_body) {
+        if (body > hs->max_body || mcp__add_overflow(head_len, (size_t)body, &c->need)) {
             respond_now(c, 413, "text/plain", "request body too large\n", false);
             c->phase = PH_CLOSING;
-            return;
-        }
-        if (mcp__add_overflow(head_len, (size_t)body, &c->need)) {
-            respond_now(c, 413, "text/plain", "request body too large\n", false);
-            c->phase = PH_CLOSING;
+            c->linger = true;
             return;
         }
         c->head_seen = true;
@@ -551,6 +554,23 @@ static void conn_parse(mcp_http_server *hs, hconn *c, uint64_t now)
 }
 
 /* Reads what is available. Returns false on EOF or error. */
+/* Lingering: discards input. False once the peer is done or sent too much. */
+static bool conn_discard(hconn *c)
+{
+    char buf[4096];
+    for (;;) {
+        long n = mcp__sock_recv(c->fd, buf, sizeof buf);
+        if (n > 0) {
+            c->drained += (size_t)n;
+            if (c->drained > MCP__HS_LINGER_BYTES) {
+                return false;
+            }
+            continue;
+        }
+        return n < 0 && mcp__sock_would_block();
+    }
+}
+
 static bool conn_read(mcp_http_server *hs, hconn *c)
 {
     size_t limit = hs->max_in;
@@ -687,7 +707,25 @@ static bool conn_progress(mcp_http_server *hs, hconn *c, uint64_t now)
             c->close_timer = true;
             c->deadline = now + 5000; /* a client that does not read is dropped */
         }
-        return conn_has_output(c); /* close once flushed */
+        if (conn_has_output(c)) {
+            return true;
+        }
+        if (!c->linger || c->read_closed) {
+            return false; /* flushed: close */
+        }
+        if (!c->lingering) {
+            /* Closing with input unread makes the stack send a reset, which can
+               discard the response before the client reads it. Signal the end
+               and discard what still arrives, for a bounded time. */
+            c->lingering = true;
+#if defined(_WIN32)
+            (void)shutdown(c->fd, SD_SEND);
+#else
+            (void)shutdown(c->fd, SHUT_WR);
+#endif
+            c->deadline = now + MCP__HS_LINGER_MS;
+        }
+        return true;
     }
     if (c->phase == PH_READ && c->read_closed) {
         return false;
@@ -874,7 +912,16 @@ static void accept_all(mcp_http_server *hs, uint64_t now)
     while (hs->nconns < hs->max_conns) {
         mcp__sock s = accept(hs->lfd, NULL, NULL);
         if (s == MCP__BAD_SOCK) {
-            return; /* would block, or a transient error (ECONNABORTED, EMFILE) */
+            if (mcp__sock_would_block()) {
+                return;
+            }
+            if (mcp__sock_accept_retry()) {
+                continue; /* that connection failed; the next may not */
+            }
+            /* Out of descriptors or memory: the listener stays readable, so
+               polling it again at once would spin. Back off instead. */
+            hs->accept_after = now + 100;
+            return;
         }
         int one = 1;
         (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
@@ -932,6 +979,11 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
     if (hs == NULL || !mcp__atomic_cas(&hs->running, 0, 1)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
+    if (hs->lfd == MCP__BAD_SOCK) {
+        /* Stopped before: the listener is closed. */
+        mcp__atomic_store(&hs->running, 0);
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
     mcp__pollfd *pfds = mcp__calloc(hs->alloc, hs->max_conns + 2, sizeof *pfds);
     if (pfds == NULL || !start_workers(hs)) {
         mcp__free(hs->alloc, pfds);
@@ -969,6 +1021,7 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
                 if (c->in_len != 0) {
                     respond_now(c, 408, "text/plain", "request timeout\n", false);
                     c->phase = PH_CLOSING;
+                    c->linger = true;
                     c->deadline = now + 1000; /* to flush */
                 } else {
                     keep = false;
@@ -995,22 +1048,26 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
         pfds[n].events = POLLIN;
         pfds[n++].revents = 0;
         size_t lidx = SIZE_MAX;
+        uint64_t wait_until = next_keepalive;
         if (hs->lfd != MCP__BAD_SOCK && hs->nconns < hs->max_conns) {
-            lidx = n;
-            pfds[n].fd = hs->lfd;
-            pfds[n].events = POLLIN;
-            pfds[n++].revents = 0;
+            if (now >= hs->accept_after) {
+                lidx = n;
+                pfds[n].fd = hs->lfd;
+                pfds[n].events = POLLIN;
+                pfds[n++].revents = 0;
+            } else if (hs->accept_after < wait_until) {
+                wait_until = hs->accept_after;
+            }
         }
         size_t first = n;
-        uint64_t wait_until = next_keepalive;
         if (stopping && drain_deadline > now && drain_deadline < wait_until) {
             wait_until = drain_deadline; /* once past, cancelled handlers are only awaited */
         }
         for (size_t i = 0; i < hs->nconns; i++) {
             hconn *c = hs->conns[i];
             short ev = 0;
-            if (!c->read_closed && !c->peer_gone && c->phase != PH_CLOSING &&
-                c->in_len < hs->max_in) {
+            if (!c->read_closed && !c->peer_gone &&
+                (c->lingering || (c->phase != PH_CLOSING && c->in_len < hs->max_in))) {
                 ev |= POLLIN;
             }
             if (conn_has_output(c)) {
@@ -1068,6 +1125,12 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
                     c->phase = c->phase == PH_BUSY ? PH_BUSY : PH_CLOSING;
                     continue;
                 }
+            }
+            if ((rev & (POLLIN | POLLHUP)) && c->lingering) {
+                if (!conn_discard(c)) {
+                    c->read_closed = true;
+                }
+                continue;
             }
             if (rev & (POLLIN | POLLHUP)) {
                 if (!conn_read(hs, c)) {

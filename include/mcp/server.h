@@ -459,8 +459,9 @@ MCP_API size_t mcp_conn_inflight(const mcp_conn *conn);
  * A transport creates one session per stdio connection, or per HTTP session
  * (`Mcp-Session-Id`), and passes it with every inbound message. `initialize`
  * activates it: from then on its requests use the negotiated version and
- * capabilities, `ping`, `logging/setLevel` and `resources/subscribe` work, and
- * server-to-client requests of its calls are sent on the calls' sinks.
+ * capabilities, `logging/setLevel` and `resources/subscribe` work, and
+ * server-to-client requests of its calls are sent on the calls' sinks. Outside
+ * HTTP, `ping` is answered before `initialize` too.
  * Responses from the client must be dispatched on the same session.
  */
 
