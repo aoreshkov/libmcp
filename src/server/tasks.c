@@ -10,6 +10,11 @@
  * the call is "parked" on the task, and whoever clears `parked` under the
  * lock takes over the call's reference (tasks/update to resume it,
  * tasks/cancel, expiry or shutdown to release it).
+ *
+ * Status and status message changes are pushed as notifications/tasks to the
+ * subscriptions/listen streams that asked for the task (subs.c), after the
+ * lock is released. Each change bumps the task's version, so a notification
+ * rendered before a later one never overtakes it.
  */
 #include "jsonrpc.h"
 #include "server_internal.h"
@@ -45,7 +50,8 @@ struct mcp__task {
     size_t principal_len;
     uint64_t created_ms;
     uint64_t updated_ms;
-    char *message; /* statusMessage; NULL: none */
+    uint64_t version; /* bumped on every change; orders notifications */
+    char *message;    /* statusMessage; NULL: none */
     size_t message_len;
     char *payload; /* terminal: the result or error object; immutable once set */
     size_t payload_len;
@@ -61,6 +67,19 @@ struct mcp__task {
 static bool is_terminal(task_status s)
 {
     return s == TS_COMPLETED || s == TS_FAILED || s == TS_CANCELLED;
+}
+
+/* Under the lock: records a change at @p now. */
+static void touch_locked(mcp__task *t, uint64_t now)
+{
+    t->updated_ms = now > t->updated_ms ? now : t->updated_ms;
+    t->version++;
+}
+
+/* Pushes the task's new state to the subscriptions that asked for it. */
+static void notify(mcp_server *srv, const char *id)
+{
+    mcp__subs_task_changed(srv, (mcp_str){id, 32});
 }
 
 static void free_inputs(mcp__task *t)
@@ -281,6 +300,93 @@ static mcp_status put_inputs_locked(mcp_json_builder *b, mcp_json_mut *obj, cons
 
 static const char internal_error_json[] = "{\"code\":-32603,\"message\":\"Internal error\"}";
 
+/*
+ * Under the lock: a DetailedTask, as tasks/get returns it, but for the result
+ * or error of a terminal task. For that *held takes a reference, and
+ * render_payload() adds it once the lock is released.
+ */
+static mcp_status render_locked(mcp_server *srv, mcp_json_builder *b, mcp_json_mut *obj,
+                                mcp__task *t, mcp__task **held)
+{
+    *held = NULL;
+    mcp_status st = put_task_fields(srv, b, obj, t);
+    if (st == MCP_OK && t->status == TS_INPUT_REQUIRED) {
+        st = put_inputs_locked(b, obj, t);
+    }
+    if (t->status == TS_COMPLETED || t->status == TS_FAILED) {
+        mcp__atomic_add(&t->refs, 1); /* the payload no longer changes */
+        *held = t;
+    }
+    return st;
+}
+
+/* Adds the result or error of a task held by render_locked() and drops it. */
+static mcp_status render_payload(mcp_json_builder *b, mcp_json_mut *obj, mcp__task *held,
+                                 mcp_status st)
+{
+    if (held == NULL) {
+        return st;
+    }
+    const char *field = held->status == TS_COMPLETED ? "result" : "error";
+    mcp_json_mut *v =
+        held->payload != NULL
+            ? mcp_json_mut_parse(b, (mcp_str){held->payload, held->payload_len})
+            : mcp_json_mut_parse(b, (mcp_str){internal_error_json, sizeof internal_error_json - 1});
+    if (st == MCP_OK) {
+        st = mcp_json_mut_obj_put(b, obj, mcp_str_from_cstr(field), v);
+    }
+    mcp__task_unref(held);
+    return st;
+}
+
+/* Under the lock: the listed task with this id, whoever it belongs to, unless expired. */
+static mcp__task *find_live_locked(mcp_server *srv, mcp_str id, uint64_t now)
+{
+    if (id.len != 32) {
+        return NULL;
+    }
+    int64_t ttl = srv->task_opts.ttl_ms;
+    for (mcp__task *t = srv->tasks; t != NULL; t = t->next) {
+        if (memcmp(t->id, id.ptr, 32) == 0) {
+            bool expired = ttl >= 0 && now >= t->created_ms && now - t->created_ms >= (uint64_t)ttl;
+            return expired ? NULL : t;
+        }
+    }
+    return NULL;
+}
+
+bool mcp__task_owned(mcp_server *srv, mcp_str id, mcp_str principal)
+{
+    uint64_t now = mcp__server_now(srv);
+    mcp__spin_lock(&srv->tasks_lock);
+    mcp__task *t = find_live_locked(srv, id, now);
+    bool owned = t != NULL && find_locked(srv, id, principal) == t;
+    mcp__spin_unlock(&srv->tasks_lock);
+    return owned;
+}
+
+mcp_status mcp__task_render(mcp_server *srv, mcp_str id, mcp_json_builder *b, mcp_json_mut **out,
+                            uint64_t *version)
+{
+    mcp_json_mut *obj = mcp_json_mut_object(b);
+    uint64_t now = mcp__server_now(srv);
+    mcp__task *held = NULL;
+    mcp_status st = MCP_ERR_NOT_FOUND;
+    mcp__spin_lock(&srv->tasks_lock);
+    mcp__task *t = find_live_locked(srv, id, now);
+    if (t != NULL) {
+        st = render_locked(srv, b, obj, t, &held);
+        *version = t->version;
+    }
+    mcp__spin_unlock(&srv->tasks_lock);
+    st = render_payload(b, obj, held, st);
+    if (st == MCP_OK) {
+        st = mcp_json_builder_status(b);
+    }
+    *out = st == MCP_OK ? obj : NULL;
+    return st;
+}
+
 /* ---- Handler API ---------------------------------------------------------- */
 
 bool mcp_call_tasks_available(const mcp_call *call)
@@ -362,6 +468,7 @@ mcp_status mcp_call_create_task(mcp_call *call)
     mcp__buf_init(&t->issued, alloc, 0);
     t->status = TS_WORKING;
     t->created_ms = t->updated_ms = mcp__server_now(srv);
+    t->version = 1;
     mcp_status st = random_id(srv, t->id);
     if (st == MCP_OK && call->principal.len != 0) {
         t->principal = mcp__malloc(alloc, call->principal.len);
@@ -460,16 +567,21 @@ mcp_status mcp_call_set_task_message(mcp_call *call, mcp_str message)
     uint64_t now = mcp__server_now(srv);
     mcp__spin_lock(&srv->tasks_lock);
     char *old = NULL;
+    bool changed = false;
     if (!is_terminal(t->status)) {
+        changed = !mcp_str_eq((mcp_str){t->message, t->message_len}, message);
         old = t->message;
         t->message = copy;
         t->message_len = message.len;
-        t->updated_ms = now > t->updated_ms ? now : t->updated_ms;
+        touch_locked(t, now);
         copy = NULL;
     }
     mcp__spin_unlock(&srv->tasks_lock);
     mcp__free(srv->alloc, old);
     mcp__free(srv->alloc, copy);
+    if (changed) {
+        notify(srv, t->id); /* the only progress a task reports */
+    }
     return MCP_OK;
 }
 
@@ -593,6 +705,8 @@ static mcp_status park(mcp_call *call)
     }
     uint64_t now = mcp__server_now(srv);
     bool ended = false;
+    char id[33]; /* once parked, the task may go at any time */
+    memcpy(id, t->id, sizeof id);
     mcp__spin_lock(&srv->tasks_lock);
     if (!t->listed || is_terminal(t->status) || mcp__atomic_load(&call->cancelled) != 0) {
         ended = true;
@@ -605,7 +719,7 @@ static mcp_status park(mcp_call *call)
         t->pending_count = n;
         t->pending_left = n;
         t->status = TS_INPUT_REQUIRED;
-        t->updated_ms = now > t->updated_ms ? now : t->updated_ms;
+        touch_locked(t, now);
         t->parked = true;
         doc = NULL;
         pending = NULL;
@@ -617,6 +731,8 @@ static mcp_status park(mcp_call *call)
     mcp_json_doc_free(doc);
     if (ended) {
         mcp__call_release(call); /* cancelled or forgotten meanwhile */
+    } else {
+        notify(srv, id);
     }
     return MCP_OK;
 }
@@ -697,8 +813,10 @@ void mcp__task_settle(mcp_call *call, mcp_status st)
         }
     }
     uint64_t now = mcp__server_now(srv);
+    bool settled = false;
     mcp__spin_lock(&srv->tasks_lock);
     if (t->listed && !is_terminal(t->status) && mcp__atomic_load(&call->cancelled) == 0) {
+        settled = true;
         t->status = failed ? TS_FAILED : TS_COMPLETED;
         t->payload = payload;
         t->payload_len = payload_len;
@@ -709,12 +827,15 @@ void mcp__task_settle(mcp_call *call, mcp_status st)
             t->message_len = note.len;
             message = NULL;
         }
-        t->updated_ms = now > t->updated_ms ? now : t->updated_ms;
+        touch_locked(t, now);
     }
     t->call = NULL;
     mcp__spin_unlock(&srv->tasks_lock);
     mcp_free(alloc, payload);
     mcp__free(alloc, message);
+    if (settled) {
+        notify(srv, t->id); /* the call still holds the task */
+    }
     mcp__call_release(call);
 }
 
@@ -766,7 +887,7 @@ static mcp_call *update_locked(mcp__task *t, const mcp_json *responses, uint64_t
             }
         }
     }
-    t->updated_ms = now > t->updated_ms ? now : t->updated_ms;
+    touch_locked(t, now);
     if (t->pending_left != 0) {
         return NULL;
     }
@@ -801,6 +922,8 @@ void mcp__tasks_request(mcp_server *srv, mcp__method method, const mcp_json *par
     release_list r = {NULL, NULL};
     mcp__task *held = NULL; /* a terminal task whose payload is read after unlocking */
     bool found = false;
+    bool changed = false; /* the status changed: notify */
+    char id_copy[33];
     mcp_status st = MCP_OK;
     mcp__spin_lock(&srv->tasks_lock);
     sweep_locked(srv, now, &r);
@@ -809,26 +932,22 @@ void mcp__tasks_request(mcp_server *srv, mcp__method method, const mcp_json *par
         found = true;
         switch (method) {
         case MCP__M_TASKS_GET:
-            st = put_task_fields(srv, b, res, t);
-            if (st == MCP_OK && t->status == TS_INPUT_REQUIRED) {
-                st = put_inputs_locked(b, res, t);
-            }
-            if (t->status == TS_COMPLETED || t->status == TS_FAILED) {
-                mcp__atomic_add(&t->refs, 1); /* the payload no longer changes */
-                held = t;
-            }
+            st = render_locked(srv, b, res, t, &held);
             break;
         case MCP__M_TASKS_UPDATE:
             out->resume = update_locked(t, responses, now);
+            changed = out->resume != NULL; /* working again */
             break;
         default: /* MCP__M_TASKS_CANCEL */
             if (!is_terminal(t->status)) {
                 t->status = TS_CANCELLED;
-                t->updated_ms = now > t->updated_ms ? now : t->updated_ms;
+                touch_locked(t, now);
                 drop_call_locked(t, &r);
+                changed = true;
             }
             break;
         }
+        memcpy(id_copy, t->id, sizeof id_copy);
     }
     mcp__spin_unlock(&srv->tasks_lock);
     release_all(&r);
@@ -836,17 +955,10 @@ void mcp__tasks_request(mcp_server *srv, mcp__method method, const mcp_json *par
         out->message = "Failed to retrieve task: Task not found";
         return;
     }
-    if (held != NULL) {
-        const char *field = held->status == TS_COMPLETED ? "result" : "error";
-        mcp_json_mut *v = held->payload != NULL
-                              ? mcp_json_mut_parse(b, (mcp_str){held->payload, held->payload_len})
-                              : mcp_json_mut_parse(b, (mcp_str){internal_error_json,
-                                                                sizeof internal_error_json - 1});
-        if (st == MCP_OK) {
-            st = mcp_json_mut_obj_put(b, res, mcp_str_from_cstr(field), v);
-        }
-        mcp__task_unref(held);
+    if (changed) {
+        notify(srv, id_copy);
     }
+    st = render_payload(b, res, held, st);
     if (st == MCP_OK) {
         st = mcp_json_builder_status(b);
     }
@@ -867,17 +979,29 @@ void mcp_server_cancel_tasks(mcp_server *srv)
         return;
     }
     uint64_t now = mcp__server_now(srv);
-    release_list r = {NULL, NULL};
-    mcp__spin_lock(&srv->tasks_lock);
-    for (mcp__task *t = srv->tasks; t != NULL; t = t->next) {
-        if (!is_terminal(t->status)) {
-            t->status = TS_CANCELLED;
-            t->updated_ms = now > t->updated_ms ? now : t->updated_ms;
-            drop_call_locked(t, &r);
+    /* One task at a time, each notified with the lock released. */
+    for (;;) {
+        release_list r = {NULL, NULL};
+        char id[33];
+        bool found = false;
+        mcp__spin_lock(&srv->tasks_lock);
+        for (mcp__task *t = srv->tasks; t != NULL; t = t->next) {
+            if (!is_terminal(t->status)) {
+                t->status = TS_CANCELLED;
+                touch_locked(t, now);
+                drop_call_locked(t, &r);
+                memcpy(id, t->id, sizeof id);
+                found = true;
+                break;
+            }
         }
+        mcp__spin_unlock(&srv->tasks_lock);
+        release_all(&r);
+        if (!found) {
+            return;
+        }
+        notify(srv, id);
     }
-    mcp__spin_unlock(&srv->tasks_lock);
-    release_all(&r);
 }
 
 size_t mcp_server_task_count(mcp_server *srv)

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * subscriptions/listen: long-lived exchanges that receive list-changed and
- * resource-updated notifications.
+ * subscriptions/listen: long-lived exchanges that receive list-changed,
+ * resource-updated and (Tasks extension) task status notifications.
  *
  * Locking: a subscription's spinlock is held while anything is sent on it and
  * guards `ended`, so nothing follows the final message or `done`. The server
@@ -12,6 +12,7 @@
 #include "server_internal.h"
 
 #define MCP__MAX_SUB_URIS 1024
+#define MCP__MAX_SUB_TASKS 1024
 
 static void sub_unref(mcp__sub *s)
 {
@@ -89,6 +90,9 @@ static void sub_terminate(mcp__sub *s, bool graceful)
         }
         s->in_server = false;
         srv->sub_count--;
+        if (s->task_count != 0) {
+            mcp__atomic_add(&srv->task_subs, -1);
+        }
     }
     mcp__spin_unlock(&srv->subs_lock);
 
@@ -191,7 +195,70 @@ static mcp_status parse_filter(mcp__sub *s, const mcp_json *filter, const mcp_in
             MCP__TRY(mcp_json_mut_obj_put(b, ack, MCP_STR("resourceSubscriptions"), arr));
         }
     }
+    /* Tasks extension: the caller's own tasks; without it, taskIds means nothing. */
+    const mcp_json *ids =
+        ok && srv->tasks_enabled ? mcp_json_obj_get(filter, MCP_STR("taskIds")) : NULL;
+    if (ids != NULL) {
+        size_t n = mcp_json_size(ids);
+        ok = mcp_json_type_of(ids) == MCP_JSON_ARRAY && n <= MCP__MAX_SUB_TASKS;
+        mcp_json_iter it;
+        const mcp_json *v;
+        mcp_str id;
+        if (ok && mcp_json_arr_iter_init(ids, &it)) {
+            while (ok && (v = mcp_json_arr_iter_next(&it)) != NULL) {
+                ok = mcp_json_get_string(v, &id) == MCP_OK;
+            }
+        }
+        if (ok) {
+            if (n != 0) {
+                s->tasks = mcp_arena_alloc(s->arena, n * sizeof *s->tasks, 0);
+                if (s->tasks == NULL) {
+                    return MCP_ERR_NO_MEMORY;
+                }
+            }
+            mcp_json_mut *arr = mcp_json_mut_array(b);
+            (void)mcp_json_arr_iter_init(ids, &it);
+            while ((v = mcp_json_arr_iter_next(&it)) != NULL) {
+                if (mcp_json_get_string(v, &id) != MCP_OK) {
+                    return MCP_ERR_INTERNAL; /* validated above */
+                }
+                bool dup = false;
+                for (size_t i = 0; i < s->task_count && !dup; i++) {
+                    dup = id.len == 32 && memcmp(s->tasks[i].id, id.ptr, 32) == 0;
+                }
+                if (dup || !mcp__task_owned(s->srv, id, in->principal)) {
+                    continue; /* not honored, so not acknowledged */
+                }
+                mcp__sub_task *st = &s->tasks[s->task_count++];
+                memcpy(st->id, id.ptr, 32); /* a task id has 32 characters */
+                st->id[32] = '\0';
+                st->version = 0;
+                MCP__TRY(mcp_json_mut_arr_push(b, arr, mcp_json_mut_string(b, id)));
+            }
+            MCP__TRY(mcp_json_mut_obj_put(b, ack, MCP_STR("taskIds"), arr));
+        }
+    }
     return ok ? MCP_OK : MCP_ERR_PARSE;
+}
+
+/* Sends the current state of the subscription's i-th task, unless a newer one went out. */
+static void send_task(mcp__sub *s, size_t i)
+{
+    mcp_json_builder *b = NULL;
+    if (mcp_json_builder_create(s->srv->alloc, &b) != MCP_OK) {
+        return;
+    }
+    mcp_json_mut *params = NULL;
+    uint64_t version = 0;
+    if (mcp__task_render(s->srv, (mcp_str){s->tasks[i].id, 32}, b, &params, &version) == MCP_OK) {
+        mcp__spin_lock(&s->lock);
+        if (!s->ended && version > s->tasks[i].version) {
+            s->tasks[i].version = version;
+            sub_send(s, b, MCP_STR(MCP_NOTIFICATION_TASKS), params, 0);
+        }
+        mcp__spin_unlock(&s->lock);
+    }
+    mcp_json_builder_free(b);
 }
 
 mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **doc,
@@ -268,8 +335,21 @@ mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **d
     srv->subs = s;
     s->in_server = true;
     srv->sub_count++;
+    if (s->task_count != 0) {
+        mcp__atomic_add(&srv->task_subs, 1);
+    }
     mcp__spin_unlock(&srv->subs_lock);
     mcp__spin_unlock(&s->lock);
+    /* Each task's current state, rendered after the subscription became
+       visible: a change from now on is sent too, and the versions keep the
+       older of two states from following the newer. */
+    if (s->task_count != 0) {
+        mcp__atomic_add(&s->refs, 1);
+        for (size_t i = 0; i < s->task_count; i++) {
+            send_task(s, i);
+        }
+        sub_unref(s);
+    }
     return MCP_PENDING;
 }
 
@@ -402,6 +482,37 @@ mcp_status mcp_server_notify_resource_updated(mcp_server *srv, mcp_str uri)
     mcp__free(srv->alloc, (void *)v);
     mcp_status st2 = mcp__sessions_resource_updated(srv, uri);
     return st != MCP_OK ? st : st2;
+}
+
+static bool follows_task(const mcp__sub *s, const void *arg)
+{
+    const mcp_str *id = arg;
+    for (size_t i = 0; i < s->task_count; i++) {
+        if (memcmp(s->tasks[i].id, id->ptr, 32) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void mcp__subs_task_changed(mcp_server *srv, mcp_str task_id)
+{
+    if (task_id.len != 32 || mcp__atomic_load(&srv->task_subs) == 0) {
+        return;
+    }
+    mcp__sub **v = NULL;
+    size_t n = 0;
+    (void)snapshot(srv, follows_task, &task_id, &v, &n); /* out of memory: polls still work */
+    for (size_t k = 0; k < n; k++) {
+        for (size_t i = 0; i < v[k]->task_count; i++) {
+            if (memcmp(v[k]->tasks[i].id, task_id.ptr, 32) == 0) {
+                send_task(v[k], i);
+                break;
+            }
+        }
+        sub_unref(v[k]);
+    }
+    mcp__free(srv->alloc, (void *)v);
 }
 
 void mcp_server_end_subscriptions(mcp_server *srv)

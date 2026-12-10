@@ -63,6 +63,13 @@ typedef struct mcp_state_key {
  * mcp_call_create_task(). Tasks live in the server's memory: a client must
  * reach the same process to poll a task (over HTTP, route on the `Mcp-Name`
  * header, which carries the task id).
+ *
+ * A `subscriptions/listen` request whose filter names tasks (`taskIds`)
+ * gets `notifications/tasks` for those that exist and belong to its caller:
+ * each task's current state right after the acknowledgement, then every
+ * change of status or status message. Each notification carries the task as
+ * `tasks/get` would return it. A subscription on another process than the
+ * task's is not acknowledged for it, and the client polls instead.
  */
 typedef struct mcp_task_options {
     uint32_t struct_size; /**< sizeof(mcp_task_options); set by the INIT macro. */

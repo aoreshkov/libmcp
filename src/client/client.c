@@ -414,8 +414,16 @@ static void rq_destroy(mcp_client_request *rq)
     if (rq->sub != NULL) {
         rq->sub->owner = NULL;
     }
+    if (rq->listen != NULL) {
+        rq->listen->owner = NULL;
+    }
     if (rq->owner != NULL) {
-        rq->owner->sub = NULL;
+        if (rq->owner->sub == rq) {
+            rq->owner->sub = NULL;
+        }
+        if (rq->owner->listen == rq) {
+            rq->owner->listen = NULL;
+        }
     }
     for (mcp_client_input *in = c->server_inputs; in != NULL; in = in->next) {
         if (in->rq == rq) {
@@ -453,7 +461,21 @@ static bool era_ready(const mcp_client *c);
 static void begin_handshake(mcp_client *c, mcp_client_request *first);
 static void refresh_done(mcp_client_request *refresh);
 static void task_sub_done(mcp_client_request *sub);
+static void task_listen_done(mcp_client_request *listen);
 static void close_task(mcp_client_request *rq);
+
+/* Ends the engine's subscriptions/listen for the request's task, if any. */
+static void drop_listen(mcp_client_request *rq)
+{
+    mcp_client_request *r = rq->listen;
+    if (r == NULL) {
+        return;
+    }
+    rq->listen = NULL;
+    rq->task_notified = false;
+    r->owner = NULL;
+    mcp_client_request_cancel(r); /* the engine's own: freed */
+}
 
 /* Stops the tools/list refresh that a tools/call waits for, if any. */
 static void drop_sub(mcp_client_request *rq)
@@ -480,6 +502,7 @@ static void finish(mcp_client_request *rq, mcp_status st)
         release_inputs(rq);
     }
     drop_sub(rq);
+    drop_listen(rq);
     close_task(rq);
     if (c->handshake == rq) {
         c->handshake = NULL;
@@ -497,6 +520,8 @@ static void finish(mcp_client_request *rq, mcp_status st)
         rq_enter(rq);
         task_sub_done(rq);
         (void)rq_leave(rq);
+    } else if (rq->kind == MCP__RQ_TASK_LISTEN) {
+        task_listen_done(rq);
     }
     if (rq->kind != MCP__RQ_USER) {
         mcp_client_request_free(rq); /* the engine's own */
@@ -577,6 +602,7 @@ void mcp_client_request_free(mcp_client_request *rq)
     if (rq->state != MCP__RQ_DONE) {
         abandon_round(rq);
         drop_sub(rq);
+        drop_listen(rq);
         rq->state = MCP__RQ_DONE;
         rq->status = MCP_ERR_CANCELLED;
         close_task(rq);
@@ -1504,8 +1530,16 @@ mcp_status mcp_client_listen(mcp_client *c, const mcp_listen_filter *f,
     if (out != NULL) {
         *out = NULL;
     }
-    if (c == NULL || f == NULL || out == NULL ||
-        (f->resource_uri_count != 0 && f->resource_uris == NULL)) {
+    if (c == NULL || out == NULL || !MCP__OPTS_VALID(f, mcp_listen_filter)) {
+        return c == NULL || out == NULL ? MCP_ERR_INVALID_ARGUMENT
+                                        : MCP__OPTS_ERROR(f, mcp_listen_filter);
+    }
+    /* Only the struct_size bytes the caller has are read; later fields read as zero. */
+    mcp_listen_filter full = MCP_LISTEN_FILTER_INIT;
+    memcpy(&full, f, f->struct_size);
+    f = &full;
+    if ((f->resource_uri_count != 0 && f->resource_uris == NULL) ||
+        (f->task_id_count != 0 && f->task_ids == NULL)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     mcp_json_builder *b = NULL;
@@ -1530,6 +1564,15 @@ mcp_status mcp_client_listen(mcp_client *c, const mcp_listen_filter *f,
         }
         if (st == MCP_OK) {
             st = mcp_json_mut_obj_put(b, n, MCP_STR("resourceSubscriptions"), arr);
+        }
+    }
+    if (st == MCP_OK && f->task_id_count != 0) {
+        mcp_json_mut *arr = mcp_json_mut_array(b);
+        for (size_t i = 0; st == MCP_OK && i < f->task_id_count; i++) {
+            st = mcp_json_mut_arr_push(b, arr, mcp_json_mut_string(b, f->task_ids[i]));
+        }
+        if (st == MCP_OK) {
+            st = mcp_json_mut_obj_put(b, n, MCP_STR("taskIds"), arr);
         }
     }
     if (st == MCP_OK) {
@@ -1750,6 +1793,8 @@ static void ask_inputs(mcp_client_request *rq, mcp_json_doc *doc, const mcp_json
 
 #define MCP__POLL_DEFAULT_MS 1000u
 #define MCP__POLL_MAX_MS 3600000u
+/* While the server notifies, polls only guard against a lost notification. */
+#define MCP__POLL_NOTIFIED_MS 30000u
 
 /*
  * Starts the engine's tasks/get, tasks/update (with @p responses) or
@@ -1823,11 +1868,140 @@ static void poll_now(mcp_client_request *rq)
 
 static void schedule_poll(mcp_client_request *rq)
 {
+    uint32_t ms = rq->poll_ms;
+    if (rq->task_notified && ms < MCP__POLL_NOTIFIED_MS) {
+        ms = MCP__POLL_NOTIFIED_MS;
+    }
     rq->state = MCP__RQ_TASK;
-    rq->poll_at = mcp__client_now(rq->c) + rq->poll_ms;
+    rq->poll_at = mcp__client_now(rq->c) + ms;
     if (rq->poll_at == 0) {
         rq->poll_at = 1;
     }
+}
+
+static bool task_status_of(mcp_str s, mcp_task_status *out);
+
+/* Waiting for the next poll (no tasks/ request in flight, no input being asked). */
+static bool awaits_poll(const mcp_client_request *rq)
+{
+    return rq->state == MCP__RQ_TASK && rq->sub == NULL && rq->poll_at != 0;
+}
+
+/*
+ * Subscribes to the task's notifications/tasks. They only prompt an early
+ * tasks/get: a poll result is the one source of truth, so a late or
+ * repeated notification can never answer an input request twice. Without
+ * the subscription (refused, failed, or ended) the polls go on as before.
+ */
+static void start_task_listen(mcp_client_request *rq)
+{
+    mcp_client *c = rq->c;
+    mcp_json_builder *b = NULL;
+    char *text = NULL;
+    size_t len = 0;
+    mcp_status st = mcp_json_builder_create(c->alloc, &b);
+    if (st == MCP_OK) {
+        mcp_json_mut *params = mcp_json_mut_object(b);
+        mcp_json_mut *n = mcp_json_mut_object(b);
+        mcp_json_mut *ids = mcp_json_mut_array(b);
+        st = mcp_json_mut_arr_push(b, ids, mcp_json_mut_string(b, rq->task_id));
+        if (st == MCP_OK) {
+            st = mcp_json_mut_obj_put(b, n, MCP_STR("taskIds"), ids);
+        }
+        if (st == MCP_OK) {
+            st = mcp_json_mut_obj_put(b, params, MCP_STR("notifications"), n);
+        }
+        if (st == MCP_OK) {
+            st = mcp_json_mut_write(b, params, c->alloc, &text, &len);
+        }
+        mcp_json_builder_free(b);
+    }
+    mcp_client_request *r = NULL;
+    if (st == MCP_OK) {
+        st = rq_create(c, MCP_STR(MCP_METHOD_SUBSCRIPTIONS_LISTEN), (mcp_str){text, len}, NULL, &r);
+    }
+    mcp__free(c->alloc, text);
+    if (st != MCP_OK) {
+        return; /* polls only */
+    }
+    r->kind = MCP__RQ_TASK_LISTEN;
+    r->cacheable = false;
+    r->deadline = 0; /* the task's request has the deadline */
+    r->owner = rq;
+    rq->listen = r;
+    rq_enter(r);
+    send_round(r); /* a failure finishes it: polls only */
+    (void)rq_leave(r);
+}
+
+/* The engine's subscriptions/listen for a task ended: back to regular polls. */
+static void task_listen_done(mcp_client_request *listen)
+{
+    mcp_client_request *rq = listen->owner;
+    if (rq == NULL) {
+        return;
+    }
+    listen->owner = NULL;
+    rq->listen = NULL;
+    if (rq->task_notified) {
+        rq->task_notified = false;
+        uint64_t at = mcp__client_now(rq->c) + rq->poll_ms;
+        if (awaits_poll(rq) && at < rq->poll_at) {
+            rq->poll_at = at != 0 ? at : 1;
+        }
+    }
+}
+
+/* Whether the JSON array @p arr holds the string @p s. */
+static bool array_has(const mcp_json *arr, mcp_str s)
+{
+    mcp_json_iter it;
+    const mcp_json *v;
+    if (!mcp_json_arr_iter_init(arr, &it)) {
+        return false;
+    }
+    while ((v = mcp_json_arr_iter_next(&it)) != NULL) {
+        if (mcp_str_eq(json_str(v), s)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A notification on the engine's subscriptions/listen for a task. */
+static void task_listen_note(mcp_client_request *listen, const mcp__rpc_msg *m)
+{
+    mcp_client_request *rq = listen->owner;
+    if (rq == NULL || rq->state == MCP__RQ_DONE) {
+        return;
+    }
+    if (str_is(m->method, MCP_NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED)) {
+        const mcp_json *n = mcp_json_obj_get(m->params, MCP_STR("notifications"));
+        if (!array_has(mcp_json_obj_get(n, MCP_STR("taskIds")), rq->task_id)) {
+            drop_listen(rq); /* not offered: polls only */
+            return;
+        }
+        rq->task_notified = true;
+        if (awaits_poll(rq)) {
+            schedule_poll(rq); /* at the slower pace */
+        }
+        return;
+    }
+    if (!str_is(m->method, MCP_NOTIFICATION_TASKS) ||
+        !mcp_str_eq(json_str(mcp_json_obj_get(m->params, MCP_STR("taskId"))), rq->task_id) ||
+        !awaits_poll(rq)) {
+        return; /* a tasks/ request in flight shows the state anyway */
+    }
+    mcp_task_status status;
+    if (task_status_of(json_str(mcp_json_obj_get(m->params, MCP_STR("status"))), &status) &&
+        status == MCP_TASK_WORKING && rq->task_status == MCP_TASK_WORKING &&
+        mcp_str_eq(json_str(mcp_json_obj_get(m->params, MCP_STR("statusMessage"))),
+                   (mcp_str){rq->task_message, rq->task_message_len})) {
+        return; /* nothing new */
+    }
+    rq_enter(rq);
+    poll_now(rq);
+    (void)rq_leave(rq);
 }
 
 static bool task_status_of(mcp_str s, mcp_task_status *out)
@@ -1971,6 +2145,11 @@ static void task_created(mcp_client_request *rq, mcp_json_doc *doc, const mcp_js
     }
     rq->task_open = true;
     rq->poll_ms = MCP__POLL_DEFAULT_MS;
+    mcp_task_status status;
+    if (task_status_of(json_str(mcp_json_obj_get(result, MCP_STR("status"))), &status) &&
+        (status == MCP_TASK_WORKING || status == MCP_TASK_INPUT_REQUIRED)) {
+        start_task_listen(rq);
+    }
     apply_task(rq, doc, result, false);
 }
 
@@ -2262,7 +2441,11 @@ static void handle_notification(mcp_client *c, uint64_t exchange, const mcp__rpc
             }
         }
     }
-    if (rq != NULL && rq->o.on_notification != NULL) {
+    if (rq != NULL && rq->kind == MCP__RQ_TASK_LISTEN) {
+        rq_enter(rq);
+        task_listen_note(rq, m);
+        (void)rq_leave(rq);
+    } else if (rq != NULL && rq->o.on_notification != NULL) {
         rq_enter(rq);
         rq->o.on_notification(c, rq, m->method, m->params, rq->o.user);
         (void)rq_leave(rq);

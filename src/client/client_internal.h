@@ -73,10 +73,11 @@ typedef enum mcp__era {
 
 typedef enum mcp__rq_kind {
     MCP__RQ_USER,
-    MCP__RQ_PROBE,   /* the engine's own server/discover probe */
-    MCP__RQ_INIT,    /* the engine's initialize */
-    MCP__RQ_REFRESH, /* the engine's tools/list for a tools/call after HeaderMismatch */
-    MCP__RQ_TASK_OP  /* the engine's tasks/get, tasks/update or tasks/cancel */
+    MCP__RQ_PROBE,      /* the engine's own server/discover probe */
+    MCP__RQ_INIT,       /* the engine's initialize */
+    MCP__RQ_REFRESH,    /* the engine's tools/list for a tools/call after HeaderMismatch */
+    MCP__RQ_TASK_OP,    /* the engine's tasks/get, tasks/update or tasks/cancel */
+    MCP__RQ_TASK_LISTEN /* the engine's subscriptions/listen for a task it follows */
 } mcp__rq_kind;
 
 struct mcp_client_request {
@@ -106,7 +107,7 @@ struct mcp_client_request {
     unsigned refresh_pages;
     /* The engine's request this one waits for: a tools/list page or a tasks/ request. */
     mcp_client_request *sub;
-    mcp_client_request *owner; /* the sub-request: the request waiting for it, or NULL */
+    mcp_client_request *owner; /* the sub-request or listen: the request it serves, or NULL */
     uint64_t deadline;         /* 0: none */
     /* Multi round-trip state. */
     char *input_responses; /* JSON object text, or NULL */
@@ -128,7 +129,9 @@ struct mcp_client_request {
     uint32_t poll_ms;   /* the server's suggested polling interval */
     char *task_message; /* statusMessage, or NULL */
     size_t task_message_len;
-    uint64_t poll_at; /* the next tasks/get; 0: none scheduled */
+    uint64_t poll_at;           /* the next tasks/get; 0: none scheduled */
+    mcp_client_request *listen; /* the engine's subscriptions/listen for the task, or NULL */
+    bool task_notified;         /* the server agreed to notify: polls are only a fallback */
     /* Outcome. */
     mcp_status status;
     mcp_json_doc *doc;

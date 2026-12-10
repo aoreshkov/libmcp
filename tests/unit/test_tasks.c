@@ -137,8 +137,7 @@ static void report(void *ctx, const char *where, const char *message)
     (void)fprintf(stderr, "  schema: %s: %s\n", where, message);
 }
 
-/* True if the last message is a JSON-RPC result whose `result` validates as def. */
-static bool result_is(const capture *c, const char *def)
+static bool load_schema(void)
 {
     if (g_schema == NULL) {
         char err[256];
@@ -146,8 +145,22 @@ static bool result_is(const capture *c, const char *def)
                                           sizeof err);
         if (g_schema == NULL) {
             (void)fprintf(stderr, "  schema: %s\n", err);
-            return false;
         }
+    }
+    return g_schema != NULL;
+}
+
+/* True if the whole message validates as def. */
+static bool message_is(const char *msg, const char *def)
+{
+    return load_schema() && schema_check_text(g_schema, def, msg, strlen(msg), report, NULL);
+}
+
+/* True if the last message is a JSON-RPC result whose `result` validates as def. */
+static bool result_is(const capture *c, const char *def)
+{
+    if (!load_schema()) {
+        return false;
     }
     /* The engine writes {"jsonrpc":..,"id":..,"result":{...}}: the result is the last member. */
     const char *msg = cap_last(c);
@@ -649,6 +662,176 @@ UTEST(tasks, cancellation)
     mcp_server_destroy(srv);
 }
 
+/* Opens subscriptions/listen for `ids` (a JSON array) as `principal`. */
+static mcp_status listen_tasks(mcp_server *srv, capture *c, const char *ids, const char *principal)
+{
+    char req[1024];
+    (void)snprintf(req, sizeof req,
+                   "{\"jsonrpc\":\"2.0\",\"id\":\"L\",\"method\":\"subscriptions/listen\","
+                   "\"params\":{" META_TASKS ",\"notifications\":{\"taskIds\":%s}}}",
+                   ids);
+    return dispatch_full(srv, NULL, c, req, principal, NULL, 0);
+}
+
+/* True if message i of c is notifications/tasks for task `id` with `status`. */
+static bool task_note(const capture *c, size_t i, const char *id, const char *status)
+{
+    if (i >= c->count) {
+        return false;
+    }
+    const char *m = c->msgs[i];
+    char want[96];
+    (void)snprintf(want, sizeof want, "\"taskId\":\"%s\"", id);
+    char st[64];
+    (void)snprintf(st, sizeof st, "\"status\":\"%s\"", status);
+    return strstr(m, "\"method\":\"notifications/tasks\"") != NULL && strstr(m, want) != NULL &&
+           strstr(m, st) != NULL &&
+           strstr(m, "\"io.modelcontextprotocol/subscriptionId\":\"L\"") != NULL &&
+           message_is(m, "TaskStatusNotification");
+}
+
+UTEST(tasks, status_notifications)
+{
+    mcp_server *srv = task_server(NULL);
+    ASSERT_TRUE(srv != NULL);
+    ctl pend = {M_PEND, NULL, MCP_OK, 0, {0}};
+    ctl two = {M_ASK_TWO, NULL, MCP_OK, 0, {0}};
+    ASSERT_EQ(MCP_OK, add(srv, "pend", MCP_TASK_OPTIONAL, h_ctl, &pend));
+    ASSERT_EQ(MCP_OK, add(srv, "two", MCP_TASK_OPTIONAL, h_ctl, &two));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    capture c = {0};
+    capture l = {0};
+    capture other = {0};
+    char id1[33];
+    char id2[33];
+    char ids[160];
+
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, CALL_TASKS("pend")));
+    ASSERT_TRUE(last_task_id(&c, id1));
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, CALL_TASKS("two")));
+    ASSERT_TRUE(last_task_id(&c, id2));
+    cap_reset(&c);
+
+    /* Only known tasks of the caller are acknowledged, once each; their
+       current states follow the acknowledgement. */
+    (void)snprintf(ids, sizeof ids, "[\"%s\",\"%s\",\"nope\",\"%s\"]", id1, id2, id1);
+    ASSERT_EQ(MCP_PENDING, listen_tasks(srv, &l, ids, NULL));
+    ASSERT_EQ(3u, l.count);
+    EXPECT_EQ(0u, l.done);
+    char ack[160];
+    (void)snprintf(ack, sizeof ack, "\"notifications\":{\"taskIds\":[\"%s\",\"%s\"]}", id1, id2);
+    EXPECT_TRUE(strstr(l.msgs[0], "notifications/subscriptions/acknowledged") != NULL);
+    EXPECT_TRUE(strstr(l.msgs[0], ack) != NULL);
+    EXPECT_TRUE(task_note(&l, 1, id1, "working"));
+    EXPECT_TRUE(task_note(&l, 2, id2, "input_required"));
+    EXPECT_TRUE(strstr(l.msgs[2], "\"inputRequests\":{\"a\":") != NULL);
+    cap_reset(&l);
+
+    /* Another principal's subscription gets nothing. */
+    ASSERT_EQ(MCP_PENDING, listen_tasks(srv, &other, ids, "mallory"));
+    ASSERT_EQ(1u, other.count);
+    EXPECT_TRUE(strstr(other.msgs[0], "\"notifications\":{\"taskIds\":[]}") != NULL);
+    cap_reset(&other);
+
+    /* A poll is not a change; a new status message is. */
+    ASSERT_EQ(MCP_OK, task_req(srv, &c, "tasks/get", id1, NULL, NULL, false));
+    cap_reset(&c);
+    EXPECT_EQ(0u, l.count);
+    ASSERT_EQ(MCP_OK, mcp_call_set_task_message(pend.call, MCP_STR("halfway")));
+    ASSERT_EQ(MCP_OK, mcp_call_set_task_message(pend.call, MCP_STR("halfway")));
+    ASSERT_EQ(1u, l.count);
+    EXPECT_TRUE(task_note(&l, 0, id1, "working"));
+    EXPECT_TRUE(strstr(l.msgs[0], "\"statusMessage\":\"halfway\"") != NULL);
+    cap_reset(&l);
+
+    /* Completion carries the result. */
+    ASSERT_EQ(MCP_OK, mcp_call_add_text(pend.call, MCP_STR("done")));
+    mcp_call_complete(pend.call, MCP_OK);
+    ASSERT_EQ(1u, l.count);
+    EXPECT_TRUE(task_note(&l, 0, id1, "completed"));
+    EXPECT_TRUE(strstr(l.msgs[0],
+                       "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]") != NULL);
+    cap_reset(&l);
+
+    /* A partial update changes no status; the last answer resumes the task,
+       which then completes. */
+    ASSERT_EQ(MCP_OK, task_req(srv, &c, "tasks/update", id2, ",\"inputResponses\":{\"a\":{}}", NULL,
+                               false));
+    cap_reset(&c);
+    EXPECT_EQ(0u, l.count);
+    ASSERT_EQ(MCP_OK, task_req(srv, &c, "tasks/update", id2, ",\"inputResponses\":{\"b\":{}}", NULL,
+                               false));
+    cap_reset(&c);
+    ASSERT_EQ(2u, l.count);
+    EXPECT_TRUE(task_note(&l, 0, id2, "working"));
+    EXPECT_TRUE(task_note(&l, 1, id2, "completed"));
+    cap_reset(&l);
+    EXPECT_EQ(0u, other.count);
+
+    /* tasks/cancel and server-wide cancellation. */
+    pend.call = NULL;
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, CALL_TASKS("pend")));
+    ASSERT_TRUE(last_task_id(&c, id1));
+    cap_reset(&c);
+    mcp_call *first = pend.call;
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, CALL_TASKS("two")));
+    ASSERT_TRUE(last_task_id(&c, id2));
+    cap_reset(&c);
+    capture l2 = {0};
+    (void)snprintf(ids, sizeof ids, "[\"%s\",\"%s\"]", id1, id2);
+    ASSERT_EQ(MCP_PENDING, listen_tasks(srv, &l2, ids, NULL));
+    ASSERT_EQ(3u, l2.count);
+    cap_reset(&l2);
+    ASSERT_EQ(MCP_OK, task_req(srv, &c, "tasks/cancel", id1, NULL, NULL, false));
+    cap_reset(&c);
+    ASSERT_EQ(1u, l2.count);
+    EXPECT_TRUE(task_note(&l2, 0, id1, "cancelled"));
+    cap_reset(&l2);
+    mcp_call_complete(first, MCP_ERR_CANCELLED); /* settles nothing more */
+    EXPECT_EQ(0u, l2.count);
+    mcp_server_cancel_tasks(srv);
+    ASSERT_EQ(1u, l2.count);
+    EXPECT_TRUE(task_note(&l2, 0, id2, "cancelled"));
+    cap_reset(&l2);
+    EXPECT_EQ(0u, l.count);
+
+    /* A filter that is not an array of strings is invalid. */
+    ASSERT_EQ(MCP_OK, listen_tasks(srv, &c, "\"x\"", NULL));
+    EXPECT_TRUE(has(&c, "\"code\":-32602"));
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK, listen_tasks(srv, &c, "[1]", NULL));
+    EXPECT_TRUE(has(&c, "\"code\":-32602"));
+    cap_reset(&c);
+
+    mcp_server_end_subscriptions(srv);
+    EXPECT_EQ(1u, l.done);
+    EXPECT_EQ(1u, l2.done);
+    cap_reset(&l);
+    cap_reset(&l2);
+    cap_reset(&other);
+    mcp_server_destroy(srv);
+}
+
+UTEST(tasks, notifications_need_tasks_enabled)
+{
+    /* Without the extension enabled, taskIds is an unknown filter member. */
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.info.name = MCP_STR("t");
+    o.info.version = MCP_STR("1");
+    o.list_changed = MCP_LIST_TOOLS;
+    mcp_server *srv = NULL;
+    ASSERT_EQ(MCP_OK, mcp_server_create(&o, &srv));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    capture l = {0};
+    ASSERT_EQ(MCP_PENDING, listen_tasks(srv, &l, "[\"x\"]", NULL));
+    ASSERT_EQ(1u, l.count);
+    EXPECT_TRUE(strstr(l.msgs[0], "\"notifications\":{}") != NULL);
+    mcp_server_end_subscriptions(srv);
+    cap_reset(&l);
+    mcp_server_destroy(srv);
+}
+
 UTEST(tasks, ttl_limits_and_connections)
 {
     g_now = 1785240000000ull;
@@ -807,12 +990,26 @@ static void c_on_task(mcp_client_request *rq, mcp_str id, mcp_task_status status
     (void)snprintf(l->id, sizeof l->id, "%.*s", (int)id.len, id.ptr != NULL ? id.ptr : "");
 }
 
+/* Set: the transport refuses subscriptions/listen, so tasks are only polled. */
+static bool g_refuse_listen;
+static mcp_status (*g_inner_send)(void *ctx, const mcp_client_message *msg);
+
+static mcp_status filter_send(void *ctx, const mcp_client_message *msg)
+{
+    if (g_refuse_listen && mcp_str_eq(msg->method, MCP_STR("subscriptions/listen"))) {
+        return MCP_ERR_IO;
+    }
+    return g_inner_send(ctx, msg);
+}
+
 static mcp_client *task_client(mcp_server *srv, bool tasks, bool http, const char *extra)
 {
     mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
     if (mcp_memory_transport_create(srv, http, &tr) != MCP_OK) {
         return NULL;
     }
+    g_inner_send = tr.send;
+    tr.send = filter_send;
     mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
     o.info.name = MCP_STR("c");
     o.info.version = MCP_STR("1");
@@ -903,7 +1100,9 @@ UTEST(client_tasks, follows_a_task_to_its_result)
     ASSERT_EQ(MCP_OK, add(srv, "toolerr", MCP_TASK_OPTIONAL, h_ctl, &toolerr));
     ASSERT_EQ(MCP_OK, add(srv, "fail", MCP_TASK_OPTIONAL, h_ctl, &fail));
     ASSERT_EQ(MCP_OK, mcp_server_start(srv));
-    /* Over HTTP: tasks/get carries the task id in Mcp-Name, which the server checks. */
+    /* Over HTTP: tasks/get carries the task id in Mcp-Name, which the server checks.
+       Without notifications, the polls follow the suggested interval. */
+    g_refuse_listen = true;
     mcp_client *c = task_client(srv, true, true, NULL);
     ASSERT_TRUE(c != NULL);
 
@@ -966,6 +1165,7 @@ UTEST(client_tasks, follows_a_task_to_its_result)
     EXPECT_TEXT(rq, "task");
     mcp_client_request_free(rq);
     mcp_client_destroy(c);
+    g_refuse_listen = false;
 
     /* Without the option the extension is not declared: the tool runs as a request. */
     c = task_client(srv, false, false, NULL);
@@ -987,6 +1187,109 @@ UTEST(client_tasks, follows_a_task_to_its_result)
     mcp_client_request_free(rq);
     mcp_client_destroy(c);
     mcp_server_destroy(srv);
+}
+
+UTEST(client_tasks, follows_notifications)
+{
+    for (int http = 0; http < 2; http++) {
+        g_now = 1785240000000ull;
+        mcp_task_options to = MCP_TASK_OPTIONS_INIT;
+        to.poll_interval_ms = 50;
+        mcp_server *srv = task_server(&to);
+        ASSERT_TRUE(srv != NULL);
+        ctl pend = {M_PEND, NULL, MCP_OK, 0, {0}};
+        ctl two = {M_ASK_TWO, NULL, MCP_OK, 0, {0}};
+        ASSERT_EQ(MCP_OK, add(srv, "pend", MCP_TASK_OPTIONAL, h_ctl, &pend));
+        ASSERT_EQ(MCP_OK, add(srv, "two", MCP_TASK_OPTIONAL, h_ctl, &two));
+        ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+        mcp_client *c = task_client(srv, true, http != 0, NULL);
+        ASSERT_TRUE(c != NULL);
+
+        /* The client subscribes to the task; the server agrees. */
+        task_log log = {0};
+        mcp_client_request *rq = call(c, "pend", &log, 0);
+        ASSERT_TRUE(rq != NULL);
+        pump(c);
+        EXPECT_EQ(1u, mcp_server_subscription_count(srv));
+        EXPECT_EQ(1, log.calls);
+
+        /* A new status message arrives without waiting for a poll. */
+        ASSERT_EQ(MCP_OK, mcp_call_set_task_message(pend.call, MCP_STR("halfway")));
+        pump(c);
+        EXPECT_EQ(2, log.calls);
+        EXPECT_STREQ("halfway", log.message);
+        /* Nothing changed, so nothing is reported. */
+        g_now += 50;
+        pump(c);
+        EXPECT_EQ(2, log.calls);
+        /* The server ends the subscription: polls at the suggested interval again. */
+        mcp_server_end_subscriptions(srv);
+        pump(c);
+        ASSERT_EQ(MCP_OK, mcp_call_set_task_message(pend.call, MCP_STR("later")));
+        pump(c);
+        EXPECT_EQ(2, log.calls);
+        g_now += 50;
+        pump(c);
+        EXPECT_EQ(3, log.calls);
+        EXPECT_STREQ("later", log.message);
+
+        /* Completion: found by the next poll. */
+        ASSERT_EQ(MCP_OK, mcp_call_add_text(pend.call, MCP_STR("done")));
+        mcp_call_complete(pend.call, MCP_OK);
+        g_now += 50;
+        pump(c);
+        ASSERT_TRUE(mcp_client_request_done(rq));
+        EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+        EXPECT_TEXT(rq, "done");
+        EXPECT_EQ(MCP_TASK_COMPLETED, log.last);
+        mcp_client_request_free(rq);
+        pump(c);
+        EXPECT_EQ(0u, mcp_server_subscription_count(srv));
+
+        /* A notified completion arrives at once, and the subscription ends
+           with the request. */
+        pend.call = NULL;
+        rq = call(c, "pend", NULL, 0);
+        ASSERT_TRUE(rq != NULL);
+        pump(c);
+        EXPECT_EQ(1u, mcp_server_subscription_count(srv));
+        ASSERT_EQ(MCP_OK, mcp_call_add_text(pend.call, MCP_STR("quick")));
+        mcp_call_complete(pend.call, MCP_OK);
+        pump(c);
+        ASSERT_TRUE(mcp_client_request_done(rq));
+        EXPECT_TEXT(rq, "quick");
+        mcp_client_request_free(rq);
+        pump(c);
+        EXPECT_EQ(0u, mcp_server_subscription_count(srv));
+
+        /* Input requests are answered once each, though both a notification
+           and a poll show them. */
+        g_elicits = 0;
+        rq = call(c, "two", NULL, 0);
+        ASSERT_TRUE(rq != NULL);
+        pump(c);
+        ASSERT_TRUE(mcp_client_request_done(rq));
+        EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+        EXPECT_TEXT(rq, "A+B");
+        EXPECT_EQ(2, g_elicits);
+        mcp_client_request_free(rq);
+        pump(c);
+        EXPECT_EQ(0u, mcp_server_subscription_count(srv));
+
+        /* Freeing an unfinished request ends its subscription too. */
+        pend.call = NULL;
+        rq = call(c, "pend", NULL, 0);
+        ASSERT_TRUE(rq != NULL);
+        pump(c);
+        EXPECT_EQ(1u, mcp_server_subscription_count(srv));
+        mcp_client_request_free(rq);
+        pump(c);
+        EXPECT_EQ(0u, mcp_server_subscription_count(srv));
+        EXPECT_TRUE(mcp_call_is_cancelled(pend.call)); /* tasks/cancel */
+        mcp_call_complete(pend.call, MCP_ERR_CANCELLED);
+        mcp_client_destroy(c);
+        mcp_server_destroy(srv);
+    }
 }
 
 UTEST(client_tasks, answers_input_requests_with_tasks_update)
@@ -1152,7 +1455,7 @@ UTEST(client_tasks, giving_up_cancels_the_task)
     rq = call(c2, "pend", NULL, 0);
     ASSERT_TRUE(rq != NULL);
     mcp_call *running = pend.call;
-    g_now += 50;
+    g_now += 30000; /* notified: polled only as a fallback, which finds it gone */
     pump(c2);
     EXPECT_EQ(MCP_ERR_RPC, mcp_client_request_status(rq));
     EXPECT_EQ(-32602, mcp_client_request_error_code(rq));
