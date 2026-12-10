@@ -699,7 +699,7 @@ UTEST(client, notifications_progress_and_subscriptions)
     EXPECT_EQ(4.0, g_progress[1]);
     mcp_client_request_free(rq);
 
-    mcp_listen_filter f = {0};
+    mcp_listen_filter f = MCP_LISTEN_FILTER_INIT;
     f.tools_list_changed = true;
     static const mcp_str uris[] = {MCP_STR_INIT("file:///x")};
     f.resource_uris = uris;
@@ -1422,7 +1422,7 @@ static void e2e_run(int *utest_result, bool http)
     mcp_client_request_free(rq);
     /* A subscription: acknowledgement, a notification, then cancellation. */
     g_note[0] = '\0';
-    mcp_listen_filter f = {0};
+    mcp_listen_filter f = MCP_LISTEN_FILTER_INIT;
     f.tools_list_changed = true;
     o.on_progress = NULL;
     o.on_notification = on_note;

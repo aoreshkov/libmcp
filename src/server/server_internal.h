@@ -140,6 +140,7 @@ struct mcp_server {
     mcp__spinlock subs_lock; /* guards the subscription list */
     mcp__sub *subs;
     size_t sub_count;
+    mcp__atomic task_subs;       /* listed subscriptions that follow tasks */
     mcp__spinlock sessions_lock; /* guards the active session list */
     mcp_session *sessions;
     mcp__atomic started;
@@ -161,6 +162,12 @@ struct mcp_conn {
     mcp__sub *subs; /* open subscriptions, guarded by lock */
 };
 
+/* A task a subscription follows. */
+typedef struct mcp__sub_task {
+    char id[33];
+    uint64_t version; /* of the last state sent; guarded by the subscription's lock */
+} mcp__sub_task;
+
 /* An open subscriptions/listen exchange. */
 struct mcp__sub {
     mcp_server *srv;
@@ -171,6 +178,8 @@ struct mcp__sub {
     mcp_arena *arena; /* uris */
     mcp_str *uris;    /* honored resourceSubscriptions */
     size_t uri_count;
+    mcp__sub_task *tasks; /* honored taskIds, in arena */
+    size_t task_count;
     unsigned lists;     /* honored ::mcp_list bits */
     mcp__spinlock lock; /* held while sending; guards ended */
     mcp__atomic refs;   /* 1 while open, +1 per notifier holding it */
@@ -337,6 +346,8 @@ MCP__HIDDEN mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_
 /* Ends subscriptions detached from a connection (a NULL-terminated cnext chain),
    with their final response if graceful. */
 MCP__HIDDEN void mcp__sub_end_chain(mcp__sub *chain, bool graceful);
+/* Sends a task's new state (notifications/tasks) to the subscriptions following it. */
+MCP__HIDDEN void mcp__subs_task_changed(mcp_server *srv, mcp_str task_id);
 
 /* session.c: legacy sessions */
 MCP__HIDDEN mcp_status mcp__session_activate(mcp_session *s, mcp_str version, const mcp_json *caps,
@@ -390,6 +401,12 @@ MCP__HIDDEN void mcp__task_resume(mcp_call *call);
 /* A task's call settled with the handler's status; takes over the handler's reference. */
 MCP__HIDDEN void mcp__task_settle(mcp_call *call, mcp_status status);
 MCP__HIDDEN void mcp__task_unref(mcp__task *t);
+/* Whether the task exists, has not expired and belongs to @p principal. */
+MCP__HIDDEN bool mcp__task_owned(mcp_server *srv, mcp_str id, mcp_str principal);
+/* Renders the task's DetailedTask into a new object of @p b, with its version.
+   MCP_ERR_NOT_FOUND: it is gone. */
+MCP__HIDDEN mcp_status mcp__task_render(mcp_server *srv, mcp_str id, mcp_json_builder *b,
+                                        mcp_json_mut **out, uint64_t *version);
 /* Drops every task (server destruction). */
 MCP__HIDDEN void mcp__tasks_destroy(mcp_server *srv);
 

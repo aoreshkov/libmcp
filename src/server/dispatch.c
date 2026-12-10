@@ -343,7 +343,7 @@ static bool method_available(const mcp_server *srv, const mcp__catalog *cat, mcp
     case MCP__M_DISCOVER:
         return true;
     case MCP__M_SUBSCRIPTIONS_LISTEN:
-        return srv->opts.list_changed != 0 || srv->opts.resource_updates;
+        return srv->opts.list_changed != 0 || srv->opts.resource_updates || srv->tasks_enabled;
     case MCP__M_TOOLS_LIST:
     case MCP__M_TOOLS_CALL:
         return mcp__catalog_has_tools(srv, cat);
