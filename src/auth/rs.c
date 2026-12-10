@@ -309,7 +309,7 @@ mcp_status mcp__auth_rs_create(const mcp_allocator *alloc, const mcp_auth_resour
     rs->alloc = alloc;
     rs->verify = o.verify;
     rs->op_scopes = o.operation_scopes;
-    rs->ctx = o.ctx;
+    rs->ctx = o.user;
     mcp_str *servers = NULL;
     mcp_str *supported = NULL;
     mcp_status st = mcp_arena_create(alloc, 0, 0, &rs->arena);

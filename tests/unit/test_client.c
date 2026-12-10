@@ -1320,6 +1320,140 @@ static mcp_client *e2e_client(mcp_server *srv, bool http, const mcp_allocator *a
     return mcp_client_create(&o, &tr, &c) == MCP_OK ? c : NULL;
 }
 
+static char g_complete_seen[160];
+
+/* Answers completion/complete with what it was asked, so the test sees the params arrive. */
+static mcp_status h_complete(mcp_call *call, void *user)
+{
+    (void)user;
+    mcp_str name;
+    mcp_str value;
+    mcp_call_completion_argument(call, &name, &value);
+    mcp_str region;
+    if (mcp_json_get_string(mcp_json_obj_get(mcp_call_arguments(call), MCP_STR("region")),
+                            &region) != MCP_OK) {
+        region = MCP_STR("");
+    }
+    mcp_str desc;
+    if (mcp_json_get_string(mcp_json_obj_get(mcp_call_client_info(call), MCP_STR("description")),
+                            &desc) != MCP_OK) {
+        desc = MCP_STR("");
+    }
+    snprintf(g_complete_seen, sizeof g_complete_seen, "%s|%.*s|%.*s=%.*s|%.*s|%.*s",
+             mcp_call_completion_is_prompt(call) ? "prompt" : "resource",
+             (int)mcp_call_name(call).len, mcp_call_name(call).ptr, (int)name.len, name.ptr,
+             (int)value.len, value.ptr, (int)region.len, region.ptr, (int)desc.len, desc.ptr);
+    mcp_status st = mcp_call_add_completion(call, MCP_STR("paris"));
+    return st == MCP_OK ? mcp_call_set_completion_total(call, 1, false) : st;
+}
+
+/* Description and icons of both implementations travel; completion/complete has a starter. */
+UTEST(client, completion_and_implementation_details)
+{
+    mcp_server_options so = MCP_SERVER_OPTIONS_INIT;
+    so.info.name = MCP_STR("srv");
+    so.info.version = MCP_STR("1");
+    so.info.description = MCP_STR("A test server");
+    so.info.icons = MCP_STR("[{\"src\":\"https://example.com/s.png\",\"sizes\":[\"48x48\"]}]");
+    mcp_server *srv = NULL;
+    ASSERT_EQ(MCP_OK, mcp_server_create(&so, &srv));
+    ASSERT_EQ(MCP_OK, mcp_server_set_completion(srv, h_complete, NULL));
+    mcp_prompt_def pd = MCP_PROMPT_DEF_INIT;
+    pd.name = MCP_STR("weather");
+    pd.fn = h_complete;
+    ASSERT_EQ(MCP_OK, mcp_server_add_prompt(srv, &pd));
+    mcp_resource_template_def td = MCP_RESOURCE_TEMPLATE_DEF_INIT;
+    td.uri_template = MCP_STR("file:///{path}");
+    td.name = MCP_STR("files");
+    td.fn = h_complete;
+    ASSERT_EQ(MCP_OK, mcp_server_add_resource_template(srv, &td));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    /* Icons are checked like those of tools: an array of objects with a `src`. */
+    mcp_server *bad = NULL;
+    so.info.icons = MCP_STR("[{\"sizes\":[]}]");
+    EXPECT_NE(MCP_OK, mcp_server_create(&so, &bad));
+    so.info.icons = MCP_STR("{}");
+    EXPECT_NE(MCP_OK, mcp_server_create(&so, &bad));
+    EXPECT_TRUE(bad == NULL);
+
+    for (int http = 0; http < 2; http++) {
+        mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+        ASSERT_EQ(MCP_OK, mcp_memory_transport_create(srv, http != 0, &tr));
+        mcp_client_options co = MCP_CLIENT_OPTIONS_INIT;
+        co.info.name = MCP_STR("e2e");
+        co.info.version = MCP_STR("1");
+        co.info.description = MCP_STR("A test client");
+        co.info.icons = MCP_STR("[{\"src\":\"data:image/png;base64,AA==\"}]");
+        mcp_client *c = NULL;
+        ASSERT_EQ(MCP_OK, mcp_client_create(&co, &tr, &c));
+
+        mcp_client_request *rq = NULL;
+        ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &rq));
+        EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+        mcp_client_request_free(rq);
+        const mcp_json *info = mcp_client_server_info(c);
+        mcp_str t = MCP_STR("");
+        EXPECT_EQ(MCP_OK, mcp_json_get_string(mcp_json_obj_get(info, MCP_STR("description")), &t));
+        EXPECT_TRUE(mcp_str_eq(t, MCP_STR("A test server")));
+        const mcp_json *icon = mcp_json_arr_get(mcp_json_obj_get(info, MCP_STR("icons")), 0);
+        EXPECT_EQ(MCP_OK, mcp_json_get_string(mcp_json_obj_get(icon, MCP_STR("src")), &t));
+        EXPECT_TRUE(mcp_str_eq(t, MCP_STR("https://example.com/s.png")));
+
+        g_complete_seen[0] = '\0';
+        ASSERT_EQ(MCP_OK,
+                  mcp_client_complete(c, true, MCP_STR("weather"), MCP_STR("city"), MCP_STR("pa"),
+                                      MCP_STR("{\"region\":\"eu\"}"), NULL, &rq));
+        EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+        EXPECT_STREQ("prompt|weather|city=pa|eu|A test client", g_complete_seen);
+        const mcp_json *cmp =
+            mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("completion"));
+        EXPECT_EQ(MCP_OK, mcp_json_get_string(
+                              mcp_json_arr_get(mcp_json_obj_get(cmp, MCP_STR("values")), 0), &t));
+        EXPECT_TRUE(mcp_str_eq(t, MCP_STR("paris")));
+        mcp_client_request_free(rq);
+        ASSERT_EQ(MCP_OK, mcp_client_complete(c, false, MCP_STR("file:///{path}"), MCP_STR("path"),
+                                              MCP_STR(""), MCP_STR(""), NULL, &rq));
+        EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+        EXPECT_STREQ("resource|file:///{path}|path=||A test client", g_complete_seen);
+        mcp_client_request_free(rq);
+
+        /* Refused before anything is sent. */
+        rq = (mcp_client_request *)&rq;
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+                  mcp_client_complete(c, true, MCP_STR(""), MCP_STR("city"), MCP_STR(""),
+                                      MCP_STR(""), NULL, &rq));
+        EXPECT_TRUE(rq == NULL);
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+                  mcp_client_complete(c, true, MCP_STR("weather"), MCP_STR(""), MCP_STR(""),
+                                      MCP_STR(""), NULL, &rq));
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+                  mcp_client_complete(c, true, MCP_STR("weather"), MCP_STR("city"), MCP_STR(""),
+                                      MCP_STR("[1]"), NULL, &rq));
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+                  mcp_client_complete(NULL, true, MCP_STR("weather"), MCP_STR("city"), MCP_STR(""),
+                                      MCP_STR(""), NULL, &rq));
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+                  mcp_client_complete(c, true, MCP_STR("weather"), MCP_STR("city"), MCP_STR(""),
+                                      MCP_STR(""), NULL, NULL));
+        mcp_client_destroy(c);
+    }
+
+    /* A client's icons are checked at create. */
+    const char *const bad_icons[] = {"[{\"src\":1}]", "[1]", "{}", "[", "\"x\""};
+    for (size_t i = 0; i < sizeof bad_icons / sizeof bad_icons[0]; i++) {
+        mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+        ASSERT_EQ(MCP_OK, mcp_memory_transport_create(srv, false, &tr));
+        mcp_client_options co = MCP_CLIENT_OPTIONS_INIT;
+        co.info.name = MCP_STR("e2e");
+        co.info.version = MCP_STR("1");
+        co.info.icons = mcp_str_from_cstr(bad_icons[i]);
+        mcp_client *c = NULL;
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_create(&co, &tr, &c));
+        EXPECT_TRUE(c == NULL);
+    }
+    mcp_server_destroy(srv);
+}
+
 static size_t bytes_not(const void *p, size_t n, unsigned char v)
 {
     size_t bad = 0;

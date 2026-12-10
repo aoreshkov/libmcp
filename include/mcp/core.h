@@ -19,6 +19,23 @@
  *   points to another extensible struct (NULL: its defaults) rather than
  *   embedding it, and the library copies it at create.
  * - The `*_INIT` macros work in C11 and in C++11 and later.
+ * - Every callback takes a `void *` the application chose. It comes first,
+ *   unless the callback is about a libmcp object (a call, a request, an
+ *   input request), which then comes first and the pointer last. Structs of
+ *   callbacks that a transport or framework implements (::mcp_sink,
+ *   ::mcp_http_responder, ::mcp_client_transport) call it `ctx`; options
+ *   call it `user`.
+ * - Objects that act (servers, clients, transports, endpoints) are released
+ *   with `*_destroy`; values and results (JSON documents, builders, client
+ *   requests) with `*_free`.
+ * - Strings handed to the operating system or libcurl (paths, URLs, argv,
+ *   OAuth values) are NUL-terminated `const char *`; protocol data is
+ *   ::mcp_str.
+ * - Status queries (mcp_client_request_status(), mcp_json_builder_status())
+ *   and functions whose status is advisory (mcp_server_notify_list_changed(),
+ *   mcp_call_fail()) are not #MCP_NODISCARD.
+ * - Getters take a const handle, except those that lock or sweep internal
+ *   state (the counters of a server or HTTP endpoint).
  */
 #ifndef MCP_CORE_H
 #define MCP_CORE_H

@@ -164,7 +164,7 @@ typedef struct mcp_server_options {
 #  define MCP_SERVER_OPTIONS_INIT                                                                  \
       {(uint32_t)sizeof(mcp_server_options),                                                       \
        NULL,                                                                                       \
-       {{NULL, 0}, {NULL, 0}, {NULL, 0}, {NULL, 0}},                                               \
+       {{NULL, 0}, {NULL, 0}, {NULL, 0}, {NULL, 0}, {NULL, 0}, {NULL, 0}},                         \
        {NULL, 0},                                                                                  \
        NULL,                                                                                       \
        0,                                                                                          \

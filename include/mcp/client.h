@@ -422,6 +422,18 @@ MCP_NODISCARD MCP_API mcp_status mcp_client_get_prompt(mcp_client *client, mcp_s
                                                        const mcp_client_request_options *options,
                                                        mcp_client_request **out);
 
+/**
+ * `completion/complete`: suggested values for the argument @p arg_name, typed
+ * so far as @p arg_value, of a prompt (@p prompt true, @p ref its name) or of
+ * a resource template (@p ref its URI template). @p context_arguments is a
+ * JSON object of the arguments already chosen (`context.arguments`), or empty.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_client_complete(mcp_client *client, bool prompt, mcp_str ref,
+                                                     mcp_str arg_name, mcp_str arg_value,
+                                                     mcp_str context_arguments,
+                                                     const mcp_client_request_options *options,
+                                                     mcp_client_request **out);
+
 /* Legacy era only (2025-11-25 and earlier); a modern server answers -32601. */
 
 /** `ping`. */

@@ -39,8 +39,27 @@ Migration notes for code written against earlier snapshots of `main`:
 - `mcp_listen_filter` starts with `struct_size`, like the other extensible structs: initialize it
   with `MCP_LISTEN_FILTER_INIT` instead of `{0}`. `mcp_client_listen` refuses a `struct_size` of
   0 with `MCP_ERR_INVALID_ARGUMENT`.
+- `mcp_oauth_credentials` and `mcp_oauth_tokens` start with `struct_size`, so they can grow
+  without breaking the ABI. Initialize them with `MCP_OAUTH_CREDENTIALS_INIT` and
+  `MCP_OAUTH_TOKENS_INIT`. `mcp_oauth_client_options.credentials` is now an array of pointers
+  (`const mcp_oauth_credentials *const *`), so that each entry carries its own size:
+  `const mcp_oauth_credentials *list[] = {&k}; o.credentials = list;`. A `struct_size` of 0 is
+  refused with `MCP_ERR_INVALID_ARGUMENT`, and one larger than the library knows with
+  `MCP_ERR_UNSUPPORTED`. The structs passed to `save_tokens` and `save_registration` have
+  `struct_size` set.
+- `mcp_implementation` gains `description` and `icons` (the schema's `Implementation`), which
+  appear in `serverInfo` and `clientInfo`. Icons are validated like those of tools, at create.
+  The struct is embedded in the server and client options, so this moves their later fields:
+  rebuild against the new headers.
+- `mcp_auth_resource_options.ctx` is renamed `user`, the name every other options struct uses
+  for the pointer passed to its callbacks.
 
 ### Added
+
+- `mcp_client_complete`: a typed starter for `completion/complete`, for a prompt or resource
+  template argument with optional `context.arguments`.
+- `MCP_RPC_URL_ELICITATION_REQUIRED` (`-32042`) and `MCP_NOTIFICATION_ELICITATION_COMPLETE`, for
+  URL-mode elicitation on 2025-11-25 sessions.
 
 - Core library (`mcp/core.h`, `mcp/json.h`): status codes, string slices, strict UTF-8 validation,
   injectable allocators, arenas, and a strict RFC 8259 / I-JSON facade over vendored yyjson with

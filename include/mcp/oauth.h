@@ -89,6 +89,7 @@ typedef struct mcp_oauth_client mcp_oauth_client;
  * (::mcp_oauth_client_options.save_registration).
  */
 typedef struct mcp_oauth_credentials {
+    uint32_t struct_size;      /**< sizeof(mcp_oauth_credentials); set by the INIT macro. */
     const char *issuer;        /**< The authorization server's issuer identifier, exactly. */
     const char *client_id;     /**< Required. */
     const char *client_secret; /**< NULL: a public client. */
@@ -100,12 +101,15 @@ typedef struct mcp_oauth_credentials {
     const char *token_endpoint_auth_method;
 } mcp_oauth_credentials;
 
+#define MCP_OAUTH_CREDENTIALS_INIT MCP_STRUCT_INIT(mcp_oauth_credentials)
+
 /**
  * The tokens held for one MCP server: reported by
  * ::mcp_oauth_client_options.save_tokens, given back with
  * mcp_oauth_client_set_tokens().
  */
 typedef struct mcp_oauth_tokens {
+    uint32_t struct_size; /**< sizeof(mcp_oauth_tokens); set by the INIT macro. */
     /** The MCP server's URL, exactly as the transport was given it. Required. */
     const char *server_url;
     const char *resource;      /**< Its protected resource identifier (RFC 8707). */
@@ -116,6 +120,8 @@ typedef struct mcp_oauth_tokens {
     /** When the access token expires, in seconds since the Unix epoch. 0: not known. */
     int64_t expires_at;
 } mcp_oauth_tokens;
+
+#define MCP_OAUTH_TOKENS_INIT MCP_STRUCT_INIT(mcp_oauth_tokens)
 
 /**
  * Shows @p url, the authorization request, to the user (typically by opening
@@ -137,8 +143,11 @@ typedef struct mcp_oauth_client_options {
     const char *redirect_uri;
     mcp_oauth_authorize_fn authorize; /**< Required. */
     void *user;                       /**< Passed to the callbacks. */
-    /** Pre-registered clients, one per issuer. Copied. */
-    const mcp_oauth_credentials *credentials;
+    /**
+     * Pre-registered clients, one per issuer: @ref credential_count pointers,
+     * each to a struct initialized with #MCP_OAUTH_CREDENTIALS_INIT. Copied.
+     */
+    const mcp_oauth_credentials *const *credentials;
     size_t credential_count;
     /**
      * HTTPS URL of this client's Client ID Metadata Document, used as its
