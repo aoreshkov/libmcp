@@ -53,6 +53,50 @@ static inline void mcp__sock_close(mcp__sock s)
 #endif
 }
 
+#if defined(MCP_DECLARE_ACCEPT4)
+/* hidden by _POSIX_C_SOURCE in glibc and the BSDs */
+int accept4(int s, struct sockaddr *addr, socklen_t *len, int flags);
+#endif
+
+/*
+ * socket() and accept() whose result child processes do not inherit. Where
+ * the platform can (SOCK_CLOEXEC, accept4, WSA_FLAG_NO_HANDLE_INHERIT), the
+ * descriptor is never inheritable, so a process spawned on another thread at
+ * that moment cannot take it; elsewhere it is made so at once.
+ */
+static inline mcp__sock mcp__sock_open(int family, int type, int proto)
+{
+#if defined(_WIN32)
+    return WSASocketW(family, type, proto, NULL, 0,
+                      WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+#elif defined(SOCK_CLOEXEC)
+    return socket(family, type | SOCK_CLOEXEC, proto);
+#else
+    mcp__sock s = socket(family, type, proto);
+    if (s != MCP__BAD_SOCK) {
+        (void)fcntl(s, F_SETFD, FD_CLOEXEC);
+    }
+    return s;
+#endif
+}
+
+static inline mcp__sock mcp__sock_accept(mcp__sock l)
+{
+#if defined(MCP_HAVE_ACCEPT4) && defined(SOCK_CLOEXEC)
+    return accept4(l, NULL, NULL, SOCK_CLOEXEC);
+#else
+    mcp__sock s = accept(l, NULL, NULL);
+    if (s != MCP__BAD_SOCK) {
+#  if defined(_WIN32)
+        (void)SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+#  else
+        (void)fcntl(s, F_SETFD, FD_CLOEXEC);
+#  endif
+    }
+    return s;
+#endif
+}
+
 /* Non-blocking, and not inherited by child processes (FD_CLOEXEC on POSIX, no
  * HANDLE_FLAG_INHERIT on Windows) so a child cannot keep a port or peer open. */
 static inline bool mcp__sock_nonblocking(mcp__sock s)
@@ -150,7 +194,7 @@ static inline bool mcp__wake_pair(mcp__sock *r, mcp__sock *w)
 {
 #if defined(_WIN32)
     *r = *w = MCP__BAD_SOCK;
-    mcp__sock l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    mcp__sock l = mcp__sock_open(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (l == MCP__BAD_SOCK) {
         return false;
     }
@@ -162,11 +206,11 @@ static inline bool mcp__wake_pair(mcp__sock *r, mcp__sock *w)
     bool ok = bind(l, (struct sockaddr *)&a, alen) == 0 && listen(l, 1) == 0 &&
               getsockname(l, (struct sockaddr *)&a, &alen) == 0;
     if (ok) {
-        *w = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        *w = mcp__sock_open(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         ok = *w != MCP__BAD_SOCK && connect(*w, (struct sockaddr *)&a, alen) == 0;
     }
     if (ok) {
-        *r = accept(l, NULL, NULL);
+        *r = mcp__sock_accept(l);
         ok = *r != MCP__BAD_SOCK;
     }
     if (ok) {

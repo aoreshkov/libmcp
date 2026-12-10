@@ -59,7 +59,9 @@ against it. The main points:
     verbatim.
   - The metadata `issuer` must match exactly the URL it was fetched for.
   - Only PKCE S256 is used.
-  - The `iss` in the authorization response is checked when the server advertises it.
+  - The `iss` in the authorization response is checked whenever it is sent, and required when the
+    server advertises it. `require_iss` refuses servers that do not.
+  - `redirect_uri` must be `https`, `http` on a loopback host, or a private-use scheme.
   - Step-up re-authorizes only when the union of scopes grows.
   - The transport allows at most 3 authorizations per request. A `401` tries the refresh token once
     before a full flow.
@@ -80,7 +82,7 @@ against it. The main points:
 |---|---|---|
 | Remote client of an MCP server | Sends arbitrary HTTP requests to the endpoint | Reach a tool, resource or prompt without a token the integrator accepts; use a token minted for another resource or an expired one; use another principal's session or `requestState`; inject into response headers |
 | Malicious MCP server, or a network attacker for plain `http` on loopback | Controls the 401/403 challenges, the PRM, and redirects | Get a token issued for another server, or any credential meant for another authorization server; read a token in transit (tokens go only to `https`, or `http` on loopback); steer the client to an authorization server the PRM doesn't name; aim the client at plain-`http` services on the user's machine when the server itself is remote; prompt the user more than once per request, or loop; corrupt memory through metadata or token responses. Accepted: discovery may still send blind requests to `https` URLs the server names, as with other OAuth clients |
-| Malicious authorization server (in a mix-up attack) | Answers discovery, registration and token requests | Obtain a code or token meant for another authorization server; get tokens or secrets into logs |
+| Malicious authorization server (in a mix-up attack) | Answers discovery, registration and token requests | Obtain a code or token meant for another authorization server, when that server supports RFC 9207 or `require_iss` is set (see below); get tokens or secrets into logs |
 | Local process on the user's machine | Can bind ports and connect to `127.0.0.1` | Capture the authorization code; complete or block the redirect wait. Holding connections is a known limit: see below |
 | Web page in the user's browser | Can send cross-site requests to `127.0.0.1` | Complete the wait with a code of its own choosing (login CSRF), or read the redirect |
 
@@ -114,8 +116,14 @@ against it. The main points:
   the default. A flood of connections no longer keeps the browser out (new connections replace
   silent ones), but a local process can still slow the wait down or end it with a forged request
   that fails the `state` or PKCE checks.
-- **No fuzzing yet:** no fuzz target covers the auth code. The unit tests, conformance, sanitizers
-  and allocation-failure sweeps do.
+- **Mix-up without RFC 9207:** when the authorization server neither sends `iss` nor advertises
+  it, nothing ties the code to the server that issued it, so a malicious authorization server
+  the client was sent to can relay a code the user obtained from another. A per-issuer redirect
+  URI would not help a native client, whose loopback redirect URI anyone can register.
+  `require_iss` refuses such servers; it is off by default because many do not support RFC 9207.
+- **Fuzzing:** `fuzz_oauth` covers the `WWW-Authenticate` parser, the PRM `resource` check, the
+  PRM and authorization server metadata, and the resource server's bearer and scope checks. The
+  redirect parser and the token and registration responses are covered by unit tests only.
 
 ## How to build and test
 

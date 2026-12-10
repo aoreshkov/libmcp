@@ -828,7 +828,7 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
             st = MCP_ERR_IO;
         }
         for (struct addrinfo *ai = res; st == MCP_OK && ai != NULL; ai = ai->ai_next) {
-            mcp__sock s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            mcp__sock s = mcp__sock_open(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
             if (s == MCP__BAD_SOCK) {
                 continue;
             }
@@ -910,7 +910,7 @@ void mcp_http_server_destroy(mcp_http_server *hs)
 static void accept_all(mcp_http_server *hs, uint64_t now)
 {
     while (hs->nconns < hs->max_conns) {
-        mcp__sock s = accept(hs->lfd, NULL, NULL);
+        mcp__sock s = mcp__sock_accept(hs->lfd);
         if (s == MCP__BAD_SOCK) {
             if (mcp__sock_would_block()) {
                 return;

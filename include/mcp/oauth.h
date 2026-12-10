@@ -139,6 +139,9 @@ typedef struct mcp_oauth_client_options {
     /**
      * Required: where the authorization server sends the user back. For a
      * native application a loopback URI such as `http://127.0.0.1:8765/callback`.
+     * An `https` URI, `http` to a loopback host, or a private-use scheme
+     * (`com.example.app:/callback`); plain `http` to any other host is
+     * #MCP_ERR_INVALID_ARGUMENT. No fragment.
      */
     const char *redirect_uri;
     mcp_oauth_authorize_fn authorize; /**< Required. */
@@ -194,6 +197,17 @@ typedef struct mcp_oauth_client_options {
      * deprecated feature), with @ref user. NULL: not reported.
      */
     mcp_deprecation_fn on_deprecation;
+    /**
+     * Refuse authorization servers without RFC 9207 support, whose metadata
+     * lacks `authorization_response_iss_parameter_supported`. Without `iss` in
+     * the redirect, nothing tells the client which authorization server issued
+     * the code: a malicious one that it was sent to can pass on a code the user
+     * obtained from another, and receive it with its PKCE verifier (a mix-up
+     * attack). Whatever this setting, `iss` is checked whenever it is sent, and
+     * required whenever the server advertises it. Off by default because many
+     * authorization servers do not support RFC 9207 yet.
+     */
+    bool require_iss;
 } mcp_oauth_client_options;
 
 #define MCP_OAUTH_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_oauth_client_options)

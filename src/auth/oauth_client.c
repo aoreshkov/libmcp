@@ -310,6 +310,16 @@ mcp_status mcp__oauth_challenge(mcp_oauth_client *oc, const char *server_url, in
     return MCP_ERR_UNAUTHORIZED;
 }
 
+mcp_status mcp__oauth_take_metadata(mcp_oauth_client *oc, const char *server_url, mcp_str prm,
+                                    mcp_str as)
+{
+    (void)oc;
+    (void)server_url;
+    (void)prm;
+    (void)as;
+    return MCP_ERR_UNSUPPORTED;
+}
+
 #else
 
 #  include <curl/curl.h>
@@ -325,6 +335,7 @@ mcp_status mcp__oauth_challenge(mcp_oauth_client *oc, const char *server_url, in
 
 #  define OC_MAX_BODY ((size_t)1 << 20) /* a metadata, registration or token response */
 #  define OC_MAX_CALLBACK 8192          /* the redirect URL */
+#  define OC_MAX_LIST 1024              /* entries read from a metadata array */
 #  define OC_DEFAULT_TIMEOUT_MS 30000u
 
 /* ---- A wiping allocator ------------------------------------------------------------ */
@@ -764,6 +775,22 @@ bool mcp__oauth_url_secure(const char *url)
     return url != NULL && url_secure(mcp_str_from_cstr(url), NULL, true);
 }
 
+/*
+ * A redirect URI the code may be sent to: https, http to a loopback host
+ * (RFC 8252 §7.3), or a private-use scheme (§7.1). Plain http to any other
+ * host would carry the code and state in the clear. No fragment.
+ */
+static bool redirect_uri_valid(const char *s)
+{
+    size_t n = strcspn(s, ":#");
+    if (n == 0 || s[n] != ':' || strchr(s, '#') != NULL) {
+        return false;
+    }
+    oc_url u;
+    return !ci_eq((mcp_str){s, n}, MCP_STR("http")) ||
+           (url_parse(mcp_str_from_cstr(s), &u) && mcp__http_host_is_loopback(u.host));
+}
+
 /* A URL on a loopback host, whatever its scheme. */
 static bool url_local(const char *s)
 {
@@ -920,7 +947,11 @@ static bool jtrue(const mcp_json *obj, const char *key)
     return mcp_json_get_bool(mcp_json_obj_get(obj, mcp_str_from_cstr(key)), &v) == MCP_OK && v;
 }
 
-/* An array of scope-like strings, joined by spaces; NULL when absent. */
+/*
+ * An array of scope-like strings, joined by spaces; NULL when absent. Only the
+ * first OC_MAX_LIST entries are read: each is checked against those taken
+ * before it, so an unbounded array would cost quadratic time.
+ */
 static char *jlist(oc *c, const mcp_json *obj, const char *key, bool *ok)
 {
     mcp_json_iter it;
@@ -930,7 +961,12 @@ static char *jlist(oc *c, const mcp_json *obj, const char *key, bool *ok)
     mcp__buf b;
     mcp__buf_init(&b, c->alloc, 0);
     bool good = true;
+    size_t n = 0;
     for (const mcp_json *v; (v = mcp_json_arr_iter_next(&it)) != NULL;) {
+        if (n++ == OC_MAX_LIST) {
+            say(c, "%s: only the first %u entries are used", key, (unsigned)OC_MAX_LIST);
+            break;
+        }
         mcp_str s;
         if (mcp_json_get_string(v, &s) == MCP_OK && s.len != 0 && scopes_valid(s) &&
             memchr(s.ptr, ' ', s.len) == NULL) {
@@ -994,6 +1030,33 @@ static mcp_status take_prm(oc *c, oc_bind *b, const char *url, const mcp_json *r
     b->issuer = iss;
     b->prm_scopes = scopes;
     return MCP_OK;
+}
+
+/* Parses @p json and passes it to @p take, as fetch_json() and discovery do. */
+static mcp_status take_json(oc *c, oc_bind *b, mcp_str json,
+                            mcp_status (*take)(oc *, oc_bind *, const char *, const mcp_json *))
+{
+    mcp_json_doc *d = NULL;
+    mcp_status st = MCP_ERR_UNAUTHORIZED;
+    if (mcp_json_parse(json.ptr, json.len, NULL, c->alloc, &d, NULL) == MCP_OK &&
+        mcp_json_type_of(mcp_json_doc_root(d)) == MCP_JSON_OBJECT) {
+        st = take(c, b, "metadata", mcp_json_doc_root(d));
+    }
+    mcp_json_doc_free(d);
+    return st;
+}
+
+static mcp_status take_as(oc *c, oc_bind *b, const char *url, const mcp_json *root);
+
+mcp_status mcp__oauth_take_metadata(mcp_oauth_client *client, const char *server_url, mcp_str prm,
+                                    mcp_str as)
+{
+    oc_bind *b = bind_for(client, server_url);
+    if (b == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    mcp_status st = take_json(client, b, prm, take_prm);
+    return st == MCP_OK ? take_json(client, b, as, take_as) : st;
 }
 
 /* Protected resource metadata (RFC 9728 §3): the challenge's URL, then the well-known ones. */
@@ -1078,6 +1141,11 @@ static mcp_status take_as(oc *c, oc_bind *b, const char *url, const mcp_json *ro
         say(c, "%s: PKCE S256 is not supported", url);
         return MCP_ERR_UNAUTHORIZED;
     }
+    bool iss_supported = jtrue(root, "authorization_response_iss_parameter_supported");
+    if (c->o.require_iss && !iss_supported) {
+        say(c, "%s: the authorization response's iss (RFC 9207) is not supported", url);
+        return MCP_ERR_UNAUTHORIZED;
+    }
     oc_as as = {0};
     bool ok = true;
     as.issuer = dup_str(c, issuer);
@@ -1086,7 +1154,7 @@ static mcp_status take_as(oc *c, oc_bind *b, const char *url, const mcp_json *ro
     as.register_ep = url_secure(rg, NULL, b->local) ? dup_str(c, rg) : NULL;
     as.scopes = jlist(c, root, "scopes_supported", &ok);
     as.methods = jlist(c, root, "token_endpoint_auth_methods_supported", &ok);
-    as.iss_supported = jtrue(root, "authorization_response_iss_parameter_supported");
+    as.iss_supported = iss_supported;
     as.cimd_supported = jtrue(root, "client_id_metadata_document_supported");
     if (!ok || as.issuer == NULL || as.authorize == NULL || as.token == NULL ||
         (rg.len != 0 && url_secure(rg, NULL, b->local) && as.register_ep == NULL)) {
@@ -1950,7 +2018,7 @@ mcp_status mcp_oauth_client_create(const mcp_oauth_client_options *options, mcp_
         (o.credential_count != 0 && o.credentials == NULL)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
-    if (strchr(o.redirect_uri, '#') != NULL || strchr(o.redirect_uri, ':') == NULL ||
+    if (!redirect_uri_valid(o.redirect_uri) ||
         (o.client_metadata_url != NULL &&
          !url_secure(mcp_str_from_cstr(o.client_metadata_url), NULL, true))) {
         return MCP_ERR_INVALID_ARGUMENT;

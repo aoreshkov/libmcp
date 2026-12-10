@@ -19,7 +19,8 @@ MCP__HIDDEN void mcp__aead_seal(uint8_t *cipher, uint8_t tag[MCP__AEAD_TAG_BYTES
                                 const uint8_t nonce[MCP__AEAD_NONCE_BYTES], const uint8_t *ad,
                                 size_t ad_len, const uint8_t *plain, size_t len);
 
-/* Returns false, and wipes plain, if authentication fails. */
+/* Returns false if authentication fails; plain is then left as it was (nothing
+ * is decrypted). cipher and plain may alias exactly. */
 MCP__HIDDEN bool mcp__aead_open(uint8_t *plain, const uint8_t tag[MCP__AEAD_TAG_BYTES],
                                 const uint8_t key[MCP__AEAD_KEY_BYTES],
                                 const uint8_t nonce[MCP__AEAD_NONCE_BYTES], const uint8_t *ad,

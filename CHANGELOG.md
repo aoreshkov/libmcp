@@ -67,6 +67,16 @@ Migration notes for code written against earlier snapshots of `main`:
   refused with `MCP_ERR_INVALID_ARGUMENT`, and one larger than the library knows with
   `MCP_ERR_UNSUPPORTED`. The structs passed to `save_tokens` and `save_registration` have
   `struct_size` set.
+- `mcp_oauth_client_create()` refuses a `redirect_uri` that is plain `http` to a host other than
+  a loopback address (`MCP_ERR_INVALID_ARGUMENT`): the authorization code would travel in the
+  clear. `https`, loopback `http` and private-use schemes are accepted as before. The client
+  reads at most 1024 entries of a metadata document's `scopes_supported` and
+  `token_endpoint_auth_methods_supported`. The new `mcp_oauth_client_options.require_iss` refuses
+  authorization servers that do not support the RFC 9207 `iss` parameter (off by default).
+- `mcp_auth_grant_set_subject()` keeps the previous subject when it fails, as documented. The
+  OAuth loopback helper wipes received requests when it closes a connection. Listening and
+  accepted sockets (HTTP server, loopback helper) are created close-on-exec where the platform
+  can do so atomically (`SOCK_CLOEXEC`, `accept4`, `WSA_FLAG_NO_HANDLE_INHERIT`).
 - `mcp_implementation` gains `description` and `icons` (the schema's `Implementation`), which
   appear in `serverInfo` and `clientInfo`. Icons are validated like those of tools, at create.
   The struct is embedded in the server and client options, so this moves their later fields:

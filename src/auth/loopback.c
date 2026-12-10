@@ -32,6 +32,7 @@
 #include "mcp/oauth.h"
 
 #include "atomic.h"
+#include "crypto.h"
 #include "http_parser.h"
 #include "internal.h"
 #include "sock.h"
@@ -234,6 +235,7 @@ static void conn_close(lb_conn *c)
 #endif
     mcp__sock_close(c->s);
     c->s = MCP__BAD_SOCK;
+    mcp__wipe(c->buf, c->len); /* the request may carry the authorization code */
     c->len = 0;
 }
 
@@ -377,7 +379,7 @@ static bool accept_pending(mcp_oauth_loopback *lb)
         if (c == NULL && !may_replace) {
             return true;
         }
-        mcp__sock s = accept(lb->lfd, NULL, NULL);
+        mcp__sock s = mcp__sock_accept(lb->lfd);
         if (s == MCP__BAD_SOCK) {
             return mcp__sock_accept_retry();
         }
@@ -436,7 +438,7 @@ static char *dup_cstr(const mcp_allocator *a, const char *s)
 
 static mcp__sock listen_at(uint16_t port, uint16_t *bound)
 {
-    mcp__sock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    mcp__sock s = mcp__sock_open(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == MCP__BAD_SOCK) {
         return MCP__BAD_SOCK;
     }
@@ -534,7 +536,7 @@ void mcp_oauth_loopback_destroy(mcp_oauth_loopback *lb)
         return;
     }
     for (size_t i = 0; i < LB_MAX_CONNS; i++) {
-        mcp__sock_close(lb->conns[i].s);
+        conn_close(&lb->conns[i]);
     }
     mcp__sock_close(lb->lfd);
     mcp__sock_close(lb->wake_r);
