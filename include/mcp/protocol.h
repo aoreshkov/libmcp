@@ -57,6 +57,11 @@ MCP_API int mcp_protocol_version_era(mcp_str version);
 #define MCP_METHOD_LOGGING_SET_LEVEL "logging/setLevel"
 #define MCP_METHOD_RESOURCES_SUBSCRIBE "resources/subscribe"
 #define MCP_METHOD_RESOURCES_UNSUBSCRIBE "resources/unsubscribe"
+
+/* Tasks extension (io.modelcontextprotocol/tasks). */
+#define MCP_METHOD_TASKS_GET "tasks/get"
+#define MCP_METHOD_TASKS_UPDATE "tasks/update"
+#define MCP_METHOD_TASKS_CANCEL "tasks/cancel"
 /* Input requests, carried inside InputRequiredResult.inputRequests. */
 #define MCP_METHOD_ELICITATION_CREATE "elicitation/create"
 #define MCP_METHOD_SAMPLING_CREATE_MESSAGE "sampling/createMessage"
@@ -70,6 +75,7 @@ MCP_API int mcp_protocol_version_era(mcp_str version);
 #define MCP_NOTIFICATION_RESOURCES_LIST_CHANGED "notifications/resources/list_changed"
 #define MCP_NOTIFICATION_RESOURCES_UPDATED "notifications/resources/updated"
 #define MCP_NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED "notifications/subscriptions/acknowledged"
+#define MCP_NOTIFICATION_TASKS "notifications/tasks" /**< Tasks extension. */
 /* Session-based revisions only. */
 #define MCP_NOTIFICATION_INITIALIZED "notifications/initialized"
 #define MCP_NOTIFICATION_ROOTS_LIST_CHANGED "notifications/roots/list_changed"
@@ -88,6 +94,12 @@ MCP_API int mcp_protocol_version_era(mcp_str version);
 
 #define MCP_RESULT_TYPE_COMPLETE "complete"
 #define MCP_RESULT_TYPE_INPUT_REQUIRED "input_required"
+#define MCP_RESULT_TYPE_TASK "task" /**< `CreateTaskResult` (Tasks extension). */
+
+/* ---- Extensions (keys of `capabilities.extensions`) --------------------------- */
+
+/** The Tasks extension: durable task handles for long-running `tools/call` requests. */
+#define MCP_EXTENSION_TASKS "io.modelcontextprotocol/tasks"
 
 /* ---- Log levels (RFC 5424 severities, ascending) ------------------------------ */
 
@@ -127,7 +139,8 @@ typedef enum mcp_client_cap {
     MCP_CLIENT_CAP_ELICITATION_URL = 1u << 1,
     MCP_CLIENT_CAP_SAMPLING = 1u << 2,       /**< Deprecated feature. */
     MCP_CLIENT_CAP_SAMPLING_TOOLS = 1u << 3, /**< Deprecated feature. */
-    MCP_CLIENT_CAP_ROOTS = 1u << 4           /**< Deprecated feature. */
+    MCP_CLIENT_CAP_ROOTS = 1u << 4,          /**< Deprecated feature. */
+    MCP_CLIENT_CAP_TASKS = 1u << 5           /**< `extensions["io.modelcontextprotocol/tasks"]`. */
 } mcp_client_cap;
 
 /** Role of a prompt or sampling message. */

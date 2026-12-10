@@ -58,6 +58,32 @@ typedef struct mcp_state_key {
     uint8_t key[32]; /**< XChaCha20-Poly1305 key. Keep secret; share across replicas. */
 } mcp_state_key;
 
+/**
+ * Settings of the Tasks extension (`io.modelcontextprotocol/tasks`), see
+ * mcp_call_create_task(). Tasks live in the server's memory: a client must
+ * reach the same process to poll a task (over HTTP, route on the `Mcp-Name`
+ * header, which carries the task id).
+ */
+typedef struct mcp_task_options {
+    uint32_t struct_size; /**< sizeof(mcp_task_options); set by the INIT macro. */
+    /**
+     * How long a task stays retrievable after its creation, in milliseconds
+     * (`ttlMs`). It is then forgotten: `tasks/get` answers `-32602`, and a
+     * handler still working on it sees mcp_call_is_cancelled(). 0: one hour.
+     * Negative: no limit (`ttlMs: null`); only mcp_server_cancel_tasks() and
+     * the server's destruction end such tasks.
+     */
+    int64_t ttl_ms;
+    uint32_t poll_interval_ms; /**< Suggested polling interval (`pollIntervalMs`). 0: 1000. */
+    /**
+     * Tasks kept at once, finished or not, across all clients. When full,
+     * mcp_call_create_task() fails with #MCP_ERR_LIMIT_EXCEEDED. 0: 1024.
+     */
+    size_t max_tasks;
+} mcp_task_options;
+
+#define MCP_TASK_OPTIONS_INIT MCP_STRUCT_INIT(mcp_task_options)
+
 typedef struct mcp_server_options {
     uint32_t struct_size;           /**< sizeof(mcp_server_options); set by the INIT macro. */
     const mcp_allocator *allocator; /**< NULL: the C library. Must be thread-safe. */
@@ -110,6 +136,12 @@ typedef struct mcp_server_options {
      */
     bool (*subscribe_check)(void *user, mcp_str uri, mcp_str principal, mcp_str scopes);
     void *subscribe_user; /**< Passed to @ref subscribe_check. */
+    /**
+     * Enables the Tasks extension with these settings, copied by create:
+     * `server/discover` declares it, and `tasks/get`, `tasks/update` and
+     * `tasks/cancel` are served. NULL: no tasks.
+     */
+    const mcp_task_options *tasks;
 } mcp_server_options;
 
 #define MCP_SERVER_OPTIONS_INIT                                                                    \
@@ -136,6 +168,7 @@ typedef struct mcp_server_options {
      NULL,                                                                                         \
      0u,                                                                                           \
      false,                                                                                        \
+     NULL,                                                                                         \
      NULL,                                                                                         \
      NULL}
 
@@ -178,6 +211,17 @@ typedef struct mcp_tool_annotations {
     mcp_hint open_world;
 } mcp_tool_annotations;
 
+/** Whether a tool may run as a task (see mcp_call_create_task()). */
+typedef enum mcp_task_support {
+    MCP_TASK_FORBIDDEN = 0, /**< Never: mcp_call_create_task() is refused. */
+    MCP_TASK_OPTIONAL = 1,  /**< When the request allows it (mcp_call_tasks_available()). */
+    /**
+     * Only as a task: a request whose client did not declare the extension
+     * is refused with `-32021` before the handler runs.
+     */
+    MCP_TASK_REQUIRED = 2
+} mcp_task_support;
+
 /**
  * A tool. JSON-valued fields are JSON text, validated and copied when the
  * tool is added. Names: 1-128 characters of `A-Z a-z 0-9 _ - .`, unique.
@@ -194,6 +238,8 @@ typedef struct mcp_tool_def {
     mcp_str meta;  /**< Optional JSON object, sent as `_meta`. */
     mcp_handler_fn fn;
     void *user;
+    mcp_task_support
+        task_support; /**< Default #MCP_TASK_FORBIDDEN. Needs mcp_server_options.tasks. */
 } mcp_tool_def;
 
 #define MCP_TOOL_DEF_INIT MCP_STRUCT_INIT(mcp_tool_def)
@@ -453,6 +499,38 @@ MCP_API void mcp_server_end_subscriptions(mcp_server *srv);
 MCP_API size_t mcp_server_subscription_count(mcp_server *srv);
 
 /* ------------------------------------------------------------------------- */
+/* Tasks (`io.modelcontextprotocol/tasks`)                                    */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * A tool handler may answer a `tools/call` with a task instead of a result:
+ * mcp_call_create_task() sends a `CreateTaskResult` at once, and the call
+ * then runs on as the task. What the handler finally returns (directly or
+ * through mcp_call_complete(), usually from a worker thread) settles it:
+ *  - #MCP_OK: `completed`, with the result built through the call (a tool
+ *    error, mcp_call_set_tool_error(), is a completed task too);
+ *  - #MCP_INPUT_REQUIRED: `input_required`, with the input requests; the
+ *    client answers them with `tasks/update`, and once all are answered the
+ *    handler runs again with the responses and its state, as in a multi
+ *    round-trip request (mcp_call_round() counts these rounds);
+ *  - an error (mcp_call_fail(), or any other status): `failed`, with the
+ *    JSON-RPC error the request would have been answered with.
+ * The client polls with `tasks/get` and may send `tasks/cancel`, which ends
+ * the task as `cancelled` at once; the handler sees mcp_call_is_cancelled()
+ * and its result is dropped. Progress and log notifications of a task are
+ * not sent. Each task is bound to the principal that created it.
+ */
+
+/**
+ * Cancels every unfinished task (for shutdown): handlers still working see
+ * mcp_call_is_cancelled(), and tasks waiting for input end at once. Wait for
+ * the handlers to complete their calls before mcp_server_destroy().
+ */
+MCP_API void mcp_server_cancel_tasks(mcp_server *srv);
+/** Number of tasks held (any status). */
+MCP_API size_t mcp_server_task_count(mcp_server *srv);
+
+/* ------------------------------------------------------------------------- */
 /* Calls: reading the request                                                */
 /* ------------------------------------------------------------------------- */
 
@@ -613,6 +691,40 @@ MCP_NODISCARD MCP_API mcp_status mcp_call_set_state(mcp_call *call, const void *
 MCP_API bool mcp_call_state(const mcp_call *call, const void **data, size_t *len);
 /** 0 for the first attempt, then 1, 2, ... for each retry that carried sealed state. */
 MCP_API uint32_t mcp_call_round(const mcp_call *call);
+
+/* ------------------------------------------------------------------------- */
+/* Calls: tasks                                                               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * True if this call may become a task: a `tools/call` of a stateless
+ * revision, to a tool that allows tasks, on a server with
+ * mcp_server_options.tasks, from a client that declared the extension in
+ * this request's capabilities.
+ */
+MCP_API bool mcp_call_tasks_available(const mcp_call *call);
+
+/**
+ * Answers the request with a `CreateTaskResult` now and turns the call into
+ * a task (see "Tasks" above). Call it from the handler, or later from any
+ * thread while the handler's #MCP_PENDING call is still open; afterwards the
+ * call is completed exactly as before, and its outcome settles the task.
+ * Errors leave the call an ordinary request: #MCP_ERR_UNSUPPORTED if
+ * mcp_call_tasks_available() is false, #MCP_ERR_LIMIT_EXCEEDED past
+ * mcp_task_options.max_tasks, #MCP_ERR_CANCELLED if the request was
+ * cancelled, #MCP_ERR_INVALID_ARGUMENT if the call is already a task.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_call_create_task(mcp_call *call);
+
+/** The task's id, or empty if the call is not a task. */
+MCP_API mcp_str mcp_call_task_id(const mcp_call *call);
+
+/**
+ * Sets the task's `statusMessage`, a description of its current state that
+ * `tasks/get` returns (empty clears it). Callable from any thread until the
+ * call completes. #MCP_ERR_INVALID_ARGUMENT if the call is not a task.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_call_set_task_message(mcp_call *call, mcp_str message);
 
 /* ------------------------------------------------------------------------- */
 /* Calls: asynchronous completion                                             */

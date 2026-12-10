@@ -102,6 +102,9 @@ static const char keywords_schema[] =
     "\"Any\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]},"
     "\"All\":{\"allOf\":[{\"$ref\":\"#/$defs/Obj\"},{\"properties\":{\"b\":{\"const\":2}}}]},"
     "\"Uri\":{\"type\":\"string\",\"format\":\"uri\"},"
+    "\"Names\":{\"propertyNames\":{\"enum\":[\"a\",\"b\"]}},"
+    "\"NotInt\":{\"not\":{\"type\":\"integer\"}},"
+    "\"Empty\":{\"additionalProperties\":{\"not\":{}}},"
     "\"Never\":false,\"Always\":true,"
     "\"Tree\":{\"type\":\"object\",\"properties\":{\"kids\":{\"type\":\"array\","
     "\"items\":{\"$ref\":\"#/$defs/Tree\"}}}},"
@@ -201,6 +204,20 @@ UTEST(schema_check, any_of_all_of)
     schema_check_free(sc);
 }
 
+UTEST(schema_check, property_names_and_not)
+{
+    schema_check *sc = load(keywords_schema);
+    ASSERT_TRUE(sc != NULL);
+    EXPECT_TRUE(valid(sc, "Names", "{\"a\":1,\"b\":[]}"));
+    EXPECT_TRUE(valid(sc, "Names", "7")); /* applies to objects only */
+    EXPECT_TRUE(fails_with(sc, "Names", "{\"a\":1,\"c\":2}", "[/c] \"c\" is not one of"));
+    EXPECT_TRUE(valid(sc, "NotInt", "\"x\""));
+    EXPECT_TRUE(fails_with(sc, "NotInt", "3", "[] matches a schema it must not match"));
+    EXPECT_TRUE(valid(sc, "Empty", "{}"));
+    EXPECT_TRUE(fails_with(sc, "Empty", "{\"x\":null}", "[/x] matches a schema it must not"));
+    schema_check_free(sc);
+}
+
 UTEST(schema_check, boolean_schemas_and_recursion)
 {
     schema_check *sc = load(keywords_schema);
@@ -252,6 +269,8 @@ UTEST(schema_check, refuses_unsupported_schemas)
     EXPECT_TRUE(refused("{\"$defs\":{\"X\":{\"$ref\":\"#/definitions/X\"}}}", "reference"));
     EXPECT_TRUE(refused("{\"$defs\":{\"X\":{\"$ref\":\"#/$defs/Missing\"}}}", "reference"));
     EXPECT_TRUE(refused("{\"$defs\":{\"X\":{\"$ref\":\"#/$defs/X/properties\"}}}", "reference"));
+    EXPECT_TRUE(refused("{\"$defs\":{\"X\":{\"$id\":\"x\"}}}", "unsupported keyword \"$id\""));
+    EXPECT_TRUE(refused("{\"$id\":1}", "must be a string"));
     EXPECT_TRUE(refused("{\"$defs\":{\"X\":{\"format\":\"email\"}}}", "unsupported format"));
     EXPECT_TRUE(refused("{\"$defs\":{\"X\":{\"type\":\"float\"}}}", "unknown type"));
     EXPECT_TRUE(refused("{\"$defs\":{\"X\":{\"type\":[]}}}", "non-empty array"));
@@ -381,6 +400,10 @@ UTEST(schema_check, vendored_schemas_load)
     schema_check_free(sc);
     sc = load_spec("2025-11-25");
     EXPECT_TRUE(sc != NULL);
+    schema_check_free(sc);
+    sc = load_spec("ext-tasks/2026-07-28"); /* carries a root $id */
+    EXPECT_TRUE(sc != NULL);
+    EXPECT_TRUE(sc != NULL && schema_check_has_def(sc, "GetTaskResult"));
     schema_check_free(sc);
 }
 

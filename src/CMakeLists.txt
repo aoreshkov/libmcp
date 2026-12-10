@@ -27,6 +27,7 @@ set(MCP_CORE_SOURCES
   server/registry.c
   server/session.c
   server/state.c
+  server/tasks.c
   transport/http_parser.c
   transport/sse.c)
 

@@ -30,3 +30,7 @@ This product bundles the following third-party components:
     From https://github.com/modelcontextprotocol/modelcontextprotocol at the
     commit recorded in spec/VERSIONS. Apache License 2.0, with contributions not
     yet relicensed remaining under the MIT License (spec/LICENSE).
+
+  MCP Tasks extension schema (spec/ext-tasks; test-only)
+    From https://github.com/modelcontextprotocol/ext-tasks at the commit
+    recorded in spec/VERSIONS. Apache License 2.0 (spec/ext-tasks/LICENSE).

@@ -1,3 +1,5 @@
 # Vendored from https://github.com/modelcontextprotocol/modelcontextprotocol
 commit=e1effa02221f6406a7ae04940df16801c9e16351
 versions=2026-07-28 2025-11-25
+# Tasks extension schema (spec/ext-tasks), from https://github.com/modelcontextprotocol/ext-tasks
+ext_tasks_commit=09781e83a0ff0367b7df591ceb21ad9562d0e229

@@ -52,9 +52,59 @@ void mcp__call_release(mcp_call *call)
     mcp_json_builder_free(call->resp_b);
     mcp_json_doc_free(call->resp_doc);
     mcp_session *session = call->session;
+    mcp__task *task = call->task;
     mcp__free(alloc, call);
     mcp__conn_unref(conn);
     mcp__session_unref(session);
+    mcp__task_unref(task);
+}
+
+mcp_status mcp__call_next_round(mcp_call *c, bool with_responses)
+{
+    mcp_server *srv = c->srv;
+    mcp__buf_clear(&c->state);
+    if (c->has_new_state) {
+        MCP__TRY(mcp__buf_append(&c->state, c->new_state.data, c->new_state.len));
+    }
+    c->has_state = c->has_new_state;
+    c->has_new_state = false;
+    mcp__buf_clear(&c->new_state);
+
+    mcp_json_doc_free(c->resp_doc);
+    c->resp_doc = NULL;
+    c->input_responses = NULL;
+    mcp_status st = MCP_OK;
+    if (with_responses) {
+        st = mcp__json_freeze(c->resp_b, c->resp_obj, srv->alloc, &c->resp_doc);
+        c->input_responses = mcp_json_doc_root(c->resp_doc);
+    }
+    mcp_json_builder_free(c->resp_b);
+    c->resp_b = NULL;
+    c->resp_obj = NULL;
+    MCP__TRY(st);
+
+    mcp_json_builder *b = NULL;
+    MCP__TRY(mcp_json_builder_create(srv->alloc, &b));
+    mcp_json_builder_free(c->b);
+    c->b = b;
+    c->content = NULL;
+    c->structured = NULL;
+    c->contents = NULL;
+    c->description = NULL;
+    c->messages = NULL;
+    c->values = NULL;
+    c->value_count = 0;
+    c->completion_total = -1;
+    c->has_more = false;
+    c->is_error = false;
+    c->result = NULL;
+    c->err_data = NULL;
+    c->missing_caps = NULL;
+    c->input_requests = NULL;
+    c->input_request_count = 0;
+    c->cache = c->entry->has_cache ? c->entry->cache : srv->opts.list_cache;
+    c->round++;
+    return MCP_OK;
 }
 
 void mcp__send_and_free(const mcp_sink *sink, mcp_json_builder *b, mcp_json_mut *msg,
@@ -130,8 +180,9 @@ static mcp_json_mut *lazy_array(mcp_json_builder *b, mcp_json_mut **slot)
 
 static mcp_status finish_meta(mcp_call *call, mcp_json_mut *res)
 {
-    if (call->legacy) {
-        return MCP_OK; /* serverInfo travels in the initialize result */
+    if (call->legacy || call->task != NULL) {
+        /* serverInfo travels in the initialize result, or in the tasks/get answer around it */
+        return MCP_OK;
     }
     mcp_json_builder *b = call->b;
     mcp_json_mut *meta = mcp_json_mut_obj_get(res, MCP_STR("_meta"));
@@ -234,6 +285,17 @@ static mcp_status build_input_required(mcp_call *call, mcp_json_mut **out)
     return MCP_OK;
 }
 
+/* {"requiredCapabilities": missing} */
+static mcp_json_mut *missing_data(mcp_call *call)
+{
+    mcp_json_mut *data = mcp_json_mut_object(call->b);
+    if (mcp_json_mut_obj_put(call->b, data, MCP_STR("requiredCapabilities"), call->missing_caps) !=
+        MCP_OK) {
+        return NULL;
+    }
+    return data;
+}
+
 static mcp_json_mut *build_response(mcp_call *call, mcp_status status, unsigned *flags)
 {
     mcp_json_builder *b = call->b;
@@ -247,9 +309,8 @@ static mcp_json_mut *build_response(mcp_call *call, mcp_status status, unsigned 
                               (mcp_str){call->err_msg.data, call->err_msg.len}, call->err_data);
     }
     if (call->missing_caps != NULL) {
-        mcp_json_mut *data = mcp_json_mut_object(b);
-        if (mcp_json_mut_obj_put(b, data, MCP_STR("requiredCapabilities"), call->missing_caps) !=
-            MCP_OK) {
+        mcp_json_mut *data = missing_data(call);
+        if (data == NULL) {
             return NULL;
         }
         /* -32021 is a 2026-07-28 code; legacy errors are -32602 and travel as HTTP 200. */
@@ -272,6 +333,37 @@ static mcp_json_mut *build_response(mcp_call *call, mcp_status status, unsigned 
         return NULL;
     }
     return mcp__rpc_result(b, call->id, res);
+}
+
+mcp_status mcp__call_outcome(mcp_call *call, mcp_status status, char **text, size_t *len,
+                             bool *failed)
+{
+    mcp_json_builder *b = call->b;
+    mcp_json_mut *obj = NULL;
+    *failed = true;
+    if (call->has_error || call->missing_caps != NULL) {
+        int64_t code = call->err_code;
+        mcp_str message = {call->err_msg.data, call->err_msg.len};
+        mcp_json_mut *data = call->err_data;
+        if (!call->has_error) {
+            code = MCP_RPC_MISSING_CLIENT_CAPABILITY;
+            message = MCP_STR("Missing required client capability");
+            data = missing_data(call);
+        }
+        obj = mcp_json_mut_object(b);
+        MCP__TRY(mcp_json_mut_obj_put(b, obj, MCP_STR("code"), mcp_json_mut_int64(b, code)));
+        MCP__TRY(mcp_json_mut_obj_put(b, obj, MCP_STR("message"), mcp_json_mut_string(b, message)));
+        if (data != NULL) {
+            MCP__TRY(mcp_json_mut_obj_put(b, obj, MCP_STR("data"), data));
+        }
+    } else if (status == MCP_OK) {
+        MCP__TRY(build_complete(call, &obj));
+        *failed = false;
+    } else {
+        return MCP_ERR_INTERNAL; /* the caller reports an internal error */
+    }
+    MCP__TRY(mcp_json_builder_status(b));
+    return mcp_json_mut_write(b, obj, call->srv->alloc, text, len);
 }
 
 void mcp__call_finish(mcp_call *call, mcp_status status)
@@ -765,7 +857,7 @@ static mcp_json_mut *child_object(mcp_json_builder *b, mcp_json_mut *parent, mcp
     return child;
 }
 
-static mcp_status record_missing(mcp_call *call, unsigned caps)
+mcp_status mcp__call_record_missing(mcp_call *call, unsigned caps)
 {
     mcp_json_builder *b = call->b;
     if (call->missing_caps == NULL) {
@@ -790,6 +882,10 @@ static mcp_status record_missing(mcp_call *call, unsigned caps)
     if (caps & MCP_CLIENT_CAP_ROOTS) {
         (void)child_object(b, m, MCP_STR("roots"));
     }
+    if (caps & MCP_CLIENT_CAP_TASKS) {
+        mcp_json_mut *x = child_object(b, m, MCP_STR("extensions"));
+        (void)child_object(b, x, MCP_STR(MCP_EXTENSION_TASKS));
+    }
     return mcp_json_builder_status(b);
 }
 
@@ -802,7 +898,7 @@ mcp_status mcp_call_require(mcp_call *call, unsigned caps)
     if (missing == 0) {
         return MCP_OK;
     }
-    MCP__TRY(record_missing(call, missing));
+    MCP__TRY(mcp__call_record_missing(call, missing));
     return MCP_ERR_UNSUPPORTED;
 }
 

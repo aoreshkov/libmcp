@@ -695,6 +695,11 @@ static bool lint_keyword(lint_ctx *lc, yyjson_val *key, yyjson_val *v)
         key_is(key, "title")) {
         return yyjson_is_str(v) ? true : lint_fail(lc, "must be a string");
     }
+    /* The document's identifier (the extension schemas carry one): at the root only,
+     * where it changes nothing, since every $ref is a "#/$defs/<name>" fragment. */
+    if (key_is(key, "$id") && strcmp(lc->where.s, "/$id") == 0) {
+        return yyjson_is_str(v) ? true : lint_fail(lc, "must be a string");
+    }
     if (key_is(key, "default") || key_is(key, "examples") || key_is(key, "deprecated") ||
         key_is(key, "readOnly") || key_is(key, "writeOnly") || key_is(key, "const")) {
         return true;
@@ -702,7 +707,8 @@ static bool lint_keyword(lint_ctx *lc, yyjson_val *key, yyjson_val *v)
     if (key_is(key, "$defs") || key_is(key, "properties")) {
         return lint_schema_map(lc, v);
     }
-    if (key_is(key, "items") || key_is(key, "additionalProperties")) {
+    if (key_is(key, "items") || key_is(key, "additionalProperties") ||
+        key_is(key, "propertyNames") || key_is(key, "not")) {
         return lint_schema(lc, v);
     }
     if (key_is(key, "anyOf") || key_is(key, "allOf")) {
@@ -999,6 +1005,32 @@ static bool check_items(vctx *vc, yyjson_val *inst, yyjson_val *items)
     return ok;
 }
 
+/* Every member name, as a string instance, against `names`. */
+static bool check_property_names(vctx *vc, yyjson_val *inst, yyjson_val *names)
+{
+    bool ok = true;
+    yyjson_obj_iter it = yyjson_obj_iter_with(inst);
+    yyjson_val *key;
+    while ((key = yyjson_obj_iter_next(&it)) != NULL) {
+        size_t mark = ptr_push_key(&vc->where, key);
+        ok = check(vc, key, names) && ok;
+        ptr_pop(&vc->where, mark);
+        if (!ok && vc->quiet) {
+            break;
+        }
+    }
+    return ok;
+}
+
+static bool check_not(vctx *vc, yyjson_val *inst, yyjson_val *sub)
+{
+    bool was_quiet = vc->quiet;
+    vc->quiet = true;
+    bool matched = check(vc, inst, sub);
+    vc->quiet = was_quiet;
+    return matched ? fail(vc, "matches a schema it must not match") : true;
+}
+
 static bool check_any_of(vctx *vc, yyjson_val *inst, yyjson_val *list)
 {
     bool was_quiet = vc->quiet;
@@ -1045,6 +1077,12 @@ static bool check_keyword(vctx *vc, yyjson_val *inst, yyjson_val *s, yyjson_val 
     }
     if (key_is(key, "items")) {
         return yyjson_is_arr(inst) ? check_items(vc, inst, v) : true;
+    }
+    if (key_is(key, "propertyNames")) {
+        return yyjson_is_obj(inst) ? check_property_names(vc, inst, v) : true;
+    }
+    if (key_is(key, "not")) {
+        return check_not(vc, inst, v);
     }
     if (key_is(key, "$ref")) {
         return check(vc, inst, resolve_ref(vc->defs, v));

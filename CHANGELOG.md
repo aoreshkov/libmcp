@@ -43,6 +43,18 @@ Migration notes for code written against earlier snapshots of `main`:
   An optional `subscribe_check` callback decides which resource URIs a caller may watch, given
   its principal and scopes: a refused `resources/subscribe` gets the same error as an unknown
   resource, and a `subscriptions/listen` filter leaves the URI out of its acknowledgement.
+- Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663), server side. Set
+  `mcp_server_options.tasks` (`mcp_task_options`: TTL, poll interval, task limit) to enable it,
+  and mark tools with `mcp_tool_def.task_support` (forbidden, optional or required). A handler
+  calls `mcp_call_create_task`: the caller gets a `CreateTaskResult` at once, the call keeps
+  running, and its outcome settles the task (a tool error completes it, a protocol error fails
+  it). Input requests park the task as `input_required` until `tasks/update` has answered all of
+  them; wire keys stay unique for the task's lifetime. `tasks/cancel` and
+  `mcp_server_cancel_tasks` cancel cooperatively. Tasks are bound to the caller's principal,
+  expire after their TTL, and outlive the connection of their request. A client that did not
+  declare the extension gets `-32021`; a required-task tool is refused before its handler runs.
+  The 2025-11-25 `initialize` result does not advertise the extension. Not yet:
+  `notifications/tasks` and the client side.
 - stdio transport (`mcp/stdio.h`) for servers and clients. The client launches the server with
   `posix_spawnp` on POSIX, or on Windows with `CreateProcessW` in a Job Object over overlapped pipes.
   Its pipes are created close-on-exec where `pipe2` exists, so a process spawned on another thread

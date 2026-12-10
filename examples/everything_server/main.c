@@ -22,8 +22,10 @@
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
+#  include <process.h> /* _beginthreadex */
 #  include <windows.h>
 #else
+#  include <pthread.h>
 #  include <time.h>
 #endif
 
@@ -772,6 +774,264 @@ static mcp_status complete(mcp_call *call, void *user)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Tasks extension fixtures                                                  */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * The tools the conformance suite's tasks-* scenarios call. A tool that runs
+ * as a task hands its call to a worker thread and returns MCP_PENDING; the
+ * worker finishes the call with mcp_call_complete(), which settles the task.
+ */
+
+#if defined(_WIN32)
+static volatile LONG g_workers;
+static void workers_add(long n)
+{
+    (void)InterlockedExchangeAdd(&g_workers, (LONG)n);
+}
+static long workers_now(void)
+{
+    return (long)InterlockedCompareExchange(&g_workers, 0, 0);
+}
+#else
+static long g_workers;
+static void workers_add(long n)
+{
+    (void)__atomic_fetch_add(&g_workers, n, __ATOMIC_SEQ_CST);
+}
+static long workers_now(void)
+{
+    return __atomic_load_n(&g_workers, __ATOMIC_SEQ_CST);
+}
+#endif
+
+typedef enum job_kind { JOB_COMPUTE, JOB_TOOL_ERROR, JOB_PROTOCOL_ERROR, JOB_GREET } job_kind;
+
+typedef struct job {
+    mcp_call *call;
+    job_kind kind;
+    unsigned delay_ms;
+} job;
+
+static unsigned arg_seconds(mcp_call *call)
+{
+    double s = 0;
+    if (mcp_json_get_double(mcp_json_obj_get(mcp_call_arguments(call), MCP_STR("seconds")), &s) !=
+            MCP_OK ||
+        !(s > 0)) {
+        return 0;
+    }
+    return s > 120 ? 120u : (unsigned)s;
+}
+
+static mcp_str arg_text(mcp_call *call, const char *name, const char *fallback)
+{
+    mcp_str v;
+    if (mcp_json_get_string(mcp_json_obj_get(mcp_call_arguments(call), mcp_str_from_cstr(name)),
+                            &v) != MCP_OK) {
+        v = mcp_str_from_cstr(fallback);
+    }
+    return v;
+}
+
+static mcp_status compute_result(mcp_call *call)
+{
+    char secs[16];
+    int n = snprintf(secs, sizeof secs, "%us", arg_seconds(call));
+    return text4(call, "Computed ", arg_text(call, "label", "result"), " after ",
+                 (mcp_str){secs, n > 0 ? (size_t)n : 0});
+}
+
+static mcp_status finish_job(const job *j)
+{
+    switch (j->kind) {
+    case JOB_COMPUTE:
+        return compute_result(j->call);
+    case JOB_TOOL_ERROR:
+        TRY(mcp_call_set_tool_error(j->call, true));
+        return text(j->call, "The job failed");
+    case JOB_PROTOCOL_ERROR:
+        return mcp_call_fail(j->call, MCP_RPC_INTERNAL_ERROR, MCP_STR("Simulated internal failure"),
+                             NULL);
+    default: {
+        mcp_str name = MCP_STR("stranger");
+        (void)elicited(mcp_call_input_response(j->call, MCP_STR("user_name")), "name", &name);
+        return text4(j->call, "Hello, ", name, "!", MCP_STR(""));
+    }
+    }
+}
+
+static void run_job(job *j)
+{
+    for (unsigned waited = 0; waited < j->delay_ms && !mcp_call_is_cancelled(j->call);
+         waited += 50) {
+        sleep_ms(50);
+    }
+    /* A cancelled task's outcome is dropped; say so anyway. */
+    mcp_status st = mcp_call_is_cancelled(j->call) ? MCP_ERR_CANCELLED : finish_job(j);
+    mcp_call_complete(j->call, st);
+    free(j);
+    workers_add(-1);
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall job_thread(void *arg)
+{
+    run_job(arg);
+    return 0;
+}
+#else
+static void *job_thread(void *arg)
+{
+    run_job(arg);
+    return NULL;
+}
+#endif
+
+/* Runs the rest of a task on a worker thread: MCP_PENDING, or an error. */
+static mcp_status start_job(mcp_call *call, job_kind kind, unsigned delay_ms)
+{
+    job *j = malloc(sizeof *j);
+    if (j == NULL) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    *j = (job){call, kind, delay_ms};
+    workers_add(1);
+#if defined(_WIN32)
+    uintptr_t h = _beginthreadex(NULL, 0, job_thread, j, 0, NULL);
+    bool started = h != 0;
+    if (started) {
+        CloseHandle((HANDLE)h);
+    }
+#else
+    pthread_t th;
+    bool started = pthread_create(&th, NULL, job_thread, j) == 0;
+    if (started) {
+        (void)pthread_detach(th);
+    }
+#endif
+    if (!started) {
+        workers_add(-1);
+        free(j);
+        return MCP_ERR_INTERNAL;
+    }
+    return MCP_PENDING;
+}
+
+/* Becomes a task unless it is one already or the request cannot have one. */
+static bool as_task(mcp_call *call)
+{
+    return mcp_call_task_id(call).len != 0 || mcp_call_create_task(call) == MCP_OK;
+}
+
+static mcp_status t_greet(mcp_call *call, void *user)
+{
+    (void)user;
+    return text4(call, "Hello, ", arg_text(call, "name", "World"), "!", MCP_STR(""));
+}
+
+static mcp_status t_slow_compute(mcp_call *call, void *user)
+{
+    (void)user;
+    unsigned secs = arg_seconds(call);
+    if (as_task(call)) {
+        return start_job(call, JOB_COMPUTE, secs * 1000u);
+    }
+    sleep_ms((secs < 5 ? secs : 5) * 1000u); /* without tasks: a short wait at most */
+    return compute_result(call);
+}
+
+static mcp_status t_failing_job(mcp_call *call, void *user)
+{
+    (void)user;
+    if (as_task(call)) {
+        return start_job(call, JOB_TOOL_ERROR, 1000);
+    }
+    TRY(mcp_call_set_tool_error(call, true));
+    return text(call, "The job failed");
+}
+
+static mcp_status t_protocol_error_job(mcp_call *call, void *user)
+{
+    (void)user;
+    if (as_task(call)) {
+        return start_job(call, JOB_PROTOCOL_ERROR, 500);
+    }
+    return mcp_call_fail(call, MCP_RPC_INTERNAL_ERROR, MCP_STR("Simulated internal failure"), NULL);
+}
+
+static mcp_status ask_delete(mcp_call *call, const char *key, mcp_str filename)
+{
+    char message[200];
+    int n = snprintf(message, sizeof message, "Delete %.*s?", (int)filename.len, filename.ptr);
+    mcp_str m;
+    TRY(formatted(call, message, sizeof message, n, &m));
+    return mcp_call_request_elicitation(
+        call, mcp_str_from_cstr(key), m,
+        json(call, "{\"type\":\"object\",\"properties\":{\"confirm\":{\"type\":\"boolean\"}},"
+                   "\"required\":[\"confirm\"]}"));
+}
+
+/* Asks for a confirmation (as a task when it can), then reports the answer. */
+static mcp_status t_confirm_delete(mcp_call *call, void *user)
+{
+    (void)user;
+    mcp_str filename = arg_text(call, "filename", "file.txt");
+    const mcp_json *resp = mcp_call_input_response(call, MCP_STR("confirm"));
+    if (resp != NULL) {
+        mcp_str action = {NULL, 0};
+        bool yes = false;
+        bool deleted =
+            mcp_json_get_string(mcp_json_obj_get(resp, MCP_STR("action")), &action) == MCP_OK &&
+            mcp_str_eq(action, MCP_STR("accept")) &&
+            mcp_json_get_bool(
+                mcp_json_obj_get(mcp_json_obj_get(resp, MCP_STR("content")), MCP_STR("confirm")),
+                &yes) == MCP_OK &&
+            yes;
+        return text4(call, deleted ? "Deleted " : "Kept ", filename, "", MCP_STR(""));
+    }
+    (void)as_task(call);
+    TRY(ask_delete(call, "confirm", filename));
+    return MCP_INPUT_REQUIRED;
+}
+
+/* Two input requests at once; done when both are answered. */
+static mcp_status t_multi_input(mcp_call *call, void *user)
+{
+    (void)user;
+    mcp_str first;
+    mcp_str second;
+    bool have_first = elicited(mcp_call_input_response(call, MCP_STR("first")), "name", &first);
+    bool have_second = elicited(mcp_call_input_response(call, MCP_STR("second")), "name", &second);
+    if (have_first && have_second) {
+        return text4(call, "Received ", first, " and ", second);
+    }
+    (void)as_task(call);
+    if (!have_first) {
+        TRY(ask_text(call, "first", "First name?", "name"));
+    }
+    if (!have_second) {
+        TRY(ask_text(call, "second", "Second name?", "name"));
+    }
+    return MCP_INPUT_REQUIRED;
+}
+
+/* Asks for a name in a multi round-trip request, then continues as a task. */
+static mcp_status t_tool_with_task(mcp_call *call, void *user)
+{
+    (void)user;
+    mcp_str name;
+    if (!elicited(mcp_call_input_response(call, MCP_STR("user_name")), "name", &name)) {
+        TRY(ask_text(call, "user_name", "What is your name?", "name"));
+        return MCP_INPUT_REQUIRED;
+    }
+    if (as_task(call)) {
+        return start_job(call, JOB_GREET, 200);
+    }
+    return text4(call, "Hello, ", name, "!", MCP_STR(""));
+}
+
+/* ------------------------------------------------------------------------- */
 /* Registration                                                              */
 /* ------------------------------------------------------------------------- */
 
@@ -784,6 +1044,41 @@ static mcp_status tool(mcp_server *srv, const char *name, const char *descriptio
     d.fn = fn;
     d.user = user;
     return mcp_server_add_tool(srv, &d);
+}
+
+static mcp_status task_tool(mcp_server *srv, const char *name, const char *description,
+                            const char *schema, mcp_task_support support, mcp_handler_fn fn)
+{
+    mcp_tool_def d = MCP_TOOL_DEF_INIT;
+    d.name = mcp_str_from_cstr(name);
+    d.description = mcp_str_from_cstr(description);
+    d.input_schema = mcp_str_from_cstr(schema);
+    d.task_support = support;
+    d.fn = fn;
+    return mcp_server_add_tool(srv, &d);
+}
+
+static mcp_status setup_tasks(mcp_server *srv)
+{
+    TRY(task_tool(srv, "greet", "Greets synchronously (never a task)",
+                  "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}}}",
+                  MCP_TASK_FORBIDDEN, t_greet));
+    TRY(task_tool(srv, "slow_compute", "Sleeps for `seconds`, as a task when possible",
+                  "{\"type\":\"object\",\"properties\":{\"seconds\":{\"type\":\"number\"},"
+                  "\"label\":{\"type\":\"string\"}}}",
+                  MCP_TASK_OPTIONAL, t_slow_compute));
+    TRY(task_tool(srv, "failing_job", "A task that ends with a tool error", "", MCP_TASK_REQUIRED,
+                  t_failing_job));
+    TRY(task_tool(srv, "protocol_error_job", "A task that fails with a protocol error", "",
+                  MCP_TASK_OPTIONAL, t_protocol_error_job));
+    TRY(task_tool(srv, "confirm_delete", "Asks for a confirmation, as a task when possible",
+                  "{\"type\":\"object\",\"properties\":{\"filename\":{\"type\":\"string\"}}}",
+                  MCP_TASK_OPTIONAL, t_confirm_delete));
+    TRY(task_tool(srv, "multi_input", "Asks two questions at once, as a task when possible", "",
+                  MCP_TASK_OPTIONAL, t_multi_input));
+    return task_tool(srv, "test_tool_with_task",
+                     "Asks for a name in a multi round-trip request, then becomes a task", "",
+                     MCP_TASK_REQUIRED, t_tool_with_task);
 }
 
 static mcp_status setup(mcp_server *srv)
@@ -942,6 +1237,7 @@ static mcp_status setup(mcp_server *srv)
     p.fn = p_mrtr;
     TRY(mcp_server_add_prompt(srv, &p));
 
+    TRY(setup_tasks(srv));
     return mcp_server_set_completion(srv, complete, NULL);
 }
 
@@ -976,6 +1272,9 @@ int main(int argc, char **argv)
     o.resource_updates = true;
     o.list_cache = (mcp_cache_hint){300000, MCP_CACHE_PUBLIC};
     o.discover_cache = (mcp_cache_hint){300000, MCP_CACHE_PUBLIC};
+    mcp_task_options to = MCP_TASK_OPTIONS_INIT;
+    to.poll_interval_ms = 200;
+    o.tasks = &to;
 
     mcp_server *srv = NULL;
     mcp_status st = mcp_server_create(&o, &srv);
@@ -1003,6 +1302,11 @@ int main(int argc, char **argv)
     }
     if (srv != NULL) {
         mcp_server_end_subscriptions(srv);
+        /* Workers stop early on cancellation; the server outlives them. */
+        mcp_server_cancel_tasks(srv);
+        while (workers_now() != 0) {
+            sleep_ms(10);
+        }
     }
     mcp_server_destroy(srv);
     if (st != MCP_OK) {

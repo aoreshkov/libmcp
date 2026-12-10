@@ -4,7 +4,8 @@ target_link_libraries(hello_stdio_server PRIVATE mcp::mcp)
 mcp_target_warnings(hello_stdio_server)
 
 add_executable(everything_server everything_server/main.c)
-target_link_libraries(everything_server PRIVATE mcp::mcp)
+find_package(Threads REQUIRED) # the Tasks fixtures finish their work on worker threads
+target_link_libraries(everything_server PRIVATE mcp::mcp Threads::Threads)
 mcp_target_warnings(everything_server)
 
 add_executable(everything_client everything_client/main.c)

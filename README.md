@@ -7,8 +7,8 @@
 
 > [!IMPORTANT]
 > **Status: pre-alpha, no release yet.** Phases P0 to P4 of the [roadmap](docs/PLAN.md#9-phased-roadmap)
-> are done. Authorization (P5) is implemented and awaits a third-party review; the Tasks extension
-> (P6) comes next. Community implementation of the
+> are done. Authorization (P5) is implemented and awaits a third-party review. P6 is in progress:
+> the server side of the Tasks extension is done. Community implementation of the
 > [Model Context Protocol](https://modelcontextprotocol.io). Not an official MCP SDK.
 > APIs will change until 1.0.
 
@@ -36,12 +36,12 @@ Design goals (see [docs/PLAN.md](docs/PLAN.md)):
 | Streamable HTTP client on libcurl (optional) | `mcp/http_client.h` | done (P3) |
 | 2025-11-25 peers: server sessions (stdio, HTTP `Mcp-Session-Id`, GET stream), input requests as server-to-client requests, client era probe and `initialize` fallback, SSE resumption | `mcp/server.h`, `mcp/client.h`, `mcp/http.h` | done (P4) |
 | Authorization: resource server (Protected Resource Metadata, Bearer challenges, a verify callback); OAuth 2.1 client (discovery, PKCE, CIMD, Dynamic Client Registration, step-up, refresh, token store callbacks) on libcurl; loopback redirect helper and browser launcher | `mcp/auth.h`, `mcp/oauth.h` | done (P5), review pending |
-| Tasks extension | | P6 |
+| Tasks extension (`io.modelcontextprotocol/tasks`), server side: tools that run as tasks, `tasks/get`, `tasks/update`, `tasks/cancel`, input requests, TTL expiry, principal binding | `mcp/server.h` | done (P6); client side to come |
 
 Conformance with the [MCP conformance suite](https://github.com/modelcontextprotocol/conformance)
 (`tests/conformance/`, CI jobs `conformance` and `conformance-client`):
 
-- Server, `--requirements 2026-07-28`: everything passes except the Tasks extension (P6).
+- Server, `--requirements 2026-07-28`: all 50 scenarios pass, the Tasks extension's included.
 - Server, `--requirements 2025-11-25`: all 33 scenarios pass.
 - Client: with `examples/everything_client`, all 11 core scenarios of both revisions pass (7 for
   2026-07-28, 4 for 2025-11-25), and so do the 39 authorization scenarios outside the extensions

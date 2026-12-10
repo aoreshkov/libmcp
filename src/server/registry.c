@@ -362,6 +362,7 @@ void mcp__catalog_release(const mcp_allocator *alloc, mcp__catalog *c)
     registry_dispose(alloc, &c->templates);
     registry_dispose(alloc, &c->prompts);
     mcp_json_doc_free(c->capabilities);
+    mcp_json_doc_free(c->legacy_capabilities);
     mcp__free(alloc, c);
 }
 
@@ -434,6 +435,18 @@ static mcp_status catalog_capabilities(const mcp_server *srv, mcp__catalog *c)
             st = mcp_json_mut_obj_put(b, caps, MCP_STR("tools"), o);
         }
     }
+    /* Extensions are negotiated per request, so session-based revisions do not see them. */
+    mcp_json_doc *legacy = NULL;
+    if (st == MCP_OK) {
+        st = mcp__json_freeze(b, caps, srv->alloc, &legacy);
+    }
+    if (st == MCP_OK && srv->tasks_enabled) {
+        mcp_json_mut *x = mcp_json_mut_object(b);
+        st = mcp_json_mut_obj_put(b, x, MCP_STR(MCP_EXTENSION_TASKS), mcp_json_mut_object(b));
+        if (st == MCP_OK) {
+            st = mcp_json_mut_obj_put(b, caps, MCP_STR("extensions"), x);
+        }
+    }
     mcp_json_doc *doc = NULL;
     if (st == MCP_OK) {
         st = mcp__json_freeze(b, caps, srv->alloc, &doc);
@@ -441,7 +454,11 @@ static mcp_status catalog_capabilities(const mcp_server *srv, mcp__catalog *c)
     mcp_json_builder_free(b);
     if (st == MCP_OK) {
         mcp_json_doc_free(c->capabilities);
+        mcp_json_doc_free(c->legacy_capabilities);
         c->capabilities = doc;
+        c->legacy_capabilities = legacy;
+    } else {
+        mcp_json_doc_free(legacy);
     }
     return st;
 }
@@ -576,6 +593,26 @@ static mcp_status copy_options(mcp_server *srv, mcp_server_options o)
     }
     if (o.max_state_bytes == 0) {
         o.max_state_bytes = (size_t)16 * 1024;
+    }
+    if (o.tasks != NULL) {
+        if (!MCP__OPTS_VALID(o.tasks, mcp_task_options)) {
+            return MCP__OPTS_ERROR(o.tasks, mcp_task_options);
+        }
+        mcp_task_options t = MCP_TASK_OPTIONS_INIT;
+        memcpy(&t, o.tasks, o.tasks->struct_size);
+        t.struct_size = (uint32_t)sizeof t;
+        if (t.ttl_ms == 0) {
+            t.ttl_ms = 3600000;
+        }
+        if (t.poll_interval_ms == 0) {
+            t.poll_interval_ms = 1000;
+        }
+        if (t.max_tasks == 0) {
+            t.max_tasks = 1024;
+        }
+        srv->task_opts = t;
+        srv->tasks_enabled = true;
+        o.tasks = &srv->task_opts;
     }
     /* Checked here: the parser would refuse a bad struct_size on every message, blaming the
      * client. */
@@ -725,6 +762,7 @@ void mcp_server_destroy(mcp_server *srv)
     }
     MCP__ASSERT(srv->subs == NULL && "mcp_server_destroy with open subscriptions");
     const mcp_allocator *alloc = srv->alloc;
+    mcp__tasks_destroy(srv);
     mcp__catalog_release(alloc, srv->catalog);
     mcp_json_doc_free(srv->server_info);
     if (srv->keys != NULL) {
@@ -851,13 +889,17 @@ mcp_status mcp_server_add_tool(mcp_server *srv, const mcp_tool_def *def)
     mcp_tool_def d;
     memset(&d, 0, sizeof d);
     memcpy(&d, def, def->struct_size);
-    if (!tool_name_ok(d.name) || d.fn == NULL) {
+    if (!tool_name_ok(d.name) || d.fn == NULL ||
+        (d.task_support != MCP_TASK_FORBIDDEN && d.task_support != MCP_TASK_OPTIONAL &&
+         d.task_support != MCP_TASK_REQUIRED) ||
+        (d.task_support != MCP_TASK_FORBIDDEN && !srv->tasks_enabled)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     mcp__entry *e = NULL;
     MCP__TRY(make_entry(srv, describe_tool, &d, d.name, &e));
     e->fn = d.fn;
     e->user = d.user;
+    e->task_support = d.task_support;
     return registry_change(srv, REG_TOOLS, e, (mcp_str){NULL, 0});
 }
 

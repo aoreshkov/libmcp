@@ -29,7 +29,10 @@ typedef enum mcp__method {
     MCP__M_PING,       /* legacy sessions only, like the methods below */
     MCP__M_LOGGING_SET_LEVEL,
     MCP__M_RESOURCES_SUBSCRIBE,
-    MCP__M_RESOURCES_UNSUBSCRIBE
+    MCP__M_RESOURCES_UNSUBSCRIBE,
+    MCP__M_TASKS_GET, /* Tasks extension, stateless revisions only */
+    MCP__M_TASKS_UPDATE,
+    MCP__M_TASKS_CANCEL
 } mcp__method;
 
 /* One registered tool, resource, template or prompt. Immutable once published;
@@ -49,6 +52,7 @@ typedef struct mcp__entry {
     size_t required_count;
     mcp__hdr_param *hdr_params; /* tools */
     size_t hdr_count;
+    mcp_task_support task_support; /* tools */
 } mcp__entry;
 
 typedef struct mcp__registry {
@@ -66,8 +70,11 @@ typedef struct mcp__catalog {
     mcp__registry resources;
     mcp__registry templates;
     mcp__registry prompts;
-    mcp_json_doc *capabilities; /* ServerCapabilities object */
+    mcp_json_doc *capabilities;        /* ServerCapabilities object */
+    mcp_json_doc *legacy_capabilities; /* the same without `extensions`, for initialize */
 } mcp__catalog;
+
+typedef struct mcp__task mcp__task;
 
 typedef struct mcp__sub mcp__sub;
 
@@ -135,6 +142,11 @@ struct mcp_server {
     mcp__spinlock sessions_lock; /* guards the active session list */
     mcp_session *sessions;
     mcp__atomic started;
+    bool tasks_enabled;         /* opts.tasks was set; task_opts holds its resolved copy */
+    mcp_task_options task_opts; /* opts.tasks points here */
+    mcp__spinlock tasks_lock;   /* guards the task list and every task's mutable fields */
+    mcp__task *tasks;
+    size_t task_count;
 };
 
 struct mcp_conn {
@@ -195,6 +207,7 @@ struct mcp_call {
     mcp_json_builder *resp_b; /* responses collected this round */
     mcp_json_mut *resp_obj;
     mcp_json_doc *resp_doc; /* responses of the previous round (input_responses) */
+    mcp__task *task;        /* set by mcp_call_create_task(); holds a reference */
 
     mcp_json_doc *doc;
     const mcp_json *id;
@@ -275,6 +288,17 @@ MCP__HIDDEN mcp_status mcp__json_freeze(const mcp_json_builder *b, const mcp_jso
 
 /* call.c */
 MCP__HIDDEN mcp_status mcp__call_new(mcp_server *srv, const mcp_sink *sink, mcp_call **out);
+/* Prepares a call for its handler's next multi round-trip round: the state set
+   last round becomes the state read, and with_responses takes the responses
+   collected in resp_b/resp_obj as the round's input responses. */
+MCP__HIDDEN mcp_status mcp__call_next_round(mcp_call *c, bool with_responses);
+/* Records capabilities the client lacks, for a -32021 error. */
+MCP__HIDDEN mcp_status mcp__call_record_missing(mcp_call *call, unsigned caps);
+/* Tasks: the call's outcome as a serialized JSON object. *failed false: the
+   result of the call's kind; true: the JSON-RPC error object it would have
+   been answered with. */
+MCP__HIDDEN mcp_status mcp__call_outcome(mcp_call *call, mcp_status status, char **text,
+                                         size_t *len, bool *failed);
 MCP__HIDDEN void mcp__call_release(mcp_call *call);
 MCP__HIDDEN void mcp__call_finish(mcp_call *call, mcp_status status);
 MCP__HIDDEN mcp_json_mut *mcp__result_meta(mcp_server *srv, mcp_json_builder *b,
@@ -284,6 +308,9 @@ MCP__HIDDEN void mcp__send_and_free(const mcp_sink *sink, mcp_json_builder *b, m
 
 /* conn (dispatch.c) */
 MCP__HIDDEN void mcp__conn_remove(mcp_conn *conn, mcp_call *call);
+/* Takes a call off its connection for good (it became a task): false if the
+   call was cancelled first. Drops the call's reference to the connection. */
+MCP__HIDDEN bool mcp__conn_detach(mcp_call *call);
 MCP__HIDDEN void mcp__conn_unref(mcp_conn *conn);
 
 /* Whether the caller may watch @p uri (mcp_server_options.subscribe_check; none: yes). */
@@ -337,6 +364,24 @@ MCP__HIDDEN mcp_status mcp__state_seal(mcp_call *call, mcp_str *out_b64, char **
 MCP__HIDDEN mcp_status mcp__state_open(mcp_call *call, mcp_str sealed);
 MCP__HIDDEN mcp_status mcp__server_random(const mcp_server *srv, void *buf, size_t len);
 MCP__HIDDEN uint64_t mcp__server_now(const mcp_server *srv);
+
+/* tasks.c: the Tasks extension */
+typedef struct mcp__task_reply {
+    mcp_json_mut *result; /* the result's fields; NULL: error below */
+    int64_t code;
+    const char *message;
+    mcp_call *resume; /* tasks/update answered the last input: run it after replying */
+} mcp__task_reply;
+/* Serves tasks/get, tasks/update and tasks/cancel. */
+MCP__HIDDEN void mcp__tasks_request(mcp_server *srv, mcp__method method, const mcp_json *params,
+                                    mcp_str principal, mcp_json_builder *b, mcp__task_reply *out);
+/* Runs the next round of a task whose inputs were all answered. */
+MCP__HIDDEN void mcp__task_resume(mcp_call *call);
+/* A task's call settled with the handler's status; takes over the handler's reference. */
+MCP__HIDDEN void mcp__task_settle(mcp_call *call, mcp_status status);
+MCP__HIDDEN void mcp__task_unref(mcp__task *t);
+/* Drops every task (server destruction). */
+MCP__HIDDEN void mcp__tasks_destroy(mcp_server *srv);
 
 /* small helpers */
 MCP__HIDDEN mcp_json_mut *mcp__mut_concat(mcp_json_builder *b, const mcp_allocator *alloc,
