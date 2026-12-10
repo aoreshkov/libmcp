@@ -397,14 +397,20 @@ mcp_status mcp_auth_grant_set_subject(mcp_auth_grant *grant, mcp_str subject)
         return MCP_ERR_INVALID_ARGUMENT;
     }
     if (subject.len > MCP__AUTH_MAX_GRANT) {
-        return MCP_ERR_LIMIT_EXCEEDED; /* before clearing: a failed call changes nothing */
+        return MCP_ERR_LIMIT_EXCEEDED;
     }
-    mcp__buf_clear(&grant->subject);
-    mcp_status st = mcp__buf_append(&grant->subject, subject.ptr, subject.len);
+    /* Copied aside first: a failed call leaves the old subject in place. */
+    mcp__buf copy;
+    mcp__buf_init(&copy, grant->subject.alloc, MCP__AUTH_MAX_GRANT);
+    mcp_status st = mcp__buf_append(&copy, subject.ptr, subject.len);
     if (st != MCP_OK) {
-        grant->failed = true; /* out of memory, with the old subject gone: 503 */
+        mcp__buf_dispose(&copy);
+        grant->failed = grant->failed || st == MCP_ERR_NO_MEMORY; /* answered 503 */
+        return st;
     }
-    return st;
+    mcp__buf_dispose(&grant->subject);
+    grant->subject = copy;
+    return MCP_OK;
 }
 
 mcp_status mcp_auth_grant_add_audience(mcp_auth_grant *grant, mcp_str audience)

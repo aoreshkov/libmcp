@@ -48,6 +48,15 @@ MCP__HIDDEN void mcp__oauth_parse_challenge(mcp_str header, mcp__bearer_challeng
  */
 MCP__HIDDEN bool mcp__oauth_resource_covers(mcp_str resource, mcp_str server_url);
 
+/*
+ * For fuzzing: takes @p prm, then @p as, as the Protected Resource Metadata
+ * and the authorization server metadata that discovery fetched for the server
+ * at @p server_url, without sending a request. MCP_OK if both are accepted;
+ * MCP_ERR_UNSUPPORTED without the HTTP client.
+ */
+MCP__HIDDEN mcp_status mcp__oauth_take_metadata(mcp_oauth_client *oc, const char *server_url,
+                                                mcp_str prm, mcp_str as);
+
 /* Whether bearer tokens may be sent to @p url: https, or http on a loopback host. */
 MCP__HIDDEN bool mcp__oauth_url_secure(const char *url);
 

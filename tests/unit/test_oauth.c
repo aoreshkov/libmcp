@@ -154,6 +154,7 @@ static char g_resource[96]; /* the MCP server's resource identifier */
 /* The code_challenge of the last authorization request, published by g_challenge_seq. */
 static char g_challenge[64];
 static atomic_int g_challenge_seq;
+static atomic_int g_as_no_rfc9207; /* the authorization server does not advertise iss */
 
 static void save_challenge(const char *challenge)
 {
@@ -286,9 +287,11 @@ static void serve_as(void *arg)
                            "{\"issuer\":\"%s\",\"authorization_endpoint\":\"%s/authorize\","
                            "\"token_endpoint\":\"%s/token\",\"registration_endpoint\":\"%s/"
                            "register\",\"code_challenge_methods_supported\":[\"S256\"],"
-                           "\"token_endpoint_auth_methods_supported\":[\"none\"],"
-                           "\"authorization_response_iss_parameter_supported\":true}",
-                           issuer, issuer, issuer, issuer);
+                           "\"token_endpoint_auth_methods_supported\":[\"none\"]%s}",
+                           issuer, issuer, issuer, issuer,
+                           atomic_load(&g_as_no_rfc9207) != 0
+                               ? ""
+                               : ",\"authorization_response_iss_parameter_supported\":true");
             reply(s, 200, json);
         } else if (strncmp(req, "POST /register ", 15) == 0) {
             atomic_fetch_add(&g_as.registrations, 1);
@@ -427,6 +430,7 @@ typedef enum {
     SPOIL_STATE,       /* a state from another flow */
     SPOIL_STATE_TWICE, /* the right state, and a second one */
     SPOIL_ISS,         /* an iss naming another issuer */
+    SPOIL_NO_ISS,      /* no iss */
     SPOIL_CHALLENGE,   /* the authorization server keeps a different challenge */
 } spoil_mode;
 static spoil_mode g_spoil;
@@ -484,8 +488,11 @@ static mcp_status approve(void *user, const char *url, const char *redirect_uri,
         state[0] = state[0] == 'A' ? 'B' : 'A';
     }
     unsigned iss_port = g_spoil == SPOIL_ISS ? (unsigned)g_as.port + 1u : (unsigned)g_as.port;
-    int n = snprintf(out, cap, "%s?code=the-code&state=%s&iss=http%%3A%%2F%%2F127.0.0.1%%3A%u%s",
-                     redirect_uri, state, iss_port, extra);
+    int n =
+        g_spoil == SPOIL_NO_ISS
+            ? snprintf(out, cap, "%s?code=the-code&state=%s", redirect_uri, state)
+            : snprintf(out, cap, "%s?code=the-code&state=%s&iss=http%%3A%%2F%%2F127.0.0.1%%3A%u%s",
+                       redirect_uri, state, iss_port, extra);
     return n > 0 && (size_t)n < cap ? MCP_OK : MCP_ERR_BUFFER_TOO_SMALL;
 }
 
@@ -688,6 +695,24 @@ UTEST(oauth, options_are_validated)
     o.client_metadata_url = NULL;
     o.redirect_uri = "http://127.0.0.1/callback#frag";
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    o.redirect_uri = "http://app.example/callback"; /* plain http off loopback */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    o.redirect_uri = "HTTP://app.example/callback";
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    o.redirect_uri = "/callback"; /* no scheme */
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    {
+        /* https, loopback http and private-use schemes are accepted. */
+        static const char *const ok[] = {"https://app.example/callback",
+                                         "http://localhost:8765/callback",
+                                         "http://[::1]:8765/callback", "com.example.app:/callback"};
+        for (size_t i = 0; i < sizeof ok / sizeof ok[0]; i++) {
+            o.redirect_uri = ok[i];
+            mcp_oauth_client *tmp = NULL;
+            EXPECT_EQ(MCP_OK, mcp_oauth_client_create(&o, &tmp));
+            mcp_oauth_client_destroy(tmp);
+        }
+    }
     o.redirect_uri = "http://127.0.0.1:8765/callback";
     mcp_oauth_credentials bad = {(uint32_t)sizeof(mcp_oauth_credentials), "https://as.example",
                                  NULL, NULL, NULL};
@@ -1070,6 +1095,7 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
         {SPOIL_STATE, "state does not match"},
         {SPOIL_STATE_TWICE, "repeats a parameter"},
         {SPOIL_ISS, "is not the issuer"},
+        {SPOIL_NO_ISS, "has no iss"}, /* although the metadata promised one */
     };
     for (size_t i = 0; i < sizeof spoiled / sizeof spoiled[0]; i++) {
         ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
@@ -1093,6 +1119,33 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     EXPECT_EQ(MCP_OK, mcp_oauth_client_authorize(oc, g_resource));
     EXPECT_EQ(grants + 1, atomic_load(&g_as.code_grants));
     mcp_oauth_client_destroy(oc);
+
+    /*
+     * An authorization server without RFC 9207: a redirect without iss is
+     * accepted, unless require_iss refuses such servers before the user is
+     * asked.
+     */
+    atomic_store(&g_as_no_rfc9207, 1);
+    g_spoil = SPOIL_NO_ISS;
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    EXPECT_EQ(MCP_OK, mcp_oauth_client_authorize(oc, g_resource));
+    EXPECT_EQ(grants + 2, atomic_load(&g_as.code_grants));
+    mcp_oauth_client_destroy(oc);
+    oo.require_iss = true;
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    int asked = g_authorizations;
+    g_log[0] = '\0';
+    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_oauth_client_authorize(oc, g_resource));
+    EXPECT_EQ(asked, g_authorizations);
+    EXPECT_TRUE(strstr(g_log, "RFC 9207") != NULL);
+    mcp_oauth_client_destroy(oc);
+    /* With the server advertising it, the same client goes ahead. */
+    atomic_store(&g_as_no_rfc9207, 0);
+    g_spoil = SPOIL_NONE;
+    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    EXPECT_EQ(MCP_OK, mcp_oauth_client_authorize(oc, g_resource));
+    mcp_oauth_client_destroy(oc);
+    oo.require_iss = false;
 
     atomic_store(&g_as.stop, 1);
     wake(g_as.port);
