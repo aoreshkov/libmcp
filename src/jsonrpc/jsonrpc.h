@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * JSON-RPC 2.0 message classification and envelopes (internal), restricted to
- * the MCP profile: ids are strings or integers (never null), params and results
- * are objects, and there is no batching.
+ * the MCP profile: ids are strings or integers, params and results are objects,
+ * and there is no batching. The one null id accepted is that of an error
+ * response to a message whose id could not be read.
  */
 #ifndef MCP_JSONRPC_H
 #define MCP_JSONRPC_H
@@ -26,6 +27,7 @@ typedef struct mcp__rpc_msg {
     const mcp_json *result; /* MCP__RPC_RESULT */
     const mcp_json *error;  /* MCP__RPC_ERROR */
     const char *reason;     /* MCP__RPC_INVALID: static English description */
+    bool response; /* no method, but a result or an error: never answered, even if invalid */
 } mcp__rpc_msg;
 
 /* True for a JSON string or an integer that fits int64. */

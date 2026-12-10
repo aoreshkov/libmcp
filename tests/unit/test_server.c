@@ -1703,3 +1703,31 @@ UTEST(server, deprecation_hook_reports_each_feature_once)
     EXPECT_EQ(4u, d.total);
     mcp_server_destroy(srv);
 }
+
+UTEST(server, malformed_responses_get_no_reply)
+{
+    mcp_server *srv = new_server(NULL);
+    ASSERT_TRUE(srv != NULL);
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    static const char *const responses[] = {
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":3}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":\"x\",\"message\":\"m\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{},\"error\":{}}",
+        "{\"jsonrpc\":\"1.0\",\"id\":5,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"m\"}}",
+    };
+    capture c = {0};
+    for (size_t i = 0; i < sizeof responses / sizeof responses[0]; i++) {
+        cap_reset(&c);
+        EXPECT_EQ(MCP_OK, dispatch(srv, &c, responses[i]));
+        EXPECT_EQ(0u, c.count);
+        EXPECT_EQ(1u, c.done);
+    }
+    /* A malformed request is still answered. */
+    cap_reset(&c);
+    EXPECT_EQ(MCP_OK, dispatch(srv, &c, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":3}"));
+    EXPECT_TRUE(strstr(cap_last(&c), "\"id\":5") != NULL);
+    EXPECT_TRUE(strstr(cap_last(&c), "-32600") != NULL);
+    cap_reset(&c);
+    mcp_server_destroy(srv);
+}

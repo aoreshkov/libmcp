@@ -8,8 +8,10 @@
  * Legacy-era sessions (2025-11-25 and earlier), once the engine reports one:
  * the `Mcp-Session-Id` of the initialize response goes on every later request
  * and a DELETE ends the session on destroy; a GET stream carries the server's
- * own messages; a response stream that breaks before its response is resumed
- * with a GET and `Last-Event-ID`, after the server's `retry` delay.
+ * own messages and is reopened when it ends (waiting longer after each failure;
+ * never after a 405, and after a 404 only for a new session); a response stream
+ * that breaks before its response is resumed with a GET and `Last-Event-ID`,
+ * after the server's `retry` delay.
  *
  * HTTP+SSE (2024-11-05) servers: when the initialize POST is refused with a
  * 4xx, a GET of the URL is tried. If it opens an event stream whose first event
@@ -45,12 +47,13 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
 #  include "platform.h"
 #  include "sse.h"
 
-#  define HC_DEFAULT_RETRY_MS 1000   /* reconnection delay without a `retry` field */
-#  define HC_MAX_RESUMES 16          /* resumptions of one exchange */
-#  define HC_DELETE_TIMEOUT_MS 2000L /* ending the session on destroy */
-#  define HC_MAX_AUTH 3              /* authorizations for one request */
-#  define HC_MAX_CHALLENGE 8192      /* WWW-Authenticate values kept */
-#  define HC_MAX_ENDPOINT 4096       /* the URL of an HTTP+SSE `endpoint` event */
+#  define HC_DEFAULT_RETRY_MS 1000       /* reconnection delay without a `retry` field */
+#  define HC_MAX_RESUMES 16              /* resumptions of one exchange */
+#  define HC_MAX_LISTEN_BACKOFF_MS 30000 /* longest wait before reopening a failed GET stream */
+#  define HC_DELETE_TIMEOUT_MS 2000L     /* ending the session on destroy */
+#  define HC_MAX_AUTH 3                  /* authorizations for one request */
+#  define HC_MAX_CHALLENGE 8192          /* WWW-Authenticate values kept */
+#  define HC_MAX_ENDPOINT 4096           /* the URL of an HTTP+SSE `endpoint` event */
 
 typedef struct hc_event {
     uint64_t exchange;
@@ -113,6 +116,7 @@ struct hc {
     mcp_client *client;
     CURLM *multi;
     char *url;
+    char *ca_file;            /* copy of the option; NULL: libcurl's default */
     struct curl_slist *extra; /* "Name: value" lines from the options */
     mcp_http_client_options o;
     size_t max;
@@ -121,9 +125,10 @@ struct hc {
     hc_event *tail;
     mcp_status failed; /* a queued event could not be allocated */
     /* Legacy session. */
-    char *session_id; /* NULL: none */
-    char *version;    /* protocol version of the session; NULL: modern era */
-    bool listen_off;  /* the server refused the GET stream */
+    char *session_id;      /* NULL: none */
+    char *version;         /* protocol version of the session; NULL: modern era */
+    bool listen_off;       /* the server does not offer the GET stream (405) */
+    unsigned listen_fails; /* GET streams that failed since the last one that opened */
     /* HTTP+SSE (2024-11-05). */
     bool sse;           /* the server spoke HTTP+SSE: POSTs go to the endpoint */
     bool sse_reported;  /* the deprecation was reported */
@@ -565,8 +570,8 @@ static mcp_status setup_easy(hc *t, hx *x, const char *custom)
 #  else
     SET(CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
 #  endif
-    if (t->o.ca_file != NULL) {
-        SET(CURLOPT_CAINFO, t->o.ca_file);
+    if (t->ca_file != NULL) {
+        SET(CURLOPT_CAINFO, t->ca_file);
     }
 #  undef SET
     if (r != CURLE_OK) {
@@ -886,9 +891,11 @@ static void finalize(hc *t, hx *x, CURLcode res)
         }
     }
     bool refused = (http == 401 || http == 403) && !answers;
-    /* 404 for the session: expired, unless the body answers this request (a JSON-RPC error). */
+    /* 404 for the session: expired, unless the body answers this request (a JSON-RPC error).
+       The session's GET stream keeps the id: the next request then gets the 404 too, and
+       the engine starts a new session for it. */
     bool expired = http == 404 && x->sent_session && t->session_id != NULL && !answers;
-    if (expired) {
+    if (expired && x->kind != HX_LISTEN) {
         mcp__free(t->alloc, t->session_id);
         t->session_id = NULL;
     }
@@ -909,15 +916,29 @@ static void finalize(hc *t, hx *x, CURLcode res)
         st = MCP_ERR_IO;
     }
     if (x->kind == HX_LISTEN) {
-        /* The session's stream: reconnect after a clean stream, give up on a refusal. */
-        bool again = ok_stream && x->err == MCP_OK && t->version != NULL;
+        /* The session's stream: reconnect once it ends. The server does not offer one
+           (405), or the session or endpoint is gone (404): stop; a new session opens it
+           again. Any other failure: try again, waiting longer each time. */
+        bool gone = res == CURLE_OK && (http == 404 || http == 405);
+        if (res == CURLE_OK && http == 405) {
+            t->listen_off = true;
+        }
+        uint64_t delay = retry_of(x);
+        if (ok_stream && x->err == MCP_OK) {
+            t->listen_fails = 0;
+        } else {
+            unsigned n = t->listen_fails < 5 ? t->listen_fails : 5;
+            uint64_t backoff = (uint64_t)HC_DEFAULT_RETRY_MS << n;
+            t->listen_fails += t->listen_fails < UINT_MAX;
+            if (backoff > HC_MAX_LISTEN_BACKOFF_MS) {
+                backoff = HC_MAX_LISTEN_BACKOFF_MS;
+            }
+            delay = delay > backoff ? delay : backoff;
+        }
+        bool again = !gone && t->version != NULL;
         char last[sizeof x->parser.last_id]; /* x is freed before the GET is opened */
         size_t last_len = x->parser.last_id_len;
         memcpy(last, x->parser.last_id, last_len);
-        uint64_t delay = retry_of(x);
-        if (!ok_stream) {
-            t->listen_off = true;
-        }
         unlink_hx(t, x);
         hx_free(t, x);
         if (again && find_listen(t) == NULL) {
@@ -1069,6 +1090,7 @@ static void h_session(void *ctx, mcp_str version)
     hc *t = ctx;
     mcp__free(t->alloc, t->version);
     t->version = NULL;
+    t->listen_fails = 0;
     hx *listen = find_listen(t);
     if (listen != NULL) {
         unlink_hx(t, listen);
@@ -1269,6 +1291,7 @@ static void h_destroy(void *ctx)
     mcp__free(t->alloc, t->endpoint);
     mcp__free(t->alloc, t->awaiting);
     mcp__free(t->alloc, t->url);
+    mcp__free(t->alloc, t->ca_file);
     mcp__free(t->alloc, t);
 }
 
@@ -1303,11 +1326,20 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
     t->o = o;
     t->o.headers = NULL;
     t->o.header_count = 0;
+    t->o.ca_file = NULL; /* copied below */
     t->max = t->o.max_message_bytes != 0 ? t->o.max_message_bytes : (size_t)16 << 20;
     t->url = mcp__malloc(alloc, ul + 1);
     mcp_status st = t->url != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
     if (st == MCP_OK) {
         memcpy(t->url, o.url, ul + 1);
+    }
+    if (st == MCP_OK && o.ca_file != NULL) {
+        size_t cl = strlen(o.ca_file);
+        t->ca_file = mcp__malloc(alloc, cl + 1);
+        st = t->ca_file != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
+        if (st == MCP_OK) {
+            memcpy(t->ca_file, o.ca_file, cl + 1);
+        }
     }
     for (size_t i = 0; st == MCP_OK && i < o.header_count; i++) {
         st = add_header(t, &t->extra, o.headers[i].name, o.headers[i].value);

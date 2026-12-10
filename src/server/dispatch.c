@@ -1662,8 +1662,12 @@ mcp_status mcp_server_dispatch(mcp_server *srv, const mcp_inbound *in, const mcp
         ex.id = msg.id;
         switch (msg.kind) {
         case MCP__RPC_INVALID:
-            ex_error2(&ex, MCP_RPC_INVALID_REQUEST, MCP_STR("Invalid Request: "),
-                      mcp_str_from_cstr(msg.reason));
+            /* A malformed response is dropped: replying could fail a request of the peer's
+               with the same id. */
+            if (!msg.response) {
+                ex_error2(&ex, MCP_RPC_INVALID_REQUEST, MCP_STR("Invalid Request: "),
+                          mcp_str_from_cstr(msg.reason));
+            }
             ex_done(&ex);
             break;
         case MCP__RPC_NOTIFICATION:
