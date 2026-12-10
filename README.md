@@ -8,7 +8,7 @@
 > [!IMPORTANT]
 > **Status: pre-alpha, no release yet.** Phases P0 to P4 of the [roadmap](docs/PLAN.md#9-phased-roadmap)
 > are done. Authorization (P5) is implemented and awaits a third-party review. P6 is in progress:
-> the server side of the Tasks extension is done. Community implementation of the
+> the Tasks extension is done. Community implementation of the
 > [Model Context Protocol](https://modelcontextprotocol.io). Not an official MCP SDK.
 > APIs will change until 1.0.
 
@@ -37,7 +37,7 @@ Design goals (see [docs/PLAN.md](docs/PLAN.md)):
 | 2025-11-25 peers: server sessions (stdio, HTTP `Mcp-Session-Id`, GET stream), input requests as server-to-client requests, client era probe and `initialize` fallback, SSE resumption | `mcp/server.h`, `mcp/client.h`, `mcp/http.h` | done (P4) |
 | Authorization: resource server (Protected Resource Metadata, Bearer challenges, a verify callback); OAuth 2.1 client (discovery, PKCE, CIMD, Dynamic Client Registration, step-up, refresh, token store callbacks) on libcurl; loopback redirect helper and browser launcher | `mcp/auth.h`, `mcp/oauth.h` | done (P5), review pending |
 | OpenTelemetry trace context in `_meta` and extension `_meta` members; deprecated protocol features flagged at compile time (`MCP_DEPRECATED`) and at run time (`on_deprecation` hooks) | `mcp/protocol.h`, `mcp/server.h`, `mcp/client.h` | done (P6) |
-| Tasks extension (`io.modelcontextprotocol/tasks`), server side: tools that run as tasks, `tasks/get`, `tasks/update`, `tasks/cancel`, input requests, TTL expiry, principal binding | `mcp/server.h` | done (P6); client side to come |
+| Tasks extension (`io.modelcontextprotocol/tasks`): tools that run as tasks, `tasks/get`, `tasks/update`, `tasks/cancel`, input requests, TTL expiry, principal binding; the client follows tasks to their result | `mcp/server.h`, `mcp/client.h` | done (P6); `notifications/tasks` to come |
 
 Conformance with the [MCP conformance suite](https://github.com/modelcontextprotocol/conformance)
 (`tests/conformance/`, CI jobs `conformance` and `conformance-client`):
