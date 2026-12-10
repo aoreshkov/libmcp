@@ -121,6 +121,28 @@ UTEST(stdio, oversized_line_is_rejected_and_skipped)
     ASSERT_TRUE(strstr(s.out, "\"id\":7,") != NULL);
 }
 
+UTEST(stdio, oversized_line_in_one_read_is_rejected)
+{
+    /* The whole line and the next arrive in one read: the limit still applies. */
+    static const char in[] = DISCOVER(5) "\n" DISCOVER(6) "\n";
+    io_script s = {0};
+    s.in = in;
+    s.in_len = sizeof in - 1;
+    s.chunk = sizeof in;
+    ASSERT_EQ(MCP_OK, run(&s, 100));
+    ASSERT_EQ((size_t)2, count_lines(s.out));
+    ASSERT_TRUE(strstr(s.out, "\"id\":5,") == NULL);
+    ASSERT_TRUE(strstr(s.out, "\"id\":6,") == NULL);
+    ASSERT_TRUE(strncmp(s.out, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,", 40) == 0);
+    /* A line exactly at the limit is served. */
+    s = (io_script){0};
+    s.in = in;
+    s.in_len = sizeof in - 1;
+    s.chunk = sizeof in;
+    ASSERT_EQ(MCP_OK, run(&s, sizeof DISCOVER(5) - 1));
+    ASSERT_TRUE(strstr(s.out, "\"id\":5,") != NULL);
+}
+
 UTEST(stdio, io_errors)
 {
     io_script s = {0};

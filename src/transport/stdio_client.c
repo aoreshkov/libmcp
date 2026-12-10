@@ -38,6 +38,7 @@
 #  include <pthread.h>
 #  include <signal.h>
 #  include <spawn.h>
+#  include <sys/socket.h>
 #  include <sys/types.h>
 #  include <sys/wait.h>
 #  include <time.h>
@@ -58,11 +59,25 @@ extern char **environ;
 #    define MCP__ENVIRON environ
 #  endif
 
-#  if (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))) ||      \
+/* MCP_HAVE_SPAWN_CHDIR comes from the build's check; the rest covers builds without it. */
+#  if defined(MCP_HAVE_SPAWN_CHDIR) ||                                                             \
+      (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))) ||      \
       defined(__APPLE__)
 #    define MCP__HAVE_SPAWN_CHDIR 1
 #  endif
+#  if defined(MCP_DECLARE_SPAWN_CHDIR)
+/* Hidden by _POSIX_C_SOURCE in some C libraries (FreeBSD). */
+int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *fa, const char *path);
+#  endif
 #endif
+
+/*
+ * Bytes queued for a server that is not reading its stdin, beyond which a
+ * send fails, and the reads one poll makes before it returns to let the
+ * client check its timeouts.
+ */
+#define MCP__STDIO_MAX_QUEUE ((size_t)32 * 1024 * 1024)
+enum { MAX_READS_PER_POLL = 16 };
 
 typedef struct stdio_tr {
     const mcp_allocator *alloc;
@@ -72,7 +87,7 @@ typedef struct stdio_tr {
     mcp__buf out;    /* queued bytes not yet handed to the pipe */
     size_t max_line;
     bool skipping; /* dropping the rest of an overlong line */
-    bool eof;
+    bool eof;      /* the server's output ended, or cannot be read further */
     uint32_t shutdown_ms;
 #if defined(_WIN32)
     HANDLE proc;  /* NULL: none */
@@ -89,8 +104,8 @@ typedef struct stdio_tr {
     char chunk[65536];
 #else
     pid_t pid; /* 0: no child (descriptor mode) */
-    int rfd;   /* the server's stdout */
-    int wfd;   /* the server's stdin; -1 once closed */
+    int rfd;   /* the server's stdout; -1: none */
+    int wfd;   /* the server's stdin; -1 once closed; may equal rfd (descriptor mode) */
 #endif
 } stdio_tr;
 
@@ -166,9 +181,21 @@ static bool writable(const stdio_tr *t)
     return t->wpipe != NULL;
 }
 
+static void cancel_io(HANDLE h, OVERLAPPED *ov, bool *pending);
+static void close_handle(HANDLE *h);
+
+/* Writing failed or is over: drop what is queued. Reading goes on until EOF. */
+static void close_write(stdio_tr *t)
+{
+    cancel_io(t->wpipe, &t->wov, &t->writing);
+    close_handle(&t->wpipe);
+    mcp__buf_clear(&t->wr);
+    mcp__buf_clear(&t->out);
+}
+
 /*
  * Completes the write in flight if it is done and starts the next one, until
- * a write is pending or nothing is left.
+ * a write is pending or nothing is left. A failed write closes the write side.
  */
 static mcp_status flush_out(stdio_tr *t)
 {
@@ -180,7 +207,7 @@ static mcp_status flush_out(stdio_tr *t)
                     return MCP_OK;
                 }
                 t->writing = false;
-                mcp__buf_clear(&t->wr);
+                close_write(t);
                 return MCP_ERR_IO;
             }
             t->writing = false;
@@ -202,7 +229,7 @@ static mcp_status flush_out(stdio_tr *t)
         DWORD len = t->wr.len > (size_t)MAX_WRITE ? (DWORD)MAX_WRITE : (DWORD)t->wr.len;
         if (!WriteFile(t->wpipe, t->wr.data, len, NULL, &t->wov) &&
             GetLastError() != ERROR_IO_PENDING) {
-            mcp__buf_clear(&t->wr);
+            close_write(t);
             return MCP_ERR_IO;
         }
         t->writing = true;
@@ -211,11 +238,12 @@ static mcp_status flush_out(stdio_tr *t)
 
 /*
  * Delivers what completed reads brought and keeps one read in flight. Sets
- * *got when bytes arrived.
+ * *got when bytes arrived. Returns after MAX_READS_PER_POLL reads, so a server
+ * that never stops writing cannot hold off the client's timeouts.
  */
 static mcp_status pump_read(stdio_tr *t, bool *got)
 {
-    for (;;) {
+    for (int reads = 0;;) {
         if (t->reading) {
             DWORD n = 0;
             if (!GetOverlappedResult(t->rpipe, &t->rov, &n, FALSE)) {
@@ -229,7 +257,10 @@ static mcp_status pump_read(stdio_tr *t, bool *got)
             t->reading = false;
             if (n != 0) {
                 *got = true;
-                MCP__TRY(mcp__buf_append(&t->in, t->chunk, n));
+                if (mcp__buf_append(&t->in, t->chunk, n) != MCP_OK) {
+                    t->eof = true; /* the bytes are lost: the rest of the stream is unusable */
+                    return MCP_ERR_NO_MEMORY;
+                }
                 MCP__TRY(deliver_lines(t));
             }
         }
@@ -241,6 +272,9 @@ static mcp_status pump_read(stdio_tr *t, bool *got)
             return MCP_ERR_IO;
         }
         t->reading = true;
+        if (++reads == MAX_READS_PER_POLL) {
+            return MCP_OK; /* with a read in flight, as on every other return */
+        }
     }
 }
 
@@ -250,7 +284,7 @@ static mcp_status t_poll(void *ctx, int timeout_ms)
     if (t->eof) {
         return MCP_ERR_IO;
     }
-    MCP__TRY(flush_out(t));
+    (void)flush_out(t); /* a failure closes the write side; what the server wrote is still read */
     bool got = false;
     MCP__TRY(pump_read(t, &got));
     if (got) {
@@ -266,7 +300,7 @@ static mcp_status t_poll(void *ctx, int timeout_ms)
     if (r == WAIT_FAILED) {
         return MCP_ERR_IO;
     }
-    MCP__TRY(flush_out(t));
+    (void)flush_out(t);
     return pump_read(t, &got);
 }
 
@@ -317,8 +351,7 @@ static void t_destroy(void *ctx)
         }
         (void)WaitForSingleObject(t->wev, (DWORD)(end - now));
     }
-    cancel_io(t->wpipe, &t->wov, &t->writing);
-    close_handle(&t->wpipe); /* EOF on the server's stdin: the polite request to exit */
+    close_write(t); /* EOF on the server's stdin: the polite request to exit */
     /* Windows has no SIGTERM to send console servers: after one wait, terminate. */
     if (t->proc != NULL && WaitForSingleObject(t->proc, t->shutdown_ms) != WAIT_OBJECT_0) {
         if (t->job == NULL || !TerminateJobObject(t->job, 1)) {
@@ -588,8 +621,10 @@ static void append_hex(wchar_t *buf, size_t *k, uint32_t v)
 
 /*
  * A pipe whose server end (ours) is overlapped and whose client end (the
- * child's) is an ordinary synchronous handle, made inheritable. The name is
- * random and the first instance is ours, so no other process can claim it.
+ * child's) is an ordinary synchronous handle. Neither is inheritable:
+ * create_process makes the child's end inheritable only for the moment it
+ * needs. The name is random and the first instance is ours, so no other
+ * process can claim it.
  */
 static mcp_status make_pipe(bool inbound, HANDLE *ours, HANDLE *theirs)
 {
@@ -617,10 +652,9 @@ static mcp_status make_pipe(bool inbound, HANDLE *ours, HANDLE *theirs)
     if (s == INVALID_HANDLE_VALUE) {
         return MCP_ERR_IO;
     }
-    SECURITY_ATTRIBUTES sa = {(DWORD)sizeof sa, NULL, TRUE};
     DWORD access =
         inbound ? (GENERIC_WRITE | FILE_READ_ATTRIBUTES) : (GENERIC_READ | FILE_WRITE_ATTRIBUTES);
-    HANDLE c = CreateFileW(name, access, 0, &sa, OPEN_EXISTING, 0, NULL);
+    HANDLE c = CreateFileW(name, access, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (c == INVALID_HANDLE_VALUE) {
         CloseHandle(s);
         return MCP_ERR_IO;
@@ -630,20 +664,19 @@ static mcp_status make_pipe(bool inbound, HANDLE *ours, HANDLE *theirs)
     return MCP_OK;
 }
 
-/* An inheritable handle for the server's stderr: ours, or NUL. */
+/* A handle for the server's stderr (not yet inheritable): ours, or NUL. */
 static HANDLE stderr_for_child(bool discard)
 {
     if (!discard) {
         HANDLE e = GetStdHandle(STD_ERROR_HANDLE);
         HANDLE dup = NULL;
         if (e != NULL && e != INVALID_HANDLE_VALUE &&
-            DuplicateHandle(GetCurrentProcess(), e, GetCurrentProcess(), &dup, 0, TRUE,
+            DuplicateHandle(GetCurrentProcess(), e, GetCurrentProcess(), &dup, 0, FALSE,
                             DUPLICATE_SAME_ACCESS)) {
             return dup;
         }
     }
-    SECURITY_ATTRIBUTES sa = {(DWORD)sizeof sa, NULL, TRUE};
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                              OPEN_EXISTING, 0, NULL);
     return nul != INVALID_HANDLE_VALUE ? nul : NULL;
 }
@@ -680,12 +713,27 @@ static mcp_status launch_error(DWORD e)
     }
 }
 
+/* Sets or clears the inherit flag on each handle; false if one could not be set. */
+static bool set_inherit(HANDLE *h, size_t n, bool on)
+{
+    bool ok = true;
+    for (size_t i = 0; i < n; i++) {
+        ok = SetHandleInformation(h[i], HANDLE_FLAG_INHERIT, on ? HANDLE_FLAG_INHERIT : 0) && ok;
+    }
+    return ok;
+}
+
 /* Starts the process suspended, places it in the job, then lets it run. */
 static mcp_status create_process(stdio_tr *t, wchar_t *app, wchar_t *cmdline, wchar_t *env,
                                  const wchar_t *cwd, HANDLE child_in, HANDLE child_out,
                                  HANDLE child_err)
 {
-    /* Only these three handles reach the server, even if other threads spawn too. */
+    /*
+     * Only these three handles reach the server, even if other threads spawn
+     * too. They are inheritable only while CreateProcessW runs, so a process
+     * another thread starts with every inheritable handle is unlikely to get
+     * them; HANDLE_LIST needs them inheritable, so the window cannot be closed.
+     */
     HANDLE inherit[3] = {child_in, child_out, child_err};
     SIZE_T size = 0;
     (void)InitializeProcThreadAttributeList(NULL, 1, 0, &size);
@@ -717,10 +765,13 @@ static mcp_status create_process(stdio_tr *t, wchar_t *app, wchar_t *cmdline, wc
         if (GetConsoleWindow() == NULL) {
             flags |= CREATE_NO_WINDOW; /* no console of our own: do not pop one up for the server */
         }
-        if (!CreateProcessW(app, cmdline, NULL, NULL, TRUE, flags, env, cwd, &si.StartupInfo,
-                            &pi)) {
+        if (!set_inherit(inherit, 3, true)) {
+            st = MCP_ERR_IO;
+        } else if (!CreateProcessW(app, cmdline, NULL, NULL, TRUE, flags, env, cwd, &si.StartupInfo,
+                                   &pi)) {
             st = launch_error(GetLastError());
         }
+        (void)set_inherit(inherit, 3, false);
     }
     DeleteProcThreadAttributeList(list);
     mcp__free(t->alloc, list);
@@ -886,7 +937,25 @@ static ssize_t write_nosigpipe(int fd, const void *buf, size_t len)
     return n;
 }
 
-/* Writes what the pipe takes now. */
+/*
+ * Writing failed or is over: drop what is queued. Reading goes on until EOF.
+ * A descriptor that also reads is only shut down for writing (a no-op unless
+ * it is a socket); it is closed with the read side.
+ */
+static void close_write(stdio_tr *t)
+{
+    if (t->wfd >= 0) {
+        if (t->wfd == t->rfd) {
+            (void)shutdown(t->wfd, SHUT_WR);
+        } else {
+            close(t->wfd);
+        }
+        t->wfd = -1;
+    }
+    mcp__buf_clear(&t->out);
+}
+
+/* Writes what the pipe takes now. A failed write closes the write side. */
 static mcp_status flush_out(stdio_tr *t)
 {
     while (t->out.len != 0) {
@@ -905,6 +974,7 @@ static mcp_status flush_out(stdio_tr *t)
             ) {
                 return MCP_OK;
             }
+            close_write(t); /* EPIPE: the server stopped reading, but may still be writing */
             return MCP_ERR_IO;
         }
         mcp__buf_consume(&t->out, (size_t)n);
@@ -912,14 +982,22 @@ static mcp_status flush_out(stdio_tr *t)
     return MCP_OK;
 }
 
+/*
+ * Reads until the pipe is empty, or MAX_READS_PER_POLL reads, so a server that
+ * never stops writing cannot hold off the client's timeouts.
+ */
 static mcp_status read_some(stdio_tr *t)
 {
     char chunk[65536];
-    for (;;) {
+    for (int reads = 0; reads < MAX_READS_PER_POLL;) {
         ssize_t n = read(t->rfd, chunk, sizeof chunk);
         if (n > 0) {
-            MCP__TRY(mcp__buf_append(&t->in, chunk, (size_t)n));
+            if (mcp__buf_append(&t->in, chunk, (size_t)n) != MCP_OK) {
+                t->eof = true; /* the bytes are lost: the rest of the stream is unusable */
+                return MCP_ERR_NO_MEMORY;
+            }
             MCP__TRY(deliver_lines(t));
+            reads++;
             continue;
         }
         if (n == 0) {
@@ -939,6 +1017,7 @@ static mcp_status read_some(stdio_tr *t)
         t->eof = true;
         return MCP_ERR_IO;
     }
+    return MCP_OK;
 }
 
 static mcp_status t_poll(void *ctx, int timeout_ms)
@@ -958,7 +1037,8 @@ static mcp_status t_poll(void *ctx, int timeout_ms)
         return errno == EINTR ? MCP_OK : MCP_ERR_IO;
     }
     if (n == 2 && (p[1].revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
-        MCP__TRY(flush_out(t));
+        (void)flush_out(
+            t); /* a failure closes the write side; what the server wrote is still read */
     }
     if ((p[0].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
         return read_some(t);
@@ -992,9 +1072,7 @@ static void t_destroy(void *ctx)
         struct pollfd p = {t->wfd, POLLOUT, 0};
         (void)poll(&p, 1, 10);
     }
-    if (t->wfd >= 0) {
-        close(t->wfd); /* EOF on the server's stdin: the polite request to exit */
-    }
+    close_write(t); /* EOF on the server's stdin: the polite request to exit */
     if (t->pid > 0 && !wait_exit(t->pid, t->shutdown_ms)) {
         kill(t->pid, SIGTERM);
         if (!wait_exit(t->pid, t->shutdown_ms)) {
@@ -1004,7 +1082,9 @@ static void t_destroy(void *ctx)
             }
         }
     }
-    close(t->rfd);
+    if (t->rfd >= 0) {
+        close(t->rfd);
+    }
     mcp__buf_dispose(&t->in);
     mcp__buf_dispose(&t->out);
     mcp__free(t->alloc, t);
@@ -1044,7 +1124,7 @@ static mcp_status spawn(stdio_tr *t, const mcp_stdio_client_options *o)
 #  if defined(MCP__HAVE_SPAWN_CHDIR)
             e = posix_spawn_file_actions_addchdir_np(&fa, o->cwd);
 #  else
-            st = MCP_ERR_UNSUPPORTED;
+            st = MCP_ERR_UNSUPPORTED; /* documented with the option */
 #  endif
         }
         /* The server starts with default SIGPIPE handling and no blocked signals. */
@@ -1102,12 +1182,13 @@ static mcp_status init_platform(stdio_tr *t, const mcp_stdio_client_options *o)
     if (o->argv != NULL) {
         st = spawn(t, o);
     } else {
-        t->rfd = o->read_fd;
-        t->wfd = o->write_fd;
-        st = set_flags(t->rfd, true) && set_flags(t->wfd, true) ? MCP_OK : MCP_ERR_IO;
-        if (st != MCP_OK) {
-            close(t->rfd);
-            close(t->wfd);
+        /* The descriptors become the transport's only on success. */
+        bool ok = set_flags(o->read_fd, true) &&
+                  (o->write_fd == o->read_fd || set_flags(o->write_fd, true));
+        st = ok ? MCP_OK : MCP_ERR_IO;
+        if (ok) {
+            t->rfd = o->read_fd;
+            t->wfd = o->write_fd;
         }
     }
     if (st != MCP_OK) {
@@ -1127,6 +1208,15 @@ static mcp_status t_send(void *ctx, const mcp_client_message *msg)
     }
     if (memchr(msg->body.ptr, '\n', msg->body.len) != NULL) {
         return MCP_ERR_INVALID_ARGUMENT; /* never happens: messages are compact */
+    }
+    /* A server that does not read its stdin cannot make the queue grow without bound. */
+    size_t queued = t->out.len;
+#if defined(_WIN32)
+    queued += t->wr.len;
+#endif
+    if (queued != 0 &&
+        (queued >= MCP__STDIO_MAX_QUEUE || msg->body.len >= MCP__STDIO_MAX_QUEUE - queued)) {
+        return MCP_ERR_LIMIT_EXCEEDED;
     }
     /* All or nothing: a body without its newline would run into the next message. */
     MCP__TRY(mcp__buf_reserve(&t->out, msg->body.len + 1));

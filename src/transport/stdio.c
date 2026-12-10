@@ -224,7 +224,11 @@ mcp_status mcp_stdio_serve(mcp_server *srv, const mcp_stdio_options *options)
             if (buf.data[i] != '\n') {
                 continue;
             }
-            if (!skipping) {
+            if (skipping) {
+                /* the end of a line already rejected */
+            } else if (i - start > s.o.max_line_bytes) {
+                reject_oversized(&s); /* a whole overlong line arrived in one read */
+            } else {
                 dispatch_line(srv, &s, conn, session, (mcp_str){buf.data + start, i - start});
             }
             skipping = false;
