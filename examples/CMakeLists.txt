@@ -14,3 +14,24 @@ if(MCP_HAS_HTTP_CLIENT)
   target_link_libraries(everything_client PRIVATE CURL::libcurl) # the headless authorization
 endif()
 mcp_target_warnings(everything_client)
+
+add_executable(stdio_client stdio_client/main.c)
+target_link_libraries(stdio_client PRIVATE mcp::mcp)
+mcp_target_warnings(stdio_client)
+
+add_executable(tasks tasks/main.c)
+target_link_libraries(tasks PRIVATE mcp::mcp Threads::Threads)
+mcp_target_warnings(tasks)
+
+add_executable(subscriptions subscriptions/main.c)
+target_link_libraries(subscriptions PRIVATE mcp::mcp)
+mcp_target_warnings(subscriptions)
+
+add_executable(http_server http_server/main.c)
+target_link_libraries(http_server PRIVATE mcp::mcp)
+mcp_target_warnings(http_server)
+
+add_executable(http_client http_client/main.c) # reports MCP_ERR_UNSUPPORTED without libcurl
+target_link_libraries(http_client PRIVATE mcp::mcp)
+mcp_target_warnings(http_client)
+

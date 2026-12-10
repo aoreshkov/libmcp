@@ -56,6 +56,8 @@ Migration notes for code written against earlier snapshots of `main`:
 
 ### Added
 
+- Examples: `stdio_client`, `http_server` (with OAuth bearer-token protection), `http_client`
+  (with OAuth in the browser), `tasks` and `subscriptions`. The self-contained ones run as tests.
 - `mcp_client_complete`: a typed starter for `completion/complete`, for a prompt or resource
   template argument with optional `context.arguments`.
 - `MCP_RPC_URL_ELICITATION_REQUIRED` (`-32042`) and `MCP_NOTIFICATION_ELICITATION_COMPLETE`, for

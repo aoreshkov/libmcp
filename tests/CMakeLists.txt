@@ -181,6 +181,25 @@ if(TARGET hello_stdio_server)
   endforeach()
 endif()
 
+# ---- Examples as smoke tests: the self-contained ones run to the end ---------------
+# A pass regex makes CTest ignore the exit code, so each matches a line printed only on success.
+if(TARGET stdio_client AND TARGET hello_stdio_server)
+  add_test(NAME example_stdio_client
+    COMMAND stdio_client "$<TARGET_FILE:hello_stdio_server>")
+  set_tests_properties(example_stdio_client PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"values\":\\[\"Ada\",\"Alan\"\\]" TIMEOUT 60)
+endif()
+if(TARGET tasks)
+  add_test(NAME example_tasks COMMAND tasks)
+  set_tests_properties(example_tasks PROPERTIES
+    PASS_REGULAR_EXPRESSION "result: render complete: 3 parts[\r\n]" TIMEOUT 60)
+endif()
+if(TARGET subscriptions)
+  add_test(NAME example_subscriptions COMMAND subscriptions)
+  set_tests_properties(example_subscriptions PROPERTIES
+    PASS_REGULAR_EXPRESSION "done: 1 update\\(s\\), 1 list change\\(s\\)" TIMEOUT 60)
+endif()
+
 # ---- Install tree: pkg-config, exported targets, a find_package consumer ----------
 # Skipped for instrumented builds (the consumer would need the same runtime flags),
 # cross builds (the consumer could not run) and absolute install dirs (the test

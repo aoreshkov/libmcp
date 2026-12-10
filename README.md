@@ -117,8 +117,21 @@ int main(void)
 ```
 
 Run it behind a reverse proxy in production; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
-[`examples/everything_server`](examples/everything_server/main.c) exercises every server
-feature, and [`examples/hello_stdio_server`](examples/hello_stdio_server/main.c) serves stdio.
+
+### Examples
+
+Each example in [`examples/`](examples) is one short, commented program, built with the library.
+The self-contained ones also run as tests.
+
+| Example | Shows |
+| --- | --- |
+| [`hello_stdio_server`](examples/hello_stdio_server/main.c) | A server over stdio: tools (text, structured output, tool errors), elicitation as a multi round-trip request, progress, a resource, a resource template, a prompt, completions |
+| [`stdio_client`](examples/stdio_client/main.c) | A client that launches a server: lists and calls tools, answers an elicitation, follows progress, reads a resource, gets a prompt, asks for completions |
+| [`http_server`](examples/http_server/main.c) | The built-in Streamable HTTP server, graceful stop on a signal, resource update notifications, and OAuth bearer-token protection with a per-tool scope |
+| [`http_client`](examples/http_client/main.c) | A Streamable HTTP client (libcurl), with OAuth authorization in the browser through the loopback redirect helper |
+| [`tasks`](examples/tasks/main.c) | The Tasks extension: a tool that answers with a task and finishes it on a worker thread, and a client that follows it |
+| [`subscriptions`](examples/subscriptions/main.c) | `subscriptions/listen`: a resource update and a tool list change reaching a client |
+| [`everything_server`](examples/everything_server/main.c), [`everything_client`](examples/everything_client/main.c) | The conformance fixtures: every feature, in the shapes the conformance suite asks for |
 
 ## Conventions
 
