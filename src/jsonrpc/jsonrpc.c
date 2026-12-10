@@ -33,6 +33,9 @@ void mcp__rpc_classify(const mcp_json *root, mcp__rpc_msg *out)
     if (id != NULL && mcp__rpc_id_valid(id)) {
         out->id = id;
     }
+    out->response = mcp_json_obj_get(root, MCP_STR("method")) == NULL &&
+                    (mcp_json_obj_get(root, MCP_STR("result")) != NULL ||
+                     mcp_json_obj_get(root, MCP_STR("error")) != NULL);
 
     mcp_str version;
     if (mcp_json_get_string(mcp_json_obj_get(root, MCP_STR("jsonrpc")), &version) != MCP_OK ||
@@ -90,8 +93,9 @@ void mcp__rpc_classify(const mcp_json *root, mcp__rpc_msg *out)
             invalid(out, "error must be an object with an integer code and a string message");
             return;
         }
-        if (id != NULL && out->id == NULL) {
-            invalid(out, "id must be a string or an integer");
+        /* null: the peer could not read the id of the message it refuses. */
+        if (id != NULL && out->id == NULL && mcp_json_type_of(id) != MCP_JSON_NULL) {
+            invalid(out, "id must be a string, an integer or null");
             return;
         }
         out->error = error;

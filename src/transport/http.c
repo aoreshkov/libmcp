@@ -361,7 +361,11 @@ static const mcp_header sse_headers[] = {
     {MCP_STR_INIT("X-Accel-Buffering"), MCP_STR_INIT("no")},
 };
 
-/* A complete response with an optional JSON-RPC error body (id null). */
+/*
+ * A complete response with an optional JSON-RPC error body. It has no "id": it
+ * answers the HTTP request, not a JSON-RPC one (the schema allows no null id),
+ * and a client must not take it for the answer to a request it sent.
+ */
 static void respond_simple(const mcp_http_responder *res, int status, const char *message,
                            const mcp_header *extra, size_t extra_count)
 {
@@ -375,7 +379,7 @@ static void respond_simple(const mcp_http_responder *res, int status, const char
     if (message != NULL) {
         /* `message` is a static string without characters that need escaping. */
         int k = snprintf(body, sizeof body,
-                         "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,"
+                         "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,"
                          "\"message\":\"%s\"}}",
                          message);
         if (k > 0 && (size_t)k < sizeof body) {

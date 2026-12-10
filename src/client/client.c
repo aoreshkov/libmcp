@@ -2695,8 +2695,17 @@ mcp_status mcp_client_deliver(mcp_client *c, uint64_t exchange, mcp_str message)
     switch (m.kind) {
     case MCP__RPC_RESULT:
     case MCP__RPC_ERROR: {
+        /* An error with a null id answers the exchange's request, if it has one. */
         mcp_client_request *rq = find_sent(c, m.id, exchange);
         if (rq == NULL) {
+            mcp_str why = {NULL, 0};
+            if (m.kind == MCP__RPC_ERROR && m.id == NULL) {
+                if (mcp_json_get_string(mcp_json_obj_get(m.error, MCP_STR("message")), &why) !=
+                    MCP_OK) {
+                    why = (mcp_str){NULL, 0};
+                }
+                mcp__client_warn(c, "the server reported an error without an id", why, NULL);
+            }
             mcp_json_doc_free(doc);
             return MCP_OK; /* late or unknown: the request is gone */
         }

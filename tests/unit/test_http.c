@@ -598,7 +598,7 @@ UTEST(http_adapter, legacy_sessions)
     mcp_server_destroy(srv);
 }
 
-UTEST(http_adapter, transport_errors_have_a_null_id)
+UTEST(http_adapter, transport_errors_have_no_id)
 {
     mcp_server *srv = make_server();
     ASSERT_TRUE(srv != NULL);
@@ -611,12 +611,13 @@ UTEST(http_adapter, transport_errors_have_a_null_id)
     rb_hdr(&b, "Mcp-Session-Id", "0123456789abcdef0123456789abcdef");
     resp_init(&r);
     EXPECT_EQ(406, handle(ep, &b, &r));
-    EXPECT_TRUE(strstr(r.body, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{") == r.body);
+    EXPECT_TRUE(strstr(r.body, "{\"jsonrpc\":\"2.0\",\"error\":{") == r.body);
     rb_legacy(&b, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
               "0123456789abcdef0123456789abcdef");
     resp_init(&r);
     EXPECT_EQ(404, handle(ep, &b, &r));
-    EXPECT_TRUE(strstr(r.body, "\"id\":null") != NULL);
+    EXPECT_TRUE(strstr(r.body, "\"error\":{") != NULL);
+    EXPECT_TRUE(strstr(r.body, "\"id\"") == NULL);
     mcp_http_endpoint_destroy(ep);
     mcp_server_destroy(srv);
 }

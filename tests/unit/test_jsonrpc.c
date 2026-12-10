@@ -56,6 +56,36 @@ UTEST(jsonrpc, classification)
     }
 }
 
+UTEST(jsonrpc, null_id_errors_and_malformed_responses)
+{
+    static const struct {
+        const char *text;
+        mcp__rpc_kind kind;
+        bool response; /* shaped like a response */
+    } cases[] = {
+        /* The peer could not read the id of what it refuses. */
+        {"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"m\"}}",
+         MCP__RPC_ERROR, true},
+        {"{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}", MCP__RPC_INVALID, true},
+        {"{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":3}", MCP__RPC_INVALID, true},
+        {"{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{}}", MCP__RPC_INVALID, true},
+        {"{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{},\"result\":{}}", MCP__RPC_INVALID, true},
+        {"{\"jsonrpc\":\"1.0\",\"id\":5,\"result\":{}}", MCP__RPC_INVALID, true},
+        {"{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":1,\"message\":\"m\"},"
+         "\"method\":3}",
+         MCP__RPC_INVALID, false},
+        {"{\"jsonrpc\":\"2.0\",\"id\":5}", MCP__RPC_INVALID, false},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        mcp__rpc_msg msg;
+        mcp_json_doc *doc = NULL;
+        EXPECT_EQ((int)cases[i].kind, (int)classify(cases[i].text, &msg, &doc));
+        EXPECT_EQ(cases[i].response, msg.response);
+        EXPECT_TRUE(msg.kind != MCP__RPC_ERROR || msg.id == NULL);
+        mcp_json_doc_free(doc);
+    }
+}
+
 UTEST(jsonrpc, envelopes)
 {
     mcp_json_builder *b = NULL;

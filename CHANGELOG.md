@@ -14,6 +14,16 @@ Nothing has been released yet. The first release will be 0.1.0.
 
 Migration notes for code written against earlier snapshots of `main`:
 
+- The JSON-RPC error body of an HTTP-level refusal (404 unknown session, 406, 415, 413, ...) has no
+  `"id"` member instead of `"id": null`: both supported schemas allow the id to be left out of
+  an error response, and neither allows null. The client accepts either form, and fails the
+  request of that exchange with the error.
+- A malformed message that looks like a response (no `method`, but a `result` or `error`) is
+  dropped without an answer, instead of getting an Invalid Request error with its id.
+- `mcp_http_client_options.ca_file` is copied at create, like `url`.
+- The HTTP client reopens the session's GET stream after any failure except 405, waiting from
+  1 s up to 30 s between tries, and after a 404 on that stream keeps the session id, so the next
+  request starts a new session.
 - `mcp_server_options.limits` and `mcp_client_options.limits` are now `const mcp_json_limits *`,
   and `mcp_http_server_options.http` is `const mcp_http_options *`. NULL means the defaults, and
   create copies the struct. Instead of `o.limits.max_depth = 32;`, set up an `mcp_json_limits`

@@ -436,6 +436,12 @@ typedef struct fake {
     atomic_int stop;
     int listen_streams;     /* the first GETs: a stream with an event id, then closed */
     bool break_call;        /* tools/call: a stream with an event id, closed before the result */
+    int bad_get;            /* the GET (counted from 1) answered with bad_status; 0: none */
+    int bad_status;         /* 404 also expires session s1 */
+    int retry_ms;           /* the `retry` of the listen streams; 0: 1 */
+    bool strict;            /* a POST needs a session: none 400, expired 404 */
+    atomic_int expired;     /* session s1 has expired */
+    atomic_int inits;       /* initialize requests answered (s1, then s2) */
     atomic_int gets;        /* GETs answered */
     char last_event_id[64]; /* the Last-Event-ID of the latest GET; written before gets grows */
     atomic_int armed;       /* the broken tools/call stream was sent */
@@ -510,6 +516,7 @@ static void serve_fake(void *arg)
     fake *f = arg;
     char body[512];
     char id[32];
+    int streams = 0; /* listen streams sent */
     while (!atomic_load(&f->stop)) {
         tsock s = accept(f->listener, NULL, NULL);
         if (s == TBAD) {
@@ -530,14 +537,25 @@ static void serve_fake(void *arg)
                 id[n] = '\0';
             }
         }
+        char sid[64];
+        header_value(f->req, "\r\nMcp-Session-Id: ", sid, sizeof sid);
+        bool stale = atomic_load(&f->expired) && strcmp(sid, "s1") == 0;
         if (strncmp(f->req, "GET ", 4) == 0) {
             header_value(f->req, "\r\nLast-Event-ID: ", f->last_event_id, sizeof f->last_event_id);
-            if (atomic_load(&f->gets) < f->listen_streams) {
-                reply(s, 200, "", "text/event-stream", "id: abc\nretry: 1\ndata: " NOTE "\n\n");
+            /* Counted before the reply, so a test that has its answer sees the count. */
+            if (atomic_fetch_add(&f->gets, 1) + 1 == f->bad_get) {
+                if (f->bad_status == 404) {
+                    atomic_store(&f->expired, 1);
+                }
+                reply(s, f->bad_status, "", "text/plain", "");
+            } else if (streams < f->listen_streams) {
+                streams++;
+                (void)snprintf(body, sizeof body, "id: abc\nretry: %d\ndata: " NOTE "\n\n",
+                               f->retry_ms != 0 ? f->retry_ms : 1);
+                reply(s, 200, "", "text/event-stream", body);
             } else {
                 reply(s, 405, "", "text/plain", "");
             }
-            atomic_fetch_add(&f->gets, 1);
         } else if (strncmp(f->req, "DELETE ", 7) == 0) {
             reply(s, 200, "", "text/plain", "");
         } else if (strstr(f->req, "\"method\":\"initialize\"") != NULL) {
@@ -546,7 +564,12 @@ static void serve_fake(void *arg)
                            "\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{"
                            "\"name\":\"fake\",\"version\":\"1\"}}}",
                            id);
-            reply(s, 200, "Mcp-Session-Id: s1\r\n", "application/json", body);
+            reply(s, 200,
+                  atomic_fetch_add(&f->inits, 1) == 0 ? "Mcp-Session-Id: s1\r\n"
+                                                      : "Mcp-Session-Id: s2\r\n",
+                  "application/json", body);
+        } else if (f->strict && (sid[0] == '\0' || stale)) {
+            reply(s, stale ? 404 : 400, "", "text/plain", "");
         } else if (f->break_call && strstr(f->req, "\"method\":\"tools/call\"") != NULL) {
             atomic_store(&f->armed, 1);
             reply(s, 200, "", "text/event-stream", "id: e1\nretry: 1\ndata: " NOTE "\n\n");
@@ -560,12 +583,18 @@ static void serve_fake(void *arg)
     }
 }
 
-static fake *fake_start(int listen_streams, bool break_call)
+/* The scripted server with all its settings (see struct fake), set before its thread starts. */
+static fake *fake_start_with(int listen_streams, bool break_call, int bad_get, int bad_status,
+                             int retry_ms, bool strict)
 {
     fake *f = &g_fake;
     memset(f, 0, sizeof *f);
     f->listen_streams = listen_streams;
     f->break_call = break_call;
+    f->bad_get = bad_get;
+    f->bad_status = bad_status;
+    f->retry_ms = retry_ms;
+    f->strict = strict;
 #  if defined(_WIN32)
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -589,6 +618,11 @@ static fake *fake_start(int listen_streams, bool break_call)
     }
     f->port = ntohs(a.sin_port);
     return f;
+}
+
+static fake *fake_start(int listen_streams, bool break_call)
+{
+    return fake_start_with(listen_streams, break_call, 0, 0, 0, false);
 }
 
 static void fake_stop(fake *f)
@@ -666,6 +700,52 @@ UTEST(http_client, session_stream_resumes_after_last_event_id)
     }
     EXPECT_EQ(2, atomic_load(&f->gets));
     EXPECT_STREQ("abc", f->last_event_id);
+    mcp_client_destroy(c);
+    fake_stop(f);
+}
+
+UTEST(http_client, session_404_on_the_stream_starts_a_new_session)
+{
+    /* A stream that ends, then the session expires: the GET that reopens it gets a 404. */
+    fake *f = fake_start_with(1, false, 2, 404, 200, true);
+    ASSERT_TRUE(f != NULL);
+    mcp_client *c = fake_client(f, 2000, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    EXPECT_EQ(0, atomic_load(&f->expired)); /* the first ping ran on s1 */
+    for (int i = 0; i < 400 && atomic_load(&f->gets) < 2; i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 5));
+    }
+    EXPECT_EQ(1, atomic_load(&f->expired));
+    for (int i = 0; i < 20; i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 5)); /* the client sees the 404 */
+    }
+    /* The next request still names s1, gets its 404 and runs on a new session. */
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    EXPECT_EQ(2, atomic_load(&f->inits));
+    mcp_client_destroy(c);
+    fake_stop(f);
+}
+
+UTEST(http_client, failed_session_stream_is_opened_again)
+{
+    fake *f = fake_start_with(1, false, 1, 500, 0, false); /* a transient failure, then a stream */
+    ASSERT_TRUE(f != NULL);
+    mcp_client *c = fake_client(f, 2000, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    for (int i = 0; i < 1000 && atomic_load(&f->gets) < 2; i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 5));
+    }
+    EXPECT_GE(atomic_load(&f->gets), 2);
     mcp_client_destroy(c);
     fake_stop(f);
 }
@@ -811,6 +891,7 @@ static void serve_sfake(void *arg)
             }
             f->stream = s;
             f->session++;
+            atomic_fetch_add(&f->gets, 1); /* before the endpoint event the client acts on */
             ssend(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                      "Cache-Control: no-cache\r\n\r\n");
             if (f->no_endpoint) {
@@ -821,7 +902,6 @@ static void serve_sfake(void *arg)
                 (void)snprintf(path, sizeof path, "/messages?session=%d", f->session);
                 sfake_event(f, "endpoint", path);
             }
-            atomic_fetch_add(&f->gets, 1);
             continue; /* kept open */
         }
         if (strncmp(f->req, "POST /mcp ", 10) == 0) {

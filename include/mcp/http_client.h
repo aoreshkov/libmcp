@@ -35,7 +35,7 @@ typedef struct mcp_http_client_options {
     size_t header_count;
     uint32_t connect_timeout_ms; /**< 0: 10 s. At most INT32_MAX (about 24.8 days). */
     size_t max_message_bytes;    /**< A JSON body or one SSE event. 0: 16 MiB. */
-    const char *ca_file;         /**< CA bundle for HTTPS. NULL: libcurl's default. */
+    const char *ca_file;         /**< CA bundle for HTTPS. NULL: libcurl's default. Copied. */
     /**
      * Called with each new `CURL *` easy handle before it starts, to set
      * further libcurl options (proxy, client certificate, ...). Optional.
