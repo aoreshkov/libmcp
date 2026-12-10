@@ -198,7 +198,7 @@ mcp_str mcp_session_protocol_version(const mcp_session *s)
 /* ------------------------------------------------------------------------- */
 
 mcp_status mcp__session_activate(mcp_session *s, mcp_str version, const mcp_json *caps,
-                                 const mcp_json *client_info)
+                                 const mcp_json *client_info, unsigned server_caps)
 {
     mcp_server *srv = s->srv;
     if (version.len >= sizeof s->version) {
@@ -231,6 +231,7 @@ mcp_status mcp__session_activate(mcp_session *s, mcp_str version, const mcp_json
     s->caps = mcp_json_obj_get(mcp_json_doc_root(doc), MCP_STR("capabilities"));
     s->client_info = mcp_json_obj_get(mcp_json_doc_root(doc), MCP_STR("clientInfo"));
     s->caps_bits = mcp__client_caps_bits(s->caps);
+    s->server_caps = server_caps;
     s->active = true;
     mcp__spin_unlock(&s->lock);
 

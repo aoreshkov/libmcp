@@ -53,6 +53,12 @@ Migration notes for code written against earlier snapshots of `main`:
   rebuild against the new headers.
 - `mcp_auth_resource_options.ctx` is renamed `user`, the name every other options struct uses
   for the pointer passed to its callbacks.
+- `mcp_http_server_run()` runs once. Stopping closes the listener, so a second call returns
+  `MCP_ERR_INVALID_ARGUMENT` instead of serving nothing. Create a new server to serve again.
+- A session-based (2025-11-25 and earlier) session keeps the `tools`, `resources` and `prompts`
+  capabilities it was told about at `initialize`: once the last item is removed, its list
+  requests get an empty list, not -32601. Outside HTTP, `ping` is answered before `initialize`
+  too, as the session-based lifecycle allows.
 
 ### Added
 

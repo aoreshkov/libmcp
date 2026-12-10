@@ -203,15 +203,20 @@ static inline bool mcp__wake_pair(mcp__sock *r, mcp__sock *w)
 #endif
 }
 
-/* Wakes the loop polling the pair's read end; a full pipe is already awake. */
+/* Wakes the loop polling the pair's read end; a full pipe is already awake.
+   Leaves the error code alone: it may run in a signal handler. */
 static inline void mcp__wake_send(mcp__sock w)
 {
     char b = 1;
 #if defined(_WIN32)
+    int saved = WSAGetLastError();
     (void)send(w, &b, 1, 0);
+    WSASetLastError(saved);
 #else
+    int saved = errno;
     ssize_t r = write(w, &b, 1); /* async-signal-safe */
     (void)r;
+    errno = saved;
 #endif
 }
 

@@ -335,17 +335,21 @@ mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **d
     srv->subs = s;
     s->in_server = true;
     srv->sub_count++;
-    if (s->task_count != 0) {
+    /* Once visible, a concurrent cancel can end and free the subscription, so
+       the task snapshot below needs its own reference, taken while the
+       subscription is still ours alone. */
+    size_t task_count = s->task_count;
+    if (task_count != 0) {
         mcp__atomic_add(&srv->task_subs, 1);
+        mcp__atomic_add(&s->refs, 1);
     }
     mcp__spin_unlock(&srv->subs_lock);
     mcp__spin_unlock(&s->lock);
     /* Each task's current state, rendered after the subscription became
        visible: a change from now on is sent too, and the versions keep the
        older of two states from following the newer. */
-    if (s->task_count != 0) {
-        mcp__atomic_add(&s->refs, 1);
-        for (size_t i = 0; i < s->task_count; i++) {
+    if (task_count != 0) {
+        for (size_t i = 0; i < task_count; i++) {
             send_task(s, i);
         }
         sub_unref(s);
