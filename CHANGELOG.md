@@ -25,6 +25,15 @@ Migration notes for code written against earlier snapshots of `main`:
   They write only its `struct_size` bytes, so an application built against an older, shorter
   `mcp_client_transport` is never written past its end. A `struct_size` of 0 is refused with
   `MCP_ERR_INVALID_ARGUMENT`.
+- The stdio client transport takes `read_fd` and `write_fd` only when it is created: if creating
+  it fails, they stay open and the caller closes them. They may be the same descriptor, which is
+  then closed once. Messages the server has not read are queued up to 32 MiB; past that, sends
+  fail with `MCP_ERR_LIMIT_EXCEEDED`. When the server stops reading its stdin, sends fail with
+  `MCP_ERR_IO` but its output is still read until it ends, so answers it already wrote arrive.
+  The `cwd` option works wherever the C library has `posix_spawn_file_actions_addchdir_np`
+  (now found by the build, so also musl and FreeBSD); elsewhere it is `MCP_ERR_UNSUPPORTED`.
+- `mcp_stdio_serve()` answers every line longer than `max_line_bytes` with -32600, also one that
+  arrives whole in a single read.
 - The `*_INIT` macros now work from C++11 on: in C++ they expand to a lambda that
   value-initializes the struct and sets its members, instead of designated initializers, which
   C++ has only from C++20 (and then warns about the members left out).

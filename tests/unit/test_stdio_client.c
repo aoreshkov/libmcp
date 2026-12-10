@@ -1,10 +1,29 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* stdio client transport: launches tests/stdio_peer.c and talks to it. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <pthread.h>
+#  include <sys/socket.h>
+#  include <time.h>
+#  include <unistd.h>
+#endif
+
 #include "mcp/client.h"
+#include "mcp/server.h"
 #include "mcp/stdio.h"
 #include "utest.h"
 
@@ -452,5 +471,221 @@ UTEST(stdio_client, windows_refuses_batch_files_and_descriptors)
     fds.read_fd = 0;
     fds.write_fd = 1;
     EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_stdio_client_transport_create(&fds, &tr));
+}
+#endif
+
+static void sleep_ms(unsigned ms)
+{
+#if defined(_WIN32)
+    Sleep(ms);
+#else
+    struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
+    (void)nanosleep(&ts, NULL);
+#endif
+}
+
+/* A client that speaks 2025-11-25 only: it initializes without a probe. */
+static mcp_client *legacy_client(mcp_client_transport *tr, uint32_t timeout_ms)
+{
+    const mcp_str versions[] = {MCP_STR("2025-11-25")};
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("stdio-test");
+    o.info.version = MCP_STR("1");
+    o.versions = versions;
+    o.version_count = 1;
+    o.request_timeout_ms = timeout_ms;
+    mcp_client *c = NULL;
+    return mcp_client_create(&o, tr, &c) == MCP_OK ? c : NULL;
+}
+
+/* The peer in one of its scripted modes, which answer only a 2025-11-25 initialize. */
+static mcp_client *launch_scripted(const char *mode, uint32_t timeout_ms)
+{
+    const char *const argv[] = {MCP_TEST_STDIO_PEER, mode, NULL};
+    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    so.argv = argv;
+    so.shutdown_timeout_ms = 500;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    if (mcp_stdio_client_transport_create(&so, &tr) != MCP_OK) {
+        return NULL;
+    }
+    return legacy_client(&tr, timeout_ms);
+}
+
+/* Sends a ping and polls until the session is up, so the ping is on the wire. */
+static mcp_client_request *ping_when_ready(mcp_client *c)
+{
+    mcp_client_request *rq = NULL;
+    if (mcp_client_ping(c, NULL, &rq) != MCP_OK) {
+        return NULL;
+    }
+    for (int i = 0; i < 100 && mcp_client_server_capabilities(c) == NULL; i++) {
+        if (mcp_client_poll(c, 50) != MCP_OK) {
+            break;
+        }
+    }
+    return rq;
+}
+
+UTEST(stdio_client, answers_written_before_the_server_stops_reading_arrive)
+{
+    mcp_client *c = launch_scripted("close-stdin", 10000);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *a = ping_when_ready(c);
+    ASSERT_TRUE(a != NULL);
+    sleep_ms(500); /* the peer has closed its stdin and answered, unread */
+    /* This write fails, but the answer already written must still be read. */
+    mcp_client_request *b = NULL;
+    if (mcp_client_ping(c, NULL, &b) == MCP_OK) {
+        EXPECT_EQ(MCP_ERR_IO, mcp_client_wait(b));
+        mcp_client_request_free(b);
+    }
+    EXPECT_EQ(MCP_OK, mcp_client_wait(a));
+    mcp_client_request_free(a);
+    mcp_client_destroy(c);
+}
+
+UTEST(stdio_client, sends_to_a_server_that_stops_reading_are_capped)
+{
+    mcp_client *c = launch_scripted("deaf", 10000);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *first = ping_when_ready(c);
+    ASSERT_TRUE(first != NULL);
+    enum { BIG = 1 << 20, MAX = 64 };
+    char *args = malloc(BIG + 16);
+    ASSERT_TRUE(args != NULL);
+    (void)snprintf(args, BIG + 16, "{\"text\":\"");
+    memset(args + 9, 'x', BIG);
+    memcpy(args + 9 + BIG, "\"}", 3);
+    mcp_client_request *rq[MAX] = {0};
+    int n = 0;
+    bool refused = false;
+    while (n < MAX && !refused) {
+        mcp_status st =
+            mcp_client_call_tool(c, MCP_STR("echo"), mcp_str_from_cstr(args), NULL, &rq[n]);
+        EXPECT_EQ(MCP_OK, st);
+        if (st != MCP_OK) {
+            break;
+        }
+        refused = mcp_client_request_done(rq[n]) &&
+                  mcp_client_request_status(rq[n]) == MCP_ERR_LIMIT_EXCEEDED;
+        n++;
+    }
+    EXPECT_TRUE(refused);
+    EXPECT_LE(n, 40); /* 32 MiB, plus what the pipe holds */
+    for (int i = 0; i < n; i++) {
+        mcp_client_request_free(rq[i]);
+    }
+    free(args);
+    mcp_client_request_free(first);
+    mcp_client_destroy(c);
+}
+
+UTEST(stdio_client, a_flooding_server_does_not_hold_off_timeouts)
+{
+    mcp_client *c = launch_scripted("flood", 300);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = ping_when_ready(c);
+    ASSERT_TRUE(rq != NULL);
+    EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+}
+
+#if !defined(_WIN32)
+UTEST(stdio_client, descriptors_stay_the_callers_when_creation_fails)
+{
+    int p[2];
+    ASSERT_EQ(0, pipe(p));
+    int closed = dup(p[1]);
+    ASSERT_GE(closed, 0);
+    ASSERT_EQ(0, close(closed));
+    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    so.read_fd = p[0];
+    so.write_fd = closed; /* not open: setting it up fails */
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    EXPECT_EQ(MCP_ERR_IO, mcp_stdio_client_transport_create(&so, &tr));
+    EXPECT_NE(-1, fcntl(p[0], F_GETFD)); /* still open, and still ours to close */
+    (void)close(p[0]);
+    (void)close(p[1]);
+}
+
+typedef struct sock_server {
+    int fd;
+    mcp_server *srv;
+    mcp_status st;
+} sock_server;
+
+static mcp_status sock_read(void *user, void *buf, size_t cap, size_t *got)
+{
+    ssize_t n = recv(((sock_server *)user)->fd, buf, cap, 0);
+    if (n < 0) {
+        return MCP_ERR_IO;
+    }
+    *got = (size_t)n;
+    return MCP_OK;
+}
+
+static mcp_status sock_write(void *user, const void *buf, size_t len)
+{
+    const char *p = buf;
+    while (len != 0) {
+#  if defined(MSG_NOSIGNAL)
+        ssize_t n = send(((sock_server *)user)->fd, p, len, MSG_NOSIGNAL);
+#  else
+        ssize_t n = send(((sock_server *)user)->fd, p, len, 0);
+#  endif
+        if (n <= 0) {
+            return MCP_ERR_IO;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return MCP_OK;
+}
+
+static void *serve_sock(void *arg)
+{
+    sock_server *s = arg;
+    mcp_stdio_options so = MCP_STDIO_OPTIONS_INIT;
+    so.read_fn = sock_read;
+    so.write_fn = sock_write;
+    so.io_user = s;
+    s->st = mcp_stdio_serve(s->srv, &so);
+    return NULL;
+}
+
+UTEST(stdio_client, one_descriptor_for_both_directions)
+{
+    int sv[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.info.name = MCP_STR("sock");
+    o.info.version = MCP_STR("1");
+    sock_server s = {sv[1], NULL, MCP_ERR_INTERNAL};
+    ASSERT_EQ(MCP_OK, mcp_server_create(&o, &s.srv));
+    ASSERT_EQ(MCP_OK, mcp_server_start(s.srv));
+    pthread_t th;
+    ASSERT_EQ(0, pthread_create(&th, NULL, serve_sock, &s));
+
+    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    so.read_fd = sv[0];
+    so.write_fd = sv[0];
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    ASSERT_EQ(MCP_OK, mcp_stdio_client_transport_create(&so, &tr));
+    mcp_client *c = legacy_client(&tr, 10000);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    /* The socket is shut down for writing, so the server sees the end of input, then closed once.
+     */
+    mcp_client_destroy(c);
+    ASSERT_EQ(0, pthread_join(th, NULL));
+    EXPECT_EQ(MCP_OK, s.st);
+    mcp_server_destroy(s.srv);
+    EXPECT_EQ(-1, fcntl(sv[0], F_GETFD));
+    (void)close(sv[1]);
 }
 #endif

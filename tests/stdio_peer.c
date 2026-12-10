@@ -6,6 +6,11 @@
  *   "exit-after-line"   read one line, then exit
  *   "stubborn"          ignore EOF on stdin (and SIGTERM) until killed
  *   "blank-lines"       write 4 MiB of empty lines, then serve
+ * The next modes answer initialize (2025-11-25) by hand and read the first
+ * request, then:
+ *   "deaf"              stop reading stdin; exit when killed
+ *   "close-stdin"       close stdin, answer the request and exit
+ *   "flood"             write empty lines without end
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 // NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
@@ -13,6 +18,7 @@
 #endif
 
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +30,7 @@
 #  include <direct.h>
 #  include <windows.h>
 #else
+#  include <time.h>
 #  include <unistd.h>
 #endif
 
@@ -127,6 +134,73 @@ static mcp_status env(mcp_call *call, void *user)
     return mcp_call_add_text(call, mcp_str_from_cstr(v != NULL ? v : "(unset)"));
 }
 
+/*
+ * Reads lines until a request (a line with an id) and copies its id into id.
+ * Answers initialize along the way. False at end of input.
+ */
+static bool next_request(char *id, size_t cap)
+{
+    static char line[1 << 16];
+    while (fgets(line, (int)sizeof line, stdin) != NULL) {
+        const char *p = strstr(line, "\"id\":");
+        if (p == NULL) {
+            continue; /* a notification */
+        }
+        p += 5;
+        size_t n = strcspn(p, ",}");
+        if (n >= cap) {
+            return false;
+        }
+        memcpy(id, p, n);
+        id[n] = '\0';
+        if (strstr(line, "\"method\":\"initialize\"") == NULL) {
+            return true;
+        }
+        printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-11-25\","
+               "\"capabilities\":{},\"serverInfo\":{\"name\":\"peer\",\"version\":\"1\"}}}\n",
+               id);
+        (void)fflush(stdout);
+    }
+    return false;
+}
+
+static void sleep_ms(unsigned ms)
+{
+#if defined(_WIN32)
+    Sleep(ms);
+#else
+    struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
+    (void)nanosleep(&ts, NULL);
+#endif
+}
+
+/* The first request after initialize has been read when each mode starts. */
+static int scripted(const char *mode)
+{
+    char id[64];
+    if (!next_request(id, sizeof id)) {
+        return 1;
+    }
+    if (strcmp(mode, "deaf") == 0) {
+        for (;;) {
+            sleep_ms(1000); /* the client's writes fill the pipe, then queue */
+        }
+    }
+    if (strcmp(mode, "flood") == 0) {
+        static char blank[65536];
+        memset(blank, '\n', sizeof blank);
+        while (fwrite(blank, 1, sizeof blank, stdout) == sizeof blank) {
+        }
+        return 0;
+    }
+    /* close-stdin: the client's next write fails, but this answer must still arrive. */
+    (void)fclose(stdin);
+    sleep_ms(300); /* the client writes again meanwhile */
+    printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\n", id);
+    (void)fflush(stdout);
+    return 0;
+}
+
 static int serve(void)
 {
     mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
@@ -180,6 +254,10 @@ int main(int argc, char **argv)
             return 1;
         }
         return serve();
+    }
+    if (strcmp(mode, "deaf") == 0 || strcmp(mode, "flood") == 0 ||
+        strcmp(mode, "close-stdin") == 0) {
+        return scripted(mode);
     }
     if (strcmp(mode, "stubborn") == 0) {
 #if defined(_WIN32)

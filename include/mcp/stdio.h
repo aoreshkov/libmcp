@@ -63,8 +63,14 @@ typedef struct mcp_stdio_client_options {
      */
     const char *const *argv;
     const char *const *envp; /**< NULL-terminated environment. NULL: inherit. */
-    const char *cwd;         /**< Working directory. NULL: inherit. */
-    bool discard_stderr;     /**< Default: the server inherits the client's stderr. */
+    /**
+     * Working directory. NULL: inherit. POSIX needs
+     * posix_spawn_file_actions_addchdir_np() (glibc 2.29, musl 1.1.24,
+     * FreeBSD 13.1, macOS 10.15 or later); without it, creating the
+     * transport with a working directory fails with #MCP_ERR_UNSUPPORTED.
+     */
+    const char *cwd;
+    bool discard_stderr; /**< Default: the server inherits the client's stderr. */
     /**
      * On destroy: time to wait for the server to exit after its stdin is
      * closed, then again after SIGTERM, before SIGKILL. 0: 2000 ms.
@@ -73,7 +79,12 @@ typedef struct mcp_stdio_client_options {
      */
     uint32_t shutdown_timeout_ms;
     size_t max_line_bytes; /**< Longest accepted line. 0: 4 MiB; longer lines are dropped. */
-    /** With argv NULL: descriptors connected to a server (POSIX). The transport closes them. */
+    /**
+     * With argv NULL: descriptors connected to a server (POSIX); they may be
+     * the same descriptor, such as one end of a socketpair. Once the
+     * transport is created it owns them and closes them when it is
+     * destroyed; if creating it fails, they stay the caller's to close.
+     */
     int read_fd;
     int write_fd;
 } mcp_stdio_client_options;
@@ -86,6 +97,11 @@ typedef struct mcp_stdio_client_options {
  * @p out to #MCP_CLIENT_TRANSPORT_INIT first. The client sends newline-delimited messages on the
  * server's stdin and reads its stdout. Destroying the client closes stdin, waits, then terminates
  * the server.
+ *
+ * Messages the server has not yet read are queued, up to 32 MiB; beyond that,
+ * sending fails with #MCP_ERR_LIMIT_EXCEEDED. If the server stops reading its
+ * stdin, sends fail with #MCP_ERR_IO, but its output is still read until it
+ * closes its stdout, so answers it wrote before arrive.
  *
  * On Windows the server runs in a Job Object, where the system allows one,
  * that is killed when the client is destroyed or exits, so processes the
