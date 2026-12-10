@@ -254,7 +254,8 @@ bool mcp_trace_context_valid(const mcp_trace_context *trace)
 
 static const char *const deprecation_names[] = {NULL,       "roots",
                                                 "sampling", "sampling-include-context",
-                                                "logging",  "dynamic-client-registration"};
+                                                "logging",  "dynamic-client-registration",
+                                                "http-sse"};
 
 const char *mcp_deprecation_name(mcp_deprecation feature)
 {

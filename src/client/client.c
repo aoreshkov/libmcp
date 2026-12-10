@@ -102,6 +102,11 @@ static void client_deprecated(mcp_client *c, mcp_deprecation feature, const char
     mcp__deprecated(c->o.on_deprecation, c->o.deprecation_user, &c->deprecations, feature, detail);
 }
 
+void mcp__client_deprecated(mcp_client *c, mcp_deprecation feature, const char *detail)
+{
+    client_deprecated(c, feature, detail);
+}
+
 static mcp_status build_caps(mcp_client *c, mcp_json_builder *b, mcp_json_mut **out)
 {
     mcp_json_mut *caps = mcp_json_mut_object(b);
@@ -186,7 +191,8 @@ static mcp_status client_init(mcp_client *c)
         return MCP_ERR_NO_MEMORY;
     }
     static const char *const defaults[] = {MCP_PROTOCOL_LATEST, MCP_PROTOCOL_2025_11_25,
-                                           MCP_PROTOCOL_2025_06_18, MCP_PROTOCOL_2025_03_26};
+                                           MCP_PROTOCOL_2025_06_18, MCP_PROTOCOL_2025_03_26,
+                                           MCP_PROTOCOL_2024_11_05};
     size_t n = c->o.version_count != 0 ? c->o.version_count : MCP__ARRAY_LEN(defaults);
     if (c->o.version_count != 0 && c->o.versions == NULL) {
         return MCP_ERR_INVALID_ARGUMENT;

@@ -17,6 +17,8 @@ MCP_BEGIN_DECLS
 #define MCP_PROTOCOL_2025_11_25 "2025-11-25" /**< `initialize` handshake ("legacy"). */
 #define MCP_PROTOCOL_2025_06_18 "2025-06-18" /**< Legacy. */
 #define MCP_PROTOCOL_2025_03_26 "2025-03-26" /**< Legacy; the first with Streamable HTTP. */
+/** Legacy, client only: servers on stdio or the deprecated HTTP+SSE transport. */
+#define MCP_PROTOCOL_2024_11_05 "2024-11-05"
 #define MCP_PROTOCOL_LATEST MCP_PROTOCOL_2026_07_28
 /** The newest revision that uses the `initialize` handshake and sessions. */
 #define MCP_PROTOCOL_LATEST_LEGACY MCP_PROTOCOL_2025_11_25
@@ -207,7 +209,12 @@ typedef enum mcp_deprecation {
     /** Logging: log to stderr (stdio) or use OpenTelemetry. */
     MCP_DEPRECATION_LOGGING = 4,
     /** OAuth Dynamic Client Registration: use a Client ID Metadata Document. */
-    MCP_DEPRECATION_DYNAMIC_CLIENT_REGISTRATION = 5
+    MCP_DEPRECATION_DYNAMIC_CLIENT_REGISTRATION = 5,
+    /**
+     * The HTTP+SSE transport of 2024-11-05, which the HTTP client fell back to:
+     * the server should move to Streamable HTTP.
+     */
+    MCP_DEPRECATION_HTTP_SSE = 6
 } mcp_deprecation;
 
 /* Messages of the compile-time deprecation warnings. */

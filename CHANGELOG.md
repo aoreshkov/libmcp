@@ -103,7 +103,14 @@ Migration notes for code written against earlier snapshots of `main`:
   and are sent again. Before `initialized`, a server's `ping` is answered and other server
   requests get `-32601`. `mcp_client_create` refuses `extra_capabilities` with a NULL pointer
   and a nonzero length.
-- Optional Streamable HTTP client on libcurl (`mcp/http_client.h`).
+- Optional Streamable HTTP client on libcurl (`mcp/http_client.h`). When a server refuses the
+  `initialize` POST with a 4xx, the client falls back to the deprecated HTTP+SSE transport of
+  2024-11-05. It opens a GET stream at the URL, sends every message to the `endpoint` that the
+  stream names, and reads the answers from the stream. The endpoint must have the URL's scheme,
+  host, port and credentials, so a server cannot redirect the client's messages or its token.
+  When the stream ends, the requests awaiting an answer fail, and the next request starts a new
+  session. The client's default versions now include 2024-11-05 (`MCP_PROTOCOL_2024_11_05`), for
+  these servers and for older stdio servers.
 - Authorization for servers (`mcp/auth.h`): the Streamable HTTP endpoint can act as an OAuth 2.1
   resource server. It serves the Protected Resource Metadata document (RFC 9728) and answers
   `401`, `400` and `403 insufficient_scope` with `WWW-Authenticate` challenges. It checks tokens
@@ -151,7 +158,8 @@ Migration notes for code written against earlier snapshots of `main`:
     that are not valid, and the whole `_meta` with `mcp_call_meta()`.
 - Deprecation reporting: an `on_deprecation` hook in the server, client and OAuth client options
   reports the first use of each deprecated feature (`mcp_deprecation`). The features are roots,
-  sampling and its `includeContext` values, logging, and Dynamic Client Registration.
+  sampling and its `includeContext` values, logging, Dynamic Client Registration, and the
+  HTTP+SSE transport (reported when the HTTP client falls back to it).
 - Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
   GET stream), input requests sent as server-to-client requests, a client era probe with
   `initialize` fallback, and SSE resumption.

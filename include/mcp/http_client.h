@@ -8,6 +8,16 @@
  * libcurl's multi interface and delivered from mcp_client_poll(). Cancelling
  * a request closes its stream. In a multi-threaded program call
  * `curl_global_init()` once at startup, before any thread creates a client.
+ *
+ * Servers on the deprecated HTTP+SSE transport (2024-11-05) are supported as
+ * a fallback: when the `initialize` POST is refused with a 4xx (other than 401,
+ * 403, 407 and 429), a GET of the URL is tried. If the server answers with an
+ * event stream whose first event is `endpoint`, every message goes to that
+ * endpoint and the answers come on the stream. The endpoint must have the
+ * URL's scheme, host, port and credentials. The stream is the session: when it
+ * ends, the requests awaiting an answer fail with #MCP_ERR_IO, and the next
+ * request starts a new session. The client's `on_deprecation` hook reports
+ * #MCP_DEPRECATION_HTTP_SSE.
  */
 #ifndef MCP_HTTP_CLIENT_H
 #define MCP_HTTP_CLIENT_H

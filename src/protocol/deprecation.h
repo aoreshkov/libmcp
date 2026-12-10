@@ -14,4 +14,10 @@
 MCP__HIDDEN void mcp__deprecated(mcp_deprecation_fn fn, void *user, mcp__atomic *seen,
                                  mcp_deprecation feature, const char *detail);
 
+struct mcp_client;
+
+/* Reports @p feature through the client's on_deprecation hook (for its transports). */
+MCP__HIDDEN void mcp__client_deprecated(struct mcp_client *c, mcp_deprecation feature,
+                                        const char *detail);
+
 #endif /* MCP_DEPRECATION_H */
