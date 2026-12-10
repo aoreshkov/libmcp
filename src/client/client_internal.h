@@ -36,6 +36,7 @@ typedef enum mcp__rq_state {
     MCP__RQ_SENT,       /* a round is on the wire */
     MCP__RQ_INPUT,      /* waiting for input responses */
     MCP__RQ_REFRESHING, /* tools/call after HeaderMismatch: waits for tools/list */
+    MCP__RQ_TASK,       /* a task: waits for its next poll, or for a tasks/ request (sub) */
     MCP__RQ_DONE
 } mcp__rq_state;
 
@@ -72,9 +73,10 @@ typedef enum mcp__era {
 
 typedef enum mcp__rq_kind {
     MCP__RQ_USER,
-    MCP__RQ_PROBE,  /* the engine's own server/discover probe */
-    MCP__RQ_INIT,   /* the engine's initialize */
-    MCP__RQ_REFRESH /* the engine's tools/list for a tools/call after HeaderMismatch */
+    MCP__RQ_PROBE,   /* the engine's own server/discover probe */
+    MCP__RQ_INIT,    /* the engine's initialize */
+    MCP__RQ_REFRESH, /* the engine's tools/list for a tools/call after HeaderMismatch */
+    MCP__RQ_TASK_OP  /* the engine's tasks/get, tasks/update or tasks/cancel */
 } mcp__rq_kind;
 
 struct mcp_client_request {
@@ -102,9 +104,10 @@ struct mcp_client_request {
     /* HeaderMismatch (-32020) on tools/call: refresh the tool list, then retry once. */
     bool header_retried;
     unsigned refresh_pages;
-    mcp_client_request *refresh; /* tools/call: the tools/list page in flight */
-    mcp_client_request *owner;   /* the refresh: the tools/call waiting for it */
-    uint64_t deadline;           /* 0: none */
+    /* The engine's request this one waits for: a tools/list page or a tasks/ request. */
+    mcp_client_request *sub;
+    mcp_client_request *owner; /* the sub-request: the request waiting for it, or NULL */
+    uint64_t deadline;         /* 0: none */
     /* Multi round-trip state. */
     char *input_responses; /* JSON object text, or NULL */
     size_t input_responses_len;
@@ -116,8 +119,16 @@ struct mcp_client_request {
     size_t inputs_pending;
     mcp_json_builder *ib; /* collects the answers */
     mcp_json_mut *answers;
-    bool asking;  /* inside the input callbacks */
-    mcp_str auth; /* cacheable: the authorization context the round was sent under */
+    bool asking;    /* inside the input callbacks */
+    bool task_open; /* a task not known to be terminal: cancel it when giving up */
+    mcp_str auth;   /* cacheable: the authorization context the round was sent under */
+    /* Tasks extension: the server turned the request into a task. */
+    mcp_str task_id; /* in arena; empty: not a task */
+    mcp_task_status task_status;
+    uint32_t poll_ms;   /* the server's suggested polling interval */
+    char *task_message; /* statusMessage, or NULL */
+    size_t task_message_len;
+    uint64_t poll_at; /* the next tasks/get; 0: none scheduled */
     /* Outcome. */
     mcp_status status;
     mcp_json_doc *doc;
@@ -141,7 +152,8 @@ struct mcp_client {
     mcp_str *versions;
     size_t version_count;
     mcp_str version;
-    mcp_str caps; /* clientCapabilities, JSON text */
+    mcp_str caps;        /* clientCapabilities, JSON text */
+    bool tasks_declared; /* caps declare the Tasks extension (o.tasks or extra_capabilities) */
     /* Eras. */
     mcp__era era;
     bool has_modern;
@@ -166,6 +178,7 @@ struct mcp_client {
     char *auth;
     size_t auth_len;
     mcp__atomic deprecations; /* mcp_deprecation bits already reported */
+    bool destroying;          /* sends nothing more, not even tasks/cancel */
 };
 
 MCP__HIDDEN uint64_t mcp__client_now(const mcp_client *c);

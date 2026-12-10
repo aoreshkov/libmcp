@@ -62,7 +62,16 @@ Migration notes for code written against earlier snapshots of `main`:
   expire after their TTL, and outlive the connection of their request. A client that did not
   declare the extension gets `-32021`; a required-task tool is refused before its handler runs.
   The 2025-11-25 `initialize` result does not advertise the extension. Not yet:
-  `notifications/tasks` and the client side.
+  `notifications/tasks`.
+- Tasks extension, client side. With `mcp_client_options.tasks` the client declares the
+  extension and follows a `tools/call` answered with a task to its end. It polls `tasks/get` at
+  the server's suggested interval, answers input requests through the usual callbacks and
+  `tasks/update`, and completes the request with the task's result (`MCP_OK`), error
+  (`MCP_ERR_RPC`) or cancellation (`MCP_ERR_CANCELLED`). Cancelling, freeing or timing out the
+  request, or a failing input callback, sends `tasks/cancel`. The request option `on_task`
+  reports status changes; `mcp_client_request_task_id` gives the id. `mcp_client_get_task`,
+  `mcp_client_update_task` and `mcp_client_cancel_task` drive a task by hand; a client that
+  declares the extension through `extra_capabilities` gets the `CreateTaskResult` as its result.
 - stdio transport (`mcp/stdio.h`) for servers and clients. The client launches the server with
   `posix_spawnp` on POSIX, or on Windows with `CreateProcessW` in a Job Object over overlapped pipes.
   Its pipes are created close-on-exec where `pipe2` exists, so a process spawned on another thread

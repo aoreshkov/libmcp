@@ -39,7 +39,13 @@
  *    schema. If the refresh fails, the call fails with the original error.
  *    Cancelling, freeing or timing out the call stops the refresh;
  *  - serves cacheable results (`ttlMs`, `cacheScope`) from a small cache
- *    while they are fresh.
+ *    while they are fresh;
+ *  - with mcp_client_options.tasks, follows a `tools/call` that the server
+ *    answers with a task (Tasks extension) to its end: it polls `tasks/get`,
+ *    answers the task's input requests through the same callbacks and
+ *    `tasks/update`, and completes the request with the task's result or
+ *    error. Cancelling, freeing or timing out the request, or a failing
+ *    input callback, sends `tasks/cancel`.
  *
  * In the legacy era requests carry no client `_meta` (only a progress
  * token) and, over HTTP, only the `MCP-Protocol-Version` header; the
@@ -234,6 +240,18 @@ typedef struct mcp_client_options {
     size_t cache_entries;             /**< Cached results kept. Default 64. */
     bool cache_disabled;              /**< Never cache results. */
     /**
+     * Declares the Tasks extension (`io.modelcontextprotocol/tasks`) and
+     * follows tasks to their end (see above). The polls are timed by
+     * mcp_client_poll() and mcp_client_wait(), at the interval the server
+     * suggests. A request's timeout covers the whole task. Requests in
+     * flight when the client is destroyed leave their tasks to expire on
+     * the server: cancel them first. A client that declares the extension
+     * through @ref extra_capabilities instead gets the `CreateTaskResult`
+     * as the request's result, and drives the task itself (see
+     * mcp_client_get_task()).
+     */
+    bool tasks;
+    /**
      * Identifies the authorization context (for example a hash of the access
      * token): `private` cache entries are only served to the same context.
      */
@@ -313,6 +331,15 @@ typedef void (*mcp_client_done_fn)(mcp_client_request *request, void *user);
 typedef void (*mcp_client_progress_fn)(mcp_client_request *request, double progress, double total,
                                        mcp_str message, void *user);
 
+/**
+ * A task's status: called when the server turns the request into a task
+ * and whenever a poll shows another status or status message. @p message
+ * is the task's `statusMessage`, or empty. The request's own outcome follows
+ * through `on_done` as usual.
+ */
+typedef void (*mcp_client_task_fn)(mcp_client_request *request, mcp_str task_id,
+                                   mcp_task_status status, mcp_str message, void *user);
+
 typedef struct mcp_client_request_options {
     uint32_t struct_size;
     mcp_client_done_fn on_done;         /**< Optional. */
@@ -346,6 +373,7 @@ typedef struct mcp_client_request_options {
      * not take part in the result cache key.
      */
     mcp_trace_context trace;
+    mcp_client_task_fn on_task; /**< Optional. Needs mcp_client_options.tasks. */
 } mcp_client_request_options;
 
 #define MCP_CLIENT_REQUEST_OPTIONS_INIT MCP_STRUCT_INIT(mcp_client_request_options)
@@ -429,6 +457,30 @@ MCP_NODISCARD MCP_API mcp_status mcp_client_listen(mcp_client *client,
                                                    const mcp_client_request_options *options,
                                                    mcp_client_request **out);
 
+/*
+ * Tasks extension, by hand. A client with mcp_client_options.tasks needs
+ * none of these for its own calls; they serve a task id kept from elsewhere
+ * (for example across a restart). The results are the raw `Task` objects.
+ */
+
+/** `tasks/get`: the task's current state. */
+MCP_NODISCARD MCP_API mcp_status mcp_client_get_task(mcp_client *client, mcp_str task_id,
+                                                     const mcp_client_request_options *options,
+                                                     mcp_client_request **out);
+/**
+ * `tasks/update`: answers some or all of an `input_required` task's input
+ * requests. @p input_responses is a JSON object of responses keyed like
+ * `inputRequests`.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_client_update_task(mcp_client *client, mcp_str task_id,
+                                                        mcp_str input_responses,
+                                                        const mcp_client_request_options *options,
+                                                        mcp_client_request **out);
+/** `tasks/cancel`. */
+MCP_NODISCARD MCP_API mcp_status mcp_client_cancel_task(mcp_client *client, mcp_str task_id,
+                                                        const mcp_client_request_options *options,
+                                                        mcp_client_request **out);
+
 /** True once the request completed, failed or was cancelled. */
 MCP_API bool mcp_client_request_done(const mcp_client_request *request);
 
@@ -438,6 +490,9 @@ MCP_API bool mcp_client_request_done(const mcp_client_request *request);
  * #MCP_ERR_IO (the exchange broke), #MCP_ERR_PROTOCOL (an invalid response),
  * #MCP_ERR_UNSUPPORTED (an input request the client cannot answer),
  * #MCP_ERR_LIMIT_EXCEEDED (too many rounds) or the error of a callback.
+ * A request followed as a task ends like this too: a `completed` task with
+ * #MCP_OK and its result, a `failed` one with #MCP_ERR_RPC and its error, a
+ * `cancelled` one with #MCP_ERR_CANCELLED.
  */
 MCP_API mcp_status mcp_client_request_status(const mcp_client_request *request);
 
@@ -458,6 +513,9 @@ MCP_API bool mcp_client_request_cached(const mcp_client_request *request);
 
 /** The request's method. */
 MCP_API mcp_str mcp_client_request_method(const mcp_client_request *request);
+
+/** The id of the task the server turned the request into, or empty. */
+MCP_API mcp_str mcp_client_request_task_id(const mcp_client_request *request);
 
 /**
  * Cancels the request if it is still in flight (HTTP: closes the stream;

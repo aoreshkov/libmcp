@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "mcp/client.h"
 #include "mcp/server.h"
 #include "schema_check.h"
 #include "utest.h"
@@ -756,6 +757,496 @@ UTEST(tasks, http_routing_header_carries_the_task_id)
     ASSERT_EQ(MCP_OK, dispatch_full(srv, NULL, &c, req, NULL, good, 2));
     EXPECT_TRUE(has(&c, "missing Mcp-Name"));
     cap_reset(&c);
+    mcp_server_destroy(srv);
+}
+
+/* ---- Client: following tasks ---------------------------------------------- */
+
+typedef enum elicit_mode { E_ANSWER, E_FAIL, E_HOLD } elicit_mode;
+static elicit_mode g_elicit_mode;
+static int g_elicits;
+static mcp_client_input *g_held;
+
+/* Answers {"v": KEY} with the key in upper case, fails, or keeps the handle. */
+static mcp_status c_elicit(mcp_client_input *in, void *user)
+{
+    (void)user;
+    g_elicits++;
+    if (g_elicit_mode == E_FAIL) {
+        return MCP_ERR_CANCELLED;
+    }
+    if (g_elicit_mode == E_HOLD) {
+        g_held = in;
+        return MCP_PENDING;
+    }
+    mcp_str key = mcp_client_input_key(in);
+    char buf[64];
+    int n =
+        snprintf(buf, sizeof buf, "{\"v\":\"%c\"}",
+                 key.len != 0 && key.ptr[0] >= 'a' && key.ptr[0] <= 'z' ? key.ptr[0] - 32 : '?');
+    return mcp_client_input_respond(in, (mcp_str){buf, (size_t)n});
+}
+
+typedef struct task_log {
+    int calls;
+    mcp_task_status last;
+    char message[32];
+    char id[40];
+    bool id_mismatch;
+} task_log;
+
+static void c_on_task(mcp_client_request *rq, mcp_str id, mcp_task_status status, mcp_str message,
+                      void *user)
+{
+    task_log *l = user;
+    l->id_mismatch |= !mcp_str_eq(id, mcp_client_request_task_id(rq));
+    l->calls++;
+    l->last = status;
+    (void)snprintf(l->message, sizeof l->message, "%.*s", (int)message.len,
+                   message.ptr != NULL ? message.ptr : "");
+    (void)snprintf(l->id, sizeof l->id, "%.*s", (int)id.len, id.ptr != NULL ? id.ptr : "");
+}
+
+static mcp_client *task_client(mcp_server *srv, bool tasks, bool http, const char *extra)
+{
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    if (mcp_memory_transport_create(srv, http, &tr) != MCP_OK) {
+        return NULL;
+    }
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("c");
+    o.info.version = MCP_STR("1");
+    o.on_elicit = c_elicit;
+    o.tasks = tasks;
+    o.now_ms_fn = fake_now;
+    if (extra != NULL) {
+        o.extra_capabilities = mcp_str_from_cstr(extra);
+    }
+    mcp_client *c = NULL;
+    return mcp_client_create(&o, &tr, &c) == MCP_OK ? c : NULL;
+}
+
+/* Delivers what arrived and sends what is due, without waiting. */
+static void pump(mcp_client *c)
+{
+    for (int i = 0; i < 4; i++) {
+        mcp_status st = mcp_client_poll(c, 0);
+        (void)st;
+    }
+}
+
+static mcp_client_request *call(mcp_client *c, const char *tool, task_log *log, uint32_t timeout)
+{
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.on_task = log != NULL ? c_on_task : NULL;
+    o.user = log;
+    o.timeout_ms = timeout;
+    mcp_client_request *rq = NULL;
+    if (mcp_client_call_tool(c, mcp_str_from_cstr(tool), MCP_STR(""), &o, &rq) != MCP_OK) {
+        return NULL;
+    }
+    pump(c);
+    return rq;
+}
+
+/* The text of the first content block of the result, or "". */
+static mcp_str text_of(const mcp_client_request *rq)
+{
+    const mcp_json *content = mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("content"));
+    mcp_str t = {"", 0};
+    if (mcp_json_get_string(mcp_json_obj_get(mcp_json_arr_get(content, 0), MCP_STR("text")), &t) !=
+        MCP_OK) {
+        t = (mcp_str){"", 0};
+    }
+    return t;
+}
+
+#define EXPECT_TEXT(rq, lit) EXPECT_TRUE(mcp_str_eq(text_of(rq), MCP_STR(lit)))
+
+/* Lets the clock run in polling steps until the request is done or @p until holds. */
+static bool settle(mcp_client *c, const mcp_client_request *rq, const bool *until)
+{
+    for (int i = 0; i < 16; i++) {
+        if (mcp_client_request_done(rq) || (until != NULL && *until)) {
+            return true;
+        }
+        g_now += 1000;
+        pump(c);
+    }
+    return mcp_client_request_done(rq) || (until != NULL && *until);
+}
+
+/* The `status` of a Task object result. */
+static mcp_str status_of(const mcp_client_request *rq)
+{
+    mcp_str st = {"", 0};
+    if (mcp_json_get_string(mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("status")),
+                            &st) != MCP_OK) {
+        st = (mcp_str){"", 0};
+    }
+    return st;
+}
+
+UTEST(client_tasks, follows_a_task_to_its_result)
+{
+    g_now = 1785240000000ull;
+    mcp_task_options to = MCP_TASK_OPTIONS_INIT;
+    to.poll_interval_ms = 50;
+    mcp_server *srv = task_server(&to);
+    ASSERT_TRUE(srv != NULL);
+    ctl pend = {M_PEND, NULL, MCP_OK, 0, {0}};
+    ctl either = {M_EITHER, NULL, MCP_OK, 0, {0}};
+    ctl toolerr = {M_TOOL_ERROR, NULL, MCP_OK, 0, {0}};
+    ctl fail = {M_FAIL, NULL, MCP_OK, 0, {0}};
+    ASSERT_EQ(MCP_OK, add(srv, "pend", MCP_TASK_OPTIONAL, h_ctl, &pend));
+    ASSERT_EQ(MCP_OK, add(srv, "either", MCP_TASK_OPTIONAL, h_ctl, &either));
+    ASSERT_EQ(MCP_OK, add(srv, "toolerr", MCP_TASK_OPTIONAL, h_ctl, &toolerr));
+    ASSERT_EQ(MCP_OK, add(srv, "fail", MCP_TASK_OPTIONAL, h_ctl, &fail));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    /* Over HTTP: tasks/get carries the task id in Mcp-Name, which the server checks. */
+    mcp_client *c = task_client(srv, true, true, NULL);
+    ASSERT_TRUE(c != NULL);
+
+    task_log log = {0};
+    mcp_client_request *rq = call(c, "pend", &log, 0);
+    ASSERT_TRUE(rq != NULL);
+    EXPECT_FALSE(mcp_client_request_done(rq));
+    EXPECT_EQ(32u, mcp_client_request_task_id(rq).len);
+    EXPECT_TRUE(mcp_str_eq(mcp_client_request_task_id(rq), mcp_call_task_id(pend.call)));
+    EXPECT_EQ(1, log.calls);
+    EXPECT_EQ(MCP_TASK_WORKING, log.last);
+
+    /* Polled at the suggested interval; a new status message is reported. */
+    ASSERT_EQ(MCP_OK, mcp_call_set_task_message(pend.call, MCP_STR("halfway")));
+    g_now += 49;
+    pump(c);
+    EXPECT_EQ(1, log.calls);
+    g_now += 1;
+    pump(c);
+    EXPECT_EQ(2, log.calls);
+    EXPECT_STREQ("halfway", log.message);
+    g_now += 50;
+    pump(c);
+    EXPECT_EQ(2, log.calls); /* unchanged: not reported again */
+    EXPECT_FALSE(mcp_client_request_done(rq));
+
+    ASSERT_EQ(MCP_OK, mcp_call_add_text(pend.call, MCP_STR("done")));
+    mcp_call_complete(pend.call, MCP_OK);
+    g_now += 50;
+    pump(c);
+    ASSERT_TRUE(mcp_client_request_done(rq));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+    EXPECT_TEXT(rq, "done");
+    EXPECT_EQ(MCP_TASK_COMPLETED, log.last);
+    EXPECT_EQ(3, log.calls);
+    EXPECT_FALSE(log.id_mismatch);
+    mcp_client_request_free(rq);
+
+    /* A tool error is a completed task; a failed task is the JSON-RPC error. */
+    rq = call(c, "toolerr", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    ASSERT_TRUE(settle(c, rq, NULL));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+    EXPECT_TEXT(rq, "bad input");
+    bool is_error = false;
+    EXPECT_EQ(MCP_OK,
+              mcp_json_get_bool(mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("isError")),
+                                &is_error));
+    EXPECT_TRUE(is_error);
+    mcp_client_request_free(rq);
+    rq = call(c, "fail", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    ASSERT_TRUE(settle(c, rq, NULL));
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_request_status(rq));
+    EXPECT_EQ(-32603, mcp_client_request_error_code(rq));
+    mcp_client_request_free(rq);
+    rq = call(c, "either", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    ASSERT_TRUE(settle(c, rq, NULL));
+    EXPECT_TEXT(rq, "task");
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+
+    /* Without the option the extension is not declared: the tool runs as a request. */
+    c = task_client(srv, false, false, NULL);
+    ASSERT_TRUE(c != NULL);
+    rq = call(c, "either", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    EXPECT_TEXT(rq, "sync");
+    EXPECT_EQ(0u, mcp_client_request_task_id(rq).len);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+
+    /* Declared next to the extensions of extra_capabilities. */
+    c = task_client(srv, true, false, "{\"extensions\":{\"x.example/y\":{}}}");
+    ASSERT_TRUE(c != NULL);
+    rq = call(c, "either", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    ASSERT_TRUE(settle(c, rq, NULL));
+    EXPECT_TEXT(rq, "task");
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    mcp_server_destroy(srv);
+}
+
+UTEST(client_tasks, answers_input_requests_with_tasks_update)
+{
+    g_now = 1785240000000ull;
+    mcp_server *srv = task_server(NULL);
+    ASSERT_TRUE(srv != NULL);
+    ctl two = {M_ASK_TWO, NULL, MCP_OK, 0, {0}};
+    ctl again = {M_ASK_AGAIN, NULL, MCP_OK, 0, {0}};
+    ASSERT_EQ(MCP_OK, add(srv, "two", MCP_TASK_REQUIRED, h_ctl, &two));
+    ASSERT_EQ(MCP_OK, add(srv, "again", MCP_TASK_REQUIRED, h_ctl, &again));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    mcp_client *c = task_client(srv, true, true, NULL);
+    ASSERT_TRUE(c != NULL);
+
+    g_elicit_mode = E_ANSWER;
+    g_elicits = 0;
+    task_log log = {0};
+    mcp_client_request *rq = call(c, "two", &log, 0);
+    ASSERT_TRUE(rq != NULL);
+    ASSERT_TRUE(settle(c, rq, NULL));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+    EXPECT_EQ(2, g_elicits);
+    EXPECT_TEXT(rq, "A+B");
+    EXPECT_STREQ("A+B", two.answers);
+    EXPECT_EQ(MCP_TASK_COMPLETED, log.last);
+    EXPECT_EQ(3, log.calls); /* working, input_required, completed */
+    mcp_client_request_free(rq);
+
+    /* Answered later, from the application's own code. */
+    g_elicit_mode = E_HOLD;
+    g_elicits = 0;
+    rq = call(c, "again", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    for (int i = 0; i < 2; i++) {
+        bool held = false;
+        for (int j = 0; j < 4 && g_held == NULL; j++) {
+            g_now += 1000;
+            pump(c);
+        }
+        held = g_held != NULL;
+        ASSERT_TRUE(held);
+        ASSERT_EQ(i + 1, g_elicits);
+        EXPECT_TRUE(mcp_client_input_request(g_held) == rq);
+        mcp_client_input *in = g_held;
+        g_held = NULL;
+        EXPECT_EQ(MCP_OK, mcp_client_input_respond(in, MCP_STR("{\"v\":\"K\"}")));
+        pump(c);
+    }
+    ASSERT_TRUE(settle(c, rq, NULL));
+    EXPECT_TEXT(rq, "asked twice");
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+
+    /* The client's round limit counts the task's input rounds; the task is cancelled. */
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    ASSERT_EQ(MCP_OK, mcp_memory_transport_create(srv, false, &tr));
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("c");
+    o.info.version = MCP_STR("1");
+    o.on_elicit = c_elicit;
+    o.tasks = true;
+    o.now_ms_fn = fake_now;
+    o.max_input_rounds = 1;
+    ASSERT_EQ(MCP_OK, mcp_client_create(&o, &tr, &c));
+    g_elicit_mode = E_ANSWER;
+    rq = call(c, "again", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    ASSERT_TRUE(settle(c, rq, NULL));
+    EXPECT_EQ(MCP_ERR_LIMIT_EXCEEDED, mcp_client_request_status(rq));
+    char kept[33];
+    (void)snprintf(kept, sizeof kept, "%.*s", (int)mcp_client_request_task_id(rq).len,
+                   mcp_client_request_task_id(rq).ptr);
+    mcp_client_request_free(rq);
+    pump(c);
+    mcp_client_request *get = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_get_task(c, mcp_str_from_cstr(kept), NULL, &get));
+    pump(c);
+    EXPECT_TRUE(mcp_str_eq(status_of(get), MCP_STR("cancelled")));
+    mcp_client_request_free(get);
+    mcp_client_destroy(c);
+    mcp_server_destroy(srv);
+}
+
+/* Each way of giving up on a request cancels its task on the server. */
+UTEST(client_tasks, giving_up_cancels_the_task)
+{
+    g_now = 1785240000000ull;
+    mcp_task_options to = MCP_TASK_OPTIONS_INIT;
+    to.poll_interval_ms = 50;
+    mcp_server *srv = task_server(&to);
+    ASSERT_TRUE(srv != NULL);
+    ctl pend = {M_PEND, NULL, MCP_OK, 0, {0}};
+    ctl two = {M_ASK_TWO, NULL, MCP_OK, 0, {0}};
+    ASSERT_EQ(MCP_OK, add(srv, "pend", MCP_TASK_OPTIONAL, h_ctl, &pend));
+    ASSERT_EQ(MCP_OK, add(srv, "two", MCP_TASK_REQUIRED, h_ctl, &two));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    mcp_client *c = task_client(srv, true, false, NULL);
+    ASSERT_TRUE(c != NULL);
+
+    for (int way = 0; way < 4; way++) {
+        mcp_client_request *rq = call(c, "pend", NULL, way == 2 ? 120 : 0);
+        ASSERT_TRUE(rq != NULL);
+        mcp_call *running = pend.call;
+        ASSERT_TRUE(running != NULL);
+        EXPECT_FALSE(mcp_call_is_cancelled(running));
+        if (way == 0) {
+            mcp_client_request_cancel(rq);
+            EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_request_status(rq));
+            mcp_client_request_free(rq);
+        } else if (way == 1) {
+            mcp_client_request_free(rq);
+        } else if (way == 2) {
+            g_now += 100;
+            pump(c); /* one poll */
+            EXPECT_FALSE(mcp_client_request_done(rq));
+            g_now += 20;
+            pump(c);
+            EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_client_request_status(rq));
+            mcp_client_request_free(rq);
+        } else {
+            /* Cancelled on the server: the request ends cancelled. */
+            mcp_server_cancel_tasks(srv);
+            g_now += 50;
+            pump(c);
+            EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_request_status(rq));
+            mcp_client_request_free(rq);
+        }
+        pump(c);
+        EXPECT_TRUE(mcp_call_is_cancelled(running));
+        mcp_call_complete(running, MCP_ERR_CANCELLED);
+        pend.call = NULL;
+    }
+
+    /* A failing input callback. */
+    g_elicit_mode = E_FAIL;
+    mcp_client_request *rq = call(c, "two", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    ASSERT_TRUE(settle(c, rq, NULL));
+    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_request_status(rq));
+    EXPECT_EQ(32u, mcp_client_request_task_id(rq).len);
+    mcp_str id = mcp_client_request_task_id(rq);
+    char kept[33];
+    (void)snprintf(kept, sizeof kept, "%.*s", (int)id.len, id.ptr);
+    mcp_client_request_free(rq);
+    pump(c);
+    mcp_client_request *get = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_get_task(c, mcp_str_from_cstr(kept), NULL, &get));
+    pump(c);
+    ASSERT_EQ(MCP_OK, mcp_client_request_status(get));
+    EXPECT_TRUE(mcp_str_eq(status_of(get), MCP_STR("cancelled")));
+    mcp_client_request_free(get);
+    g_elicit_mode = E_ANSWER;
+
+    /* An expired task: tasks/get fails, and so does the request. */
+    to.ttl_ms = 30;
+    mcp_server *short_srv = task_server(&to);
+    ASSERT_TRUE(short_srv != NULL);
+    ASSERT_EQ(MCP_OK, add(short_srv, "pend", MCP_TASK_OPTIONAL, h_ctl, &pend));
+    ASSERT_EQ(MCP_OK, mcp_server_start(short_srv));
+    mcp_client *c2 = task_client(short_srv, true, false, NULL);
+    ASSERT_TRUE(c2 != NULL);
+    rq = call(c2, "pend", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    mcp_call *running = pend.call;
+    g_now += 50;
+    pump(c2);
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_request_status(rq));
+    EXPECT_EQ(-32602, mcp_client_request_error_code(rq));
+    mcp_client_request_free(rq);
+    mcp_call_complete(running, MCP_OK);
+    mcp_client_destroy(c2);
+    mcp_server_destroy(short_srv);
+
+    /* Destroying the client leaves a task to expire: nothing is sent. */
+    rq = call(c, "pend", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    running = pend.call;
+    mcp_client_destroy(c);
+    EXPECT_FALSE(mcp_call_is_cancelled(running));
+    mcp_server_cancel_tasks(srv);
+    mcp_call_complete(running, MCP_ERR_CANCELLED);
+    mcp_server_destroy(srv);
+}
+
+UTEST(client_tasks, by_hand)
+{
+    g_now = 1785240000000ull;
+    mcp_server *srv = task_server(NULL);
+    ASSERT_TRUE(srv != NULL);
+    ctl two = {M_ASK_TWO, NULL, MCP_OK, 0, {0}};
+    ASSERT_EQ(MCP_OK, add(srv, "two", MCP_TASK_REQUIRED, h_ctl, &two));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    /* Declared through extra_capabilities only: the CreateTaskResult is the result. */
+    mcp_client *c =
+        task_client(srv, false, true, "{\"extensions\":{\"" MCP_EXTENSION_TASKS "\":{}}}");
+    ASSERT_TRUE(c != NULL);
+    g_elicits = 0;
+    mcp_client_request *rq = call(c, "two", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    ASSERT_EQ(MCP_OK, mcp_client_request_status(rq));
+    EXPECT_EQ(0u, mcp_client_request_task_id(rq).len);
+    mcp_str id = {NULL, 0};
+    ASSERT_EQ(MCP_OK, mcp_json_get_string(
+                          mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("taskId")), &id));
+    char kept[33];
+    (void)snprintf(kept, sizeof kept, "%.*s", (int)id.len, id.ptr);
+    mcp_client_request_free(rq);
+    mcp_str task = mcp_str_from_cstr(kept);
+
+    mcp_client_request *out = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_get_task(c, task, NULL, &out));
+    pump(c);
+    EXPECT_TRUE(mcp_str_eq(status_of(out), MCP_STR("input_required")));
+    mcp_client_request_free(out);
+    ASSERT_EQ(MCP_OK,
+              mcp_client_update_task(c, task, MCP_STR("{\"a\":{\"v\":\"1\"}}"), NULL, &out));
+    pump(c);
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(out));
+    mcp_client_request_free(out);
+    ASSERT_EQ(MCP_OK,
+              mcp_client_update_task(c, task, MCP_STR("{\"b\":{\"v\":\"2\"}}"), NULL, &out));
+    pump(c);
+    mcp_client_request_free(out);
+    ASSERT_EQ(MCP_OK, mcp_client_get_task(c, task, NULL, &out));
+    pump(c);
+    EXPECT_TRUE(mcp_str_eq(status_of(out), MCP_STR("completed")));
+    mcp_client_request_free(out);
+    EXPECT_STREQ("1+2", two.answers);
+    EXPECT_EQ(0, g_elicits); /* nothing went to the callbacks */
+
+    /* tasks/cancel. */
+    rq = call(c, "two", NULL, 0);
+    ASSERT_TRUE(rq != NULL);
+    ASSERT_EQ(MCP_OK, mcp_json_get_string(
+                          mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("taskId")), &id));
+    ASSERT_EQ(MCP_OK, mcp_client_cancel_task(c, id, NULL, &out));
+    pump(c);
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(out));
+    mcp_client_request_free(out);
+    ASSERT_EQ(MCP_OK, mcp_client_get_task(c, id, NULL, &out));
+    pump(c);
+    EXPECT_TRUE(mcp_str_eq(status_of(out), MCP_STR("cancelled")));
+    mcp_client_request_free(out);
+    mcp_client_request_free(rq);
+
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_get_task(c, MCP_STR(""), NULL, &out));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_cancel_task(c, MCP_STR(""), NULL, &out));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+              mcp_client_update_task(c, MCP_STR("x"), MCP_STR(""), NULL, &out));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
+              mcp_client_update_task(c, MCP_STR("x"), MCP_STR("[]"), NULL, &out));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_get_task(NULL, MCP_STR("x"), NULL, &out));
+    EXPECT_EQ(0u, mcp_client_request_task_id(NULL).len);
+    ASSERT_EQ(MCP_OK, mcp_client_get_task(c, MCP_STR("nope"), NULL, &out));
+    pump(c);
+    EXPECT_EQ(MCP_ERR_RPC, mcp_client_request_status(out));
+    EXPECT_EQ(-32602, mcp_client_request_error_code(out));
+    mcp_client_request_free(out);
+    mcp_client_destroy(c);
     mcp_server_destroy(srv);
 }
 

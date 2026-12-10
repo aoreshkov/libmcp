@@ -139,6 +139,18 @@ static mcp_status build_caps(mcp_client *c, mcp_json_builder *b, mcp_json_mut **
         mcp_json_doc_free(doc);
         MCP__TRY(st);
     }
+    if (c->o.tasks) {
+        /* Next to any extensions of extra_capabilities. */
+        mcp_json_mut *ext = mcp_json_mut_obj_get(caps, MCP_STR("extensions"));
+        if (mcp_json_mut_type_of(ext) != MCP_JSON_OBJECT) {
+            ext = mcp_json_mut_object(b);
+            MCP__TRY(mcp_json_mut_obj_put(b, caps, MCP_STR("extensions"), ext));
+        }
+        MCP__TRY(
+            mcp_json_mut_obj_put(b, ext, MCP_STR(MCP_EXTENSION_TASKS), mcp_json_mut_object(b)));
+    }
+    c->tasks_declared = mcp_json_mut_obj_get(mcp_json_mut_obj_get(caps, MCP_STR("extensions")),
+                                             MCP_STR(MCP_EXTENSION_TASKS)) != NULL;
     *out = caps;
     return mcp_json_builder_status(b);
 }
@@ -399,11 +411,11 @@ static void rq_destroy(mcp_client_request *rq)
     if (c->handshake == rq) {
         c->handshake = NULL;
     }
-    if (rq->refresh != NULL) {
-        rq->refresh->owner = NULL;
+    if (rq->sub != NULL) {
+        rq->sub->owner = NULL;
     }
     if (rq->owner != NULL) {
-        rq->owner->refresh = NULL;
+        rq->owner->sub = NULL;
     }
     for (mcp_client_input *in = c->server_inputs; in != NULL; in = in->next) {
         if (in->rq == rq) {
@@ -416,6 +428,7 @@ static void rq_destroy(mcp_client_request *rq)
     mcp_json_doc_free(rq->meta_doc);
     mcp__free(c->alloc, rq->input_responses);
     mcp__free(c->alloc, rq->request_state);
+    mcp__free(c->alloc, rq->task_message);
     mcp_arena_destroy(rq->arena);
     mcp__free(c->alloc, rq);
 }
@@ -439,15 +452,17 @@ static void handshake_done(mcp_client_request *rq);
 static bool era_ready(const mcp_client *c);
 static void begin_handshake(mcp_client *c, mcp_client_request *first);
 static void refresh_done(mcp_client_request *refresh);
+static void task_sub_done(mcp_client_request *sub);
+static void close_task(mcp_client_request *rq);
 
 /* Stops the tools/list refresh that a tools/call waits for, if any. */
-static void drop_refresh(mcp_client_request *rq)
+static void drop_sub(mcp_client_request *rq)
 {
-    mcp_client_request *r = rq->refresh;
+    mcp_client_request *r = rq->sub;
     if (r == NULL) {
         return;
     }
-    rq->refresh = NULL;
+    rq->sub = NULL;
     r->owner = NULL;
     mcp_client_request_cancel(r); /* the engine's own: freed */
 }
@@ -464,7 +479,8 @@ static void finish(mcp_client_request *rq, mcp_status st)
     if (!rq->asking) {
         release_inputs(rq);
     }
-    drop_refresh(rq);
+    drop_sub(rq);
+    close_task(rq);
     if (c->handshake == rq) {
         c->handshake = NULL;
         rq_enter(rq);
@@ -476,6 +492,10 @@ static void finish(mcp_client_request *rq, mcp_status st)
     if (rq->kind == MCP__RQ_REFRESH) {
         rq_enter(rq);
         refresh_done(rq);
+        (void)rq_leave(rq);
+    } else if (rq->kind == MCP__RQ_TASK_OP) {
+        rq_enter(rq);
+        task_sub_done(rq);
         (void)rq_leave(rq);
     }
     if (rq->kind != MCP__RQ_USER) {
@@ -556,9 +576,10 @@ void mcp_client_request_free(mcp_client_request *rq)
     }
     if (rq->state != MCP__RQ_DONE) {
         abandon_round(rq);
-        drop_refresh(rq);
+        drop_sub(rq);
         rq->state = MCP__RQ_DONE;
         rq->status = MCP_ERR_CANCELLED;
+        close_task(rq);
     }
     if (rq->busy != 0 || rq->asking) {
         rq->free_late = true;
@@ -572,6 +593,7 @@ void mcp_client_destroy(mcp_client *c)
     if (c == NULL) {
         return;
     }
+    c->destroying = true;
     while (c->live != NULL) {
         mcp_client_request *rq = c->live;
         rq->o.on_done = NULL;
@@ -970,6 +992,9 @@ static mcp_status rq_create(mcp_client *c, mcp_str method, mcp_str params,
         rq->name = json_str(mcp_json_obj_get(root, MCP_STR("name")));
     } else if (str_is(method, MCP_METHOD_RESOURCES_READ)) {
         rq->name = json_str(mcp_json_obj_get(root, MCP_STR("uri")));
+    } else if (str_is(method, MCP_METHOD_TASKS_GET) || str_is(method, MCP_METHOD_TASKS_UPDATE) ||
+               str_is(method, MCP_METHOD_TASKS_CANCEL)) {
+        rq->name = json_str(mcp_json_obj_get(root, MCP_STR("taskId")));
     }
     st = copy_app_meta(rq);
     if (st != MCP_OK) {
@@ -1364,6 +1389,34 @@ mcp_status mcp_client_call_tool(mcp_client *c, mcp_str name, mcp_str arguments,
                         arguments.len != 0 ? arguments : MCP_STR("{}"), o, out);
 }
 
+mcp_status mcp_client_get_task(mcp_client *c, mcp_str task_id, const mcp_client_request_options *o,
+                               mcp_client_request **out)
+{
+    if (task_id.len == 0) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    return start_simple(c, MCP_METHOD_TASKS_GET, "taskId", task_id, NULL, MCP_STR(""), o, out);
+}
+
+mcp_status mcp_client_update_task(mcp_client *c, mcp_str task_id, mcp_str input_responses,
+                                  const mcp_client_request_options *o, mcp_client_request **out)
+{
+    if (task_id.len == 0 || input_responses.len == 0) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    return start_simple(c, MCP_METHOD_TASKS_UPDATE, "taskId", task_id, "inputResponses",
+                        input_responses, o, out);
+}
+
+mcp_status mcp_client_cancel_task(mcp_client *c, mcp_str task_id,
+                                  const mcp_client_request_options *o, mcp_client_request **out)
+{
+    if (task_id.len == 0) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    return start_simple(c, MCP_METHOD_TASKS_CANCEL, "taskId", task_id, NULL, MCP_STR(""), o, out);
+}
+
 mcp_status mcp_client_list_resources(mcp_client *c, mcp_str cursor,
                                      const mcp_client_request_options *o, mcp_client_request **out)
 {
@@ -1534,6 +1587,10 @@ static bool pick_version(mcp_client *c, const mcp_json *supported, mcp_str *out)
     return false;
 }
 
+static mcp_status start_task_rq(mcp_client_request *owner, const char *method, mcp_str responses,
+                                bool wait);
+static void ask_inputs(mcp_client_request *rq, mcp_json_doc *doc, const mcp_json *reqs);
+
 static void complete_round(mcp_client_request *rq)
 {
     mcp_client *c = rq->c;
@@ -1541,7 +1598,16 @@ static void complete_round(mcp_client_request *rq)
     size_t len = 0;
     mcp_status st = mcp_json_mut_write(rq->ib, rq->answers, c->alloc, &text, &len);
     release_inputs(rq);
+    if (st == MCP_OK && rq->task_id.len != 0) {
+        st = start_task_rq(rq, MCP_METHOD_TASKS_UPDATE, (mcp_str){text, len}, true);
+        mcp__free(c->alloc, text);
+        text = NULL;
+        if (st == MCP_OK) {
+            return;
+        }
+    }
     if (st != MCP_OK) {
+        mcp__free(c->alloc, text);
         finish(rq, st);
         return;
     }
@@ -1605,6 +1671,19 @@ static void handle_input(mcp_client_request *rq, mcp_json_doc *doc, const mcp_js
         }
         return;
     }
+    ask_inputs(rq, doc, reqs);
+}
+
+/*
+ * Asks the application for each of @p reqs (an object of input requests in
+ * doc, not empty) and completes the round once all are answered. Takes doc.
+ */
+static void ask_inputs(mcp_client_request *rq, mcp_json_doc *doc, const mcp_json *reqs)
+{
+    mcp_client *c = rq->c;
+    mcp_status st = MCP_OK;
+    size_t count = mcp_json_size(reqs);
+    rq->state = MCP__RQ_INPUT;
     rq->ir_doc = doc;
     rq->inputs = (mcp_client_input **)mcp__calloc(c->alloc, count, sizeof *rq->inputs);
     if (rq->inputs == NULL || mcp_json_builder_create(c->alloc, &rq->ib) != MCP_OK ||
@@ -1666,6 +1745,282 @@ static void handle_input(mcp_client_request *rq, mcp_json_doc *doc, const mcp_js
 }
 
 /* ------------------------------------------------------------------------- */
+/* Tasks extension: following a task to its end                              */
+/* ------------------------------------------------------------------------- */
+
+#define MCP__POLL_DEFAULT_MS 1000u
+#define MCP__POLL_MAX_MS 3600000u
+
+/*
+ * Starts the engine's tasks/get, tasks/update (with @p responses) or
+ * tasks/cancel for the task of @p owner. With @p wait the owner waits for it;
+ * a send failure finishes it, which finishes the owner. Fails only if the
+ * request cannot be built.
+ */
+static mcp_status start_task_rq(mcp_client_request *owner, const char *method, mcp_str responses,
+                                bool wait)
+{
+    mcp_client *c = owner->c;
+    mcp_json_builder *b = NULL;
+    char *text = NULL;
+    size_t len = 0;
+    mcp_status st = mcp_json_builder_create(c->alloc, &b);
+    if (st == MCP_OK) {
+        mcp_json_mut *params = mcp_json_mut_object(b);
+        st = mcp_json_mut_obj_put(b, params, MCP_STR("taskId"),
+                                  mcp_json_mut_string(b, owner->task_id));
+        if (st == MCP_OK && responses.len != 0) {
+            st = mcp_json_mut_obj_put(b, params, MCP_STR("inputResponses"),
+                                      mcp_json_mut_parse(b, responses));
+        }
+        if (st == MCP_OK) {
+            st = mcp_json_mut_write(b, params, c->alloc, &text, &len);
+        }
+        mcp_json_builder_free(b);
+    }
+    mcp_client_request *r = NULL;
+    if (st == MCP_OK) {
+        st = rq_create(c, mcp_str_from_cstr(method), (mcp_str){text, len}, NULL, &r);
+    }
+    mcp__free(c->alloc, text);
+    if (st != MCP_OK) {
+        return st;
+    }
+    r->kind = MCP__RQ_TASK_OP;
+    r->cacheable = false;
+    if (wait) {
+        r->owner = owner;
+        owner->sub = r;
+        owner->state = MCP__RQ_TASK;
+        owner->poll_at = 0;
+    }
+    rq_enter(r);
+    send_round(r);
+    (void)rq_leave(r);
+    return MCP_OK;
+}
+
+/* The request ends before its task did: cancel the task on the server. */
+static void close_task(mcp_client_request *rq)
+{
+    if (!rq->task_open) {
+        return;
+    }
+    rq->task_open = false;
+    rq->poll_at = 0;
+    if (!rq->c->destroying) {
+        (void)start_task_rq(rq, MCP_METHOD_TASKS_CANCEL, MCP_STR(""), false);
+    }
+}
+
+static void poll_now(mcp_client_request *rq)
+{
+    mcp_status st = start_task_rq(rq, MCP_METHOD_TASKS_GET, MCP_STR(""), true);
+    if (st != MCP_OK) {
+        finish(rq, st);
+    }
+}
+
+static void schedule_poll(mcp_client_request *rq)
+{
+    rq->state = MCP__RQ_TASK;
+    rq->poll_at = mcp__client_now(rq->c) + rq->poll_ms;
+    if (rq->poll_at == 0) {
+        rq->poll_at = 1;
+    }
+}
+
+static bool task_status_of(mcp_str s, mcp_task_status *out)
+{
+    static const char *const names[] = {"working", "input_required", "completed", "failed",
+                                        "cancelled"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        if (str_is(s, names[i])) {
+            *out = (mcp_task_status)(i + 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Reports a new status or message to on_task. Returns false if the request ended. */
+static bool report_task(mcp_client_request *rq, mcp_task_status status, mcp_str message)
+{
+    if (status == rq->task_status &&
+        mcp_str_eq(message, (mcp_str){rq->task_message, rq->task_message_len})) {
+        return true;
+    }
+    rq->task_status = status;
+    mcp__free(rq->c->alloc, rq->task_message);
+    rq->task_message = NULL;
+    rq->task_message_len = 0;
+    if (message.len != 0 &&
+        dup_text(rq->c->alloc, message, &rq->task_message, &rq->task_message_len) != MCP_OK) {
+        finish(rq, MCP_ERR_NO_MEMORY);
+        return false;
+    }
+    if (rq->o.on_task != NULL) {
+        rq_enter(rq);
+        rq->o.on_task(rq, rq->task_id, status, message, rq->o.user);
+        if (!rq_leave(rq)) {
+            return false;
+        }
+    }
+    return rq->state != MCP__RQ_DONE;
+}
+
+/*
+ * A Task object: from the CreateTaskResult, or (@p detailed) a tasks/get
+ * result, which carries the input requests, the result or the error. Reports
+ * it, then acts on its status. Takes doc.
+ */
+static void apply_task(mcp_client_request *rq, mcp_json_doc *doc, const mcp_json *task,
+                       bool detailed)
+{
+    mcp_client *c = rq->c;
+    rq->state = MCP__RQ_TASK;
+    rq->exchange = 0;
+    mcp_task_status status;
+    const mcp_json *msg = mcp_json_obj_get(task, MCP_STR("statusMessage"));
+    if (!task_status_of(json_str(mcp_json_obj_get(task, MCP_STR("status"))), &status) ||
+        !mcp_str_eq(json_str(mcp_json_obj_get(task, MCP_STR("taskId"))), rq->task_id) ||
+        (msg != NULL && mcp_json_type_of(msg) != MCP_JSON_STRING)) {
+        mcp_json_doc_free(doc);
+        finish(rq, MCP_ERR_PROTOCOL);
+        return;
+    }
+    int64_t interval = 0;
+    if (json_int(mcp_json_obj_get(task, MCP_STR("pollIntervalMs")), &interval) && interval > 0) {
+        rq->poll_ms = interval > MCP__POLL_MAX_MS ? MCP__POLL_MAX_MS : (uint32_t)interval;
+    }
+    if (status != MCP_TASK_WORKING && status != MCP_TASK_INPUT_REQUIRED) {
+        rq->task_open = false; /* terminal: nothing to cancel */
+    }
+    if (!report_task(rq, status, json_str(msg))) {
+        mcp_json_doc_free(doc);
+        return;
+    }
+    if (status == MCP_TASK_CANCELLED) {
+        mcp_json_doc_free(doc);
+        finish(rq, MCP_ERR_CANCELLED);
+        return;
+    }
+    if (status == MCP_TASK_WORKING) {
+        mcp_json_doc_free(doc);
+        schedule_poll(rq);
+        return;
+    }
+    if (!detailed) {
+        /* The CreateTaskResult has no input requests, result or error: fetch them. */
+        mcp_json_doc_free(doc);
+        poll_now(rq);
+        return;
+    }
+    if (status == MCP_TASK_INPUT_REQUIRED) {
+        const mcp_json *reqs = mcp_json_obj_get(task, MCP_STR("inputRequests"));
+        if (mcp_json_type_of(reqs) != MCP_JSON_OBJECT) {
+            mcp_json_doc_free(doc);
+            finish(rq, MCP_ERR_PROTOCOL);
+        } else if (mcp_json_size(reqs) == 0) {
+            mcp_json_doc_free(doc); /* answered meanwhile: look again later */
+            schedule_poll(rq);
+        } else if (rq->rounds >= c->o.max_input_rounds) {
+            mcp_json_doc_free(doc);
+            finish(rq, MCP_ERR_LIMIT_EXCEEDED);
+        } else {
+            rq->rounds++;
+            ask_inputs(rq, doc, reqs);
+        }
+        return;
+    }
+    const char *field = status == MCP_TASK_COMPLETED ? "result" : "error";
+    const mcp_json *v = mcp_json_obj_get(task, mcp_str_from_cstr(field));
+    int64_t code = 0;
+    if (mcp_json_type_of(v) != MCP_JSON_OBJECT ||
+        (status == MCP_TASK_FAILED && !json_int(mcp_json_obj_get(v, MCP_STR("code")), &code))) {
+        mcp_json_doc_free(doc);
+        finish(rq, MCP_ERR_PROTOCOL);
+        return;
+    }
+    mcp_json_doc_free(rq->doc);
+    rq->doc = doc;
+    if (status == MCP_TASK_COMPLETED) {
+        rq->result = v;
+        finish(rq, MCP_OK);
+    } else {
+        rq->error = v;
+        rq->error_code = code;
+        finish(rq, MCP_ERR_RPC);
+    }
+}
+
+/* A CreateTaskResult for a tools/call. Takes doc. */
+static void task_created(mcp_client_request *rq, mcp_json_doc *doc, const mcp_json *result)
+{
+    mcp_str id = json_str(mcp_json_obj_get(result, MCP_STR("taskId")));
+    if (id.len == 0) {
+        mcp_json_doc_free(doc);
+        finish(rq, MCP_ERR_PROTOCOL);
+        return;
+    }
+    rq->task_id = mcp_arena_strdup(rq->arena, id);
+    if (rq->task_id.ptr == NULL) {
+        mcp_json_doc_free(doc);
+        finish(rq, MCP_ERR_NO_MEMORY);
+        return;
+    }
+    rq->task_open = true;
+    rq->poll_ms = MCP__POLL_DEFAULT_MS;
+    apply_task(rq, doc, result, false);
+}
+
+/* The engine's tasks/get or tasks/update for a task ended. */
+static void task_sub_done(mcp_client_request *sub)
+{
+    mcp_client_request *rq = sub->owner;
+    if (rq == NULL) {
+        return; /* tasks/cancel, or the owner gave up */
+    }
+    sub->owner = NULL;
+    rq->sub = NULL;
+    rq_enter(rq);
+    if (sub->status == MCP_ERR_RPC) {
+        /* For example the task expired: the request fails with the server's error. */
+        mcp_json_doc_free(rq->doc);
+        rq->doc = sub->doc;
+        sub->doc = NULL;
+        rq->error = sub->error;
+        rq->error_code = sub->error_code;
+        finish(rq, MCP_ERR_RPC);
+    } else if (sub->status != MCP_OK) {
+        rq->http_status = sub->http_status;
+        finish(rq, sub->status);
+    } else if (str_is(sub->method, MCP_METHOD_TASKS_GET)) {
+        mcp_json_doc *doc = sub->doc;
+        sub->doc = NULL;
+        apply_task(rq, doc, sub->result, true);
+    } else {
+        poll_now(rq); /* tasks/update accepted: look at the task again */
+    }
+    (void)rq_leave(rq);
+}
+
+/* Sends the first tasks/get that is due; returns false if none is. */
+static bool poll_one(mcp_client *c, uint64_t now)
+{
+    for (mcp_client_request *rq = c->live; rq != NULL; rq = rq->next) {
+        if (rq->state == MCP__RQ_TASK && rq->sub == NULL && rq->poll_at != 0 &&
+            now >= rq->poll_at) {
+            rq_enter(rq);
+            poll_now(rq);
+            (void)rq_leave(rq);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------------- */
 /* HeaderMismatch: refresh the tool list, then retry tools/call once         */
 /* ------------------------------------------------------------------------- */
 
@@ -1702,7 +2057,7 @@ static void start_refresh(mcp_client_request *owner, mcp_str cursor)
     r->kind = MCP__RQ_REFRESH;
     r->cacheable = false;
     r->owner = owner;
-    owner->refresh = r;
+    owner->sub = r;
     owner->refresh_pages++;
     rq_enter(r);
     send_round(r); /* a failure finishes it, which finishes the owner */
@@ -1718,7 +2073,7 @@ static void refresh_done(mcp_client_request *refresh)
     }
     mcp_client *c = owner->c;
     refresh->owner = NULL;
-    owner->refresh = NULL;
+    owner->sub = NULL;
     rq_enter(owner);
     if (refresh->status != MCP_OK) {
         finish(owner, MCP_ERR_RPC);
@@ -1785,8 +2140,17 @@ static void handle_response(mcp_client_request *rq, mcp_json_doc *doc, const mcp
         handle_input(rq, doc, m->result);
         return;
     }
+    if (str_is(type, MCP_RESULT_TYPE_TASK) && c->o.tasks && rq->kind == MCP__RQ_USER &&
+        !rq->legacy && rq->task_id.len == 0 && str_is(rq->method, MCP_METHOD_TOOLS_CALL)) {
+        task_created(rq, doc, m->result);
+        return;
+    }
     rq->doc = doc;
     rq->result = m->result;
+    if (str_is(type, MCP_RESULT_TYPE_TASK) && c->tasks_declared && !c->o.tasks) {
+        finish(rq, MCP_OK); /* the application drives its tasks itself */
+        return;
+    }
     if (!str_is(type, MCP_RESULT_TYPE_COMPLETE)) {
         finish(rq, MCP_ERR_UNSUPPORTED);
         return;
@@ -2171,6 +2535,8 @@ static void expire(mcp_client *c)
     }
     while (fail_one(c, MCP_ERR_TIMEOUT, now)) {
     }
+    while (poll_one(c, now)) {
+    }
 }
 
 /* Milliseconds until the nearest deadline, capped by want (-1: none). */
@@ -2179,10 +2545,15 @@ static int next_timeout(mcp_client *c, int want)
     uint64_t now = mcp__client_now(c);
     int t = want;
     for (mcp_client_request *rq = c->live; rq != NULL; rq = rq->next) {
-        if (rq->state == MCP__RQ_DONE || rq->deadline == 0) {
+        uint64_t at = rq->deadline;
+        if (rq->state == MCP__RQ_TASK && rq->sub == NULL && rq->poll_at != 0 &&
+            (at == 0 || rq->poll_at < at)) {
+            at = rq->poll_at;
+        }
+        if (rq->state == MCP__RQ_DONE || at == 0) {
             continue;
         }
-        uint64_t left = rq->deadline > now ? rq->deadline - now : 0;
+        uint64_t left = at > now ? at - now : 0;
         int l = left > 0x7fffffff ? 0x7fffffff : (int)left;
         if (t < 0 || l < t) {
             t = l;
@@ -2271,6 +2642,11 @@ bool mcp_client_request_cached(const mcp_client_request *rq)
 mcp_str mcp_client_request_method(const mcp_client_request *rq)
 {
     return rq != NULL ? rq->method : (mcp_str){NULL, 0};
+}
+
+mcp_str mcp_client_request_task_id(const mcp_client_request *rq)
+{
+    return rq != NULL ? rq->task_id : (mcp_str){NULL, 0};
 }
 
 /* ------------------------------------------------------------------------- */

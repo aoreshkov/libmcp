@@ -104,6 +104,15 @@ MCP_API int mcp_protocol_version_era(mcp_str version);
 /** The Tasks extension: durable task handles for long-running `tools/call` requests. */
 #define MCP_EXTENSION_TASKS "io.modelcontextprotocol/tasks"
 
+/** The status of a task (Tasks extension). */
+typedef enum mcp_task_status {
+    MCP_TASK_WORKING = 1,        /**< `working` */
+    MCP_TASK_INPUT_REQUIRED = 2, /**< `input_required`: the client must answer `inputRequests`. */
+    MCP_TASK_COMPLETED = 3,      /**< `completed`, with the result (terminal). */
+    MCP_TASK_FAILED = 4,         /**< `failed`, with a JSON-RPC error (terminal). */
+    MCP_TASK_CANCELLED = 5       /**< `cancelled` (terminal). */
+} mcp_task_status;
+
 /* ---- Log levels (RFC 5424 severities, ascending) ------------------------------ */
 
 typedef enum mcp_log_level {
