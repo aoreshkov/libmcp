@@ -3,6 +3,7 @@
 #ifndef MCP_CLIENT_INTERNAL_H
 #define MCP_CLIENT_INTERNAL_H
 
+#include "deprecation.h"
 #include "internal.h"
 #include "mcp/client.h"
 #include "xheader.h"
@@ -84,6 +85,7 @@ struct mcp_client_request {
     mcp_str method;
     mcp_str params;           /* compact JSON object text */
     mcp_json_doc *params_doc; /* parsed params (tool arguments for headers) */
+    mcp_json_doc *meta_doc;   /* o.meta, parsed; NULL: none. o.meta and o.trace live in arena */
     mcp_str name;             /* Mcp-Name source, or empty */
     mcp_client_request_options o;
     mcp__rq_kind kind;
@@ -163,6 +165,7 @@ struct mcp_client {
     size_t cache_count;
     char *auth;
     size_t auth_len;
+    mcp__atomic deprecations; /* mcp_deprecation bits already reported */
 };
 
 MCP__HIDDEN uint64_t mcp__client_now(const mcp_client *c);

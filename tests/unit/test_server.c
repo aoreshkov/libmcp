@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Server engine tests through an in-memory sink (no transport). */
+/* These tests cover deprecated features (logging, sampling, roots) too. */
+#define MCP_NO_DEPRECATION_WARNINGS
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1442,5 +1445,213 @@ UTEST(server, error_messages_use_the_server_allocator)
     EXPECT_TRUE(strstr(cap_last(&c), "Unknown tool: nope") != NULL);
     EXPECT_EQ(1, g_message_freed);
     cap_reset(&c);
+    mcp_server_destroy(srv);
+}
+
+/* ---- OpenTelemetry trace context and _meta -------------------------------------- */
+
+typedef struct trace_seen {
+    bool found;
+    char traceparent[128];
+    char tracestate[128];
+    char baggage[128];
+    bool has_meta;
+    bool has_extension;
+} trace_seen;
+
+static mcp_status h_trace(mcp_call *call, void *user)
+{
+    trace_seen *seen = user;
+    memset(seen, 0, sizeof *seen);
+    mcp_trace_context t;
+    seen->found = mcp_call_trace_context(call, &t);
+    copy_str(seen->traceparent, sizeof seen->traceparent, t.traceparent);
+    copy_str(seen->tracestate, sizeof seen->tracestate, t.tracestate);
+    copy_str(seen->baggage, sizeof seen->baggage, t.baggage);
+    const mcp_json *meta = mcp_call_meta(call);
+    seen->has_meta = meta != NULL;
+    seen->has_extension = mcp_json_obj_get(meta, MCP_STR("com.example/flag")) != NULL;
+    return mcp_call_add_text(call, MCP_STR("ok"));
+}
+
+#define TP "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01"
+#define TRACE_CALL(id, extra)                                                                      \
+    "{\"jsonrpc\":\"2.0\",\"id\":" #id                                                             \
+    ",\"method\":\"tools/call\",\"params\":{\"name\":\"trace\","                                   \
+    "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\","                       \
+    "\"io.modelcontextprotocol/clientCapabilities\":{}" extra "}}}"
+
+UTEST(server, trace_context_and_meta_reach_the_handler)
+{
+    mcp_server *srv = new_server(NULL);
+    ASSERT_TRUE(srv != NULL);
+    trace_seen seen;
+    ASSERT_EQ(MCP_OK, add_tool(srv, "trace", h_trace, &seen));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    capture c = {0};
+
+    /* All three, plus an extension key. */
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c,
+                               TRACE_CALL(1, ",\"traceparent\":\"" TP "\",\"tracestate\":"
+                                             "\"rojo=00f067aa0ba902b7,congo=t61rcWkgMzE\","
+                                             "\"baggage\":\"userId=alice, isProduction=false\","
+                                             "\"com.example/flag\":true")));
+    EXPECT_TRUE(strstr(cap_last(&c), "\"text\":\"ok\"") != NULL);
+    EXPECT_TRUE(seen.found);
+    EXPECT_STREQ(TP, seen.traceparent);
+    EXPECT_STREQ("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE", seen.tracestate);
+    EXPECT_STREQ("userId=alice, isProduction=false", seen.baggage);
+    EXPECT_TRUE(seen.has_meta);
+    EXPECT_TRUE(seen.has_extension);
+    cap_reset(&c);
+
+    /* An all-zero trace-id: the traceparent and its tracestate are dropped, the
+     * baggage stays, and the request still succeeds. */
+    ASSERT_EQ(MCP_OK,
+              dispatch(srv, &c,
+                       TRACE_CALL(2, ",\"traceparent\":\"00-"
+                                     "00000000000000000000000000000000-00f067aa0ba902b7-"
+                                     "01\",\"tracestate\":\"rojo=1\",\"baggage\":\"k=v\"")));
+    EXPECT_TRUE(strstr(cap_last(&c), "\"text\":\"ok\"") != NULL);
+    EXPECT_FALSE(seen.found);
+    EXPECT_STREQ("", seen.traceparent);
+    EXPECT_STREQ("", seen.tracestate);
+    EXPECT_STREQ("k=v", seen.baggage);
+    cap_reset(&c);
+
+    /* A good traceparent keeps going without a bad tracestate or baggage. */
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c,
+                               TRACE_CALL(3, ",\"traceparent\":\"" TP "\",\"tracestate\":"
+                                             "\"Bad Key=1\",\"baggage\":\"no-equals\"")));
+    EXPECT_TRUE(seen.found);
+    EXPECT_STREQ(TP, seen.traceparent);
+    EXPECT_STREQ("", seen.tracestate);
+    EXPECT_STREQ("", seen.baggage);
+    cap_reset(&c);
+
+    /* Not strings; a future version with an extra field is accepted. */
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, TRACE_CALL(4, ",\"traceparent\":7,\"baggage\":{}")));
+    EXPECT_FALSE(seen.found);
+    EXPECT_STREQ("", seen.baggage);
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK,
+              dispatch(srv, &c,
+                       TRACE_CALL(5, ",\"traceparent\":\"cc-0af7651916cd43dd8448eb211c80319c-"
+                                     "00f067aa0ba902b7-01-what-comes-next\"")));
+    EXPECT_TRUE(seen.found);
+    cap_reset(&c);
+
+    /* No trace keys. */
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, TRACE_CALL(6, "")));
+    EXPECT_FALSE(seen.found);
+    EXPECT_TRUE(seen.has_meta);
+    EXPECT_FALSE(seen.has_extension);
+    cap_reset(&c);
+
+    mcp_trace_context t;
+    EXPECT_FALSE(mcp_call_trace_context(NULL, &t));
+    EXPECT_EQ(0u, t.traceparent.len);
+    EXPECT_FALSE(mcp_call_trace_context(NULL, NULL));
+    EXPECT_TRUE(mcp_call_meta(NULL) == NULL);
+    mcp_server_destroy(srv);
+}
+
+/* ---- Deprecation hook ------------------------------------------------------------- */
+
+typedef struct dep_log {
+    unsigned count[8];
+    unsigned total;
+    char last[256];
+} dep_log;
+
+static void on_dep(void *user, mcp_deprecation feature, mcp_str detail)
+{
+    dep_log *d = user;
+    if ((unsigned)feature < 8) {
+        d->count[feature]++;
+    }
+    d->total++;
+    copy_str(d->last, sizeof d->last, detail);
+}
+
+static mcp_status h_deprecated_inputs(mcp_call *call, void *user)
+{
+    (void)user;
+    if (mcp_call_round(call) > 0) {
+        return mcp_call_add_text(call, MCP_STR("done"));
+    }
+    mcp_json_builder *b = mcp_call_builder(call);
+    TRY(mcp_call_request_input(call, MCP_STR("r"), MCP_STR("roots/list"), NULL));
+    mcp_json_mut *params = mcp_json_mut_object(b);
+    TRY(mcp_json_mut_obj_put(b, params, MCP_STR("maxTokens"), mcp_json_mut_int64(b, 10)));
+    TRY(mcp_json_mut_obj_put(b, params, MCP_STR("messages"), mcp_json_mut_array(b)));
+    TRY(mcp_json_mut_obj_put(b, params, MCP_STR("includeContext"),
+                             mcp_json_mut_string(b, MCP_STR("thisServer"))));
+    TRY(mcp_call_request_input(call, MCP_STR("s"), MCP_STR("sampling/createMessage"), params));
+    return MCP_INPUT_REQUIRED;
+}
+
+static mcp_status h_sample_none(mcp_call *call, void *user)
+{
+    (void)user;
+    mcp_json_builder *b = mcp_call_builder(call);
+    mcp_json_mut *params = mcp_json_mut_object(b);
+    TRY(mcp_json_mut_obj_put(b, params, MCP_STR("maxTokens"), mcp_json_mut_int64(b, 10)));
+    TRY(mcp_json_mut_obj_put(b, params, MCP_STR("messages"), mcp_json_mut_array(b)));
+    TRY(mcp_json_mut_obj_put(b, params, MCP_STR("includeContext"),
+                             mcp_json_mut_string(b, MCP_STR("none"))));
+    TRY(mcp_call_request_input(call, MCP_STR("s"), MCP_STR("sampling/createMessage"), params));
+    return MCP_INPUT_REQUIRED;
+}
+
+#define DEP_CALL(id, name)                                                                         \
+    "{\"jsonrpc\":\"2.0\",\"id\":" #id ",\"method\":\"tools/call\",\"params\":{\"name\":\"" name   \
+    "\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\","                    \
+    "\"io.modelcontextprotocol/clientCapabilities\":{\"sampling\":{},\"roots\":{}}}}}"
+
+UTEST(server, deprecation_hook_reports_each_feature_once)
+{
+    EXPECT_STREQ("roots", mcp_deprecation_name(MCP_DEPRECATION_ROOTS));
+    EXPECT_STREQ("dynamic-client-registration",
+                 mcp_deprecation_name(MCP_DEPRECATION_DYNAMIC_CLIENT_REGISTRATION));
+    EXPECT_TRUE(mcp_deprecation_name((mcp_deprecation)0) == NULL);
+    EXPECT_TRUE(mcp_deprecation_name((mcp_deprecation)99) == NULL);
+
+    /* Without logging nothing is reported at create. */
+    dep_log d;
+    memset(&d, 0, sizeof d);
+    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+    o.on_deprecation = on_dep;
+    o.deprecation_user = &d;
+    mcp_server *srv = new_server(&o);
+    ASSERT_TRUE(srv != NULL);
+    EXPECT_EQ(0u, d.total);
+    mcp_server_destroy(srv);
+
+    o.logging = true;
+    srv = new_server(&o);
+    ASSERT_TRUE(srv != NULL);
+    EXPECT_EQ(1u, d.count[MCP_DEPRECATION_LOGGING]);
+    EXPECT_TRUE(strstr(d.last, "logging") != NULL);
+    ASSERT_EQ(MCP_OK, add_tool(srv, "inputs", h_deprecated_inputs, NULL));
+    ASSERT_EQ(MCP_OK, add_tool(srv, "none", h_sample_none, NULL));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    capture c = {0};
+
+    /* includeContext "none" is not deprecated. */
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, DEP_CALL(1, "none")));
+    EXPECT_EQ(1u, d.count[MCP_DEPRECATION_SAMPLING]);
+    EXPECT_EQ(0u, d.count[MCP_DEPRECATION_SAMPLING_INCLUDE_CONTEXT]);
+    cap_reset(&c);
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(MCP_OK, dispatch(srv, &c, DEP_CALL(2, "inputs")));
+        EXPECT_TRUE(strstr(cap_last(&c), "input_required") != NULL);
+        cap_reset(&c);
+    }
+    EXPECT_EQ(1u, d.count[MCP_DEPRECATION_ROOTS]);
+    EXPECT_EQ(1u, d.count[MCP_DEPRECATION_SAMPLING]);
+    EXPECT_EQ(1u, d.count[MCP_DEPRECATION_SAMPLING_INCLUDE_CONTEXT]);
+    EXPECT_EQ(1u, d.count[MCP_DEPRECATION_LOGGING]);
+    EXPECT_EQ(4u, d.total);
     mcp_server_destroy(srv);
 }

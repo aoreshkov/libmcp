@@ -13,6 +13,9 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #  define _POSIX_C_SOURCE 200809L /* nanosleep, sigaction */
 #endif
+/* The conformance fixtures include deprecated features (logging, sampling, roots). */
+#define MCP_NO_DEPRECATION_WARNINGS
+
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>

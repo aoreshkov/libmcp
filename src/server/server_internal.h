@@ -6,6 +6,7 @@
 
 #include "atomic.h"
 #include "buf.h"
+#include "deprecation.h"
 #include "internal.h"
 #include "mcp/server.h"
 #include "uritemplate.h"
@@ -147,6 +148,7 @@ struct mcp_server {
     mcp__spinlock tasks_lock;   /* guards the task list and every task's mutable fields */
     mcp__task *tasks;
     size_t task_count;
+    mcp__atomic deprecations; /* mcp_deprecation bits already reported */
 };
 
 struct mcp_conn {
@@ -301,6 +303,14 @@ MCP__HIDDEN mcp_status mcp__call_outcome(mcp_call *call, mcp_status status, char
                                          size_t *len, bool *failed);
 MCP__HIDDEN void mcp__call_release(mcp_call *call);
 MCP__HIDDEN void mcp__call_finish(mcp_call *call, mcp_status status);
+/* Reports a deprecated feature through opts.on_deprecation, once. */
+static inline void mcp__server_deprecated(mcp_server *srv, mcp_deprecation feature,
+                                          const char *detail)
+{
+    mcp__deprecated(srv->opts.on_deprecation, srv->opts.deprecation_user, &srv->deprecations,
+                    feature, detail);
+}
+
 MCP__HIDDEN mcp_json_mut *mcp__result_meta(mcp_server *srv, mcp_json_builder *b,
                                            mcp_json_mut *meta);
 MCP__HIDDEN void mcp__send_and_free(const mcp_sink *sink, mcp_json_builder *b, mcp_json_mut *msg,

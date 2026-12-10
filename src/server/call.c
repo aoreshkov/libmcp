@@ -447,6 +447,48 @@ const mcp_json *mcp_call_client_info(const mcp_call *call)
     return call != NULL ? call->client_info : NULL;
 }
 
+const mcp_json *mcp_call_meta(const mcp_call *call)
+{
+    const mcp_json *meta = call != NULL ? mcp_json_obj_get(call->params, MCP_STR("_meta")) : NULL;
+    return mcp_json_type_of(meta) == MCP_JSON_OBJECT ? meta : NULL;
+}
+
+/* meta[key] if it is a string, else empty. */
+static mcp_str meta_string(const mcp_json *meta, const char *key)
+{
+    mcp_str v = {NULL, 0};
+    if (mcp_json_get_string(mcp_json_obj_get(meta, mcp_str_from_cstr(key)), &v) != MCP_OK) {
+        return (mcp_str){NULL, 0};
+    }
+    return v;
+}
+
+bool mcp_call_trace_context(const mcp_call *call, mcp_trace_context *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    *out = (mcp_trace_context){{NULL, 0}, {NULL, 0}, {NULL, 0}};
+    const mcp_json *meta = mcp_call_meta(call);
+    if (meta == NULL) {
+        return false;
+    }
+    /* Each part on its own, so a bad baggage does not drop a good traceparent. */
+    mcp_trace_context t = {meta_string(meta, MCP_META_TRACEPARENT), {NULL, 0}, {NULL, 0}};
+    if (t.traceparent.len != 0 && mcp_trace_context_valid(&t)) {
+        out->traceparent = t.traceparent;
+        t.tracestate = meta_string(meta, MCP_META_TRACESTATE);
+        if (t.tracestate.len != 0 && mcp_trace_context_valid(&t)) {
+            out->tracestate = t.tracestate;
+        }
+    }
+    mcp_trace_context bag = {{NULL, 0}, {NULL, 0}, meta_string(meta, MCP_META_BAGGAGE)};
+    if (bag.baggage.len != 0 && mcp_trace_context_valid(&bag)) {
+        out->baggage = bag.baggage;
+    }
+    return out->traceparent.len != 0;
+}
+
 bool mcp_call_client_has(const mcp_call *call, unsigned caps)
 {
     return call != NULL && (call->caps_bits & caps) == caps;
@@ -907,6 +949,31 @@ const mcp_json *mcp_call_input_response(const mcp_call *call, mcp_str key)
     return call != NULL ? mcp_json_obj_get(call->input_responses, key) : NULL;
 }
 
+/* Sampling (and its includeContext values other than "none") and roots are deprecated. */
+static void report_input_deprecations(mcp_server *srv, unsigned need, mcp_json_mut *params)
+{
+    if (need == MCP_CLIENT_CAP_ROOTS) {
+        mcp__server_deprecated(srv, MCP_DEPRECATION_ROOTS,
+                               "a handler asked the client for roots/list; pass directories "
+                               "via tool parameters, resource URIs or configuration");
+        return;
+    }
+    if ((need & MCP_CLIENT_CAP_SAMPLING) == 0) {
+        return;
+    }
+    mcp__server_deprecated(srv, MCP_DEPRECATION_SAMPLING,
+                           "a handler asked the client for sampling/createMessage; integrate "
+                           "with the LLM provider's API directly");
+    mcp_str ctx = {NULL, 0};
+    if (mcp_json_mut_get_string(mcp_json_mut_obj_get(params, MCP_STR("includeContext")), &ctx) ==
+            MCP_OK &&
+        !mcp_str_eq(ctx, MCP_STR("none"))) {
+        mcp__server_deprecated(srv, MCP_DEPRECATION_SAMPLING_INCLUDE_CONTEXT,
+                               "a sampling request asked for includeContext \"thisServer\" or "
+                               "\"allServers\"; omit it or use \"none\"");
+    }
+}
+
 mcp_status mcp_call_request_input(mcp_call *call, mcp_str key, mcp_str method, mcp_json_mut *params)
 {
     if (call == NULL || call->kind == MCP_CALL_COMPLETION || key.len == 0 || !mcp_utf8_valid(key)) {
@@ -941,6 +1008,7 @@ mcp_status mcp_call_request_input(mcp_call *call, mcp_str key, mcp_str method, m
         (params != NULL && mcp_json_mut_type_of(params) != MCP_JSON_OBJECT)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
+    report_input_deprecations(call->srv, need, params);
     MCP__TRY(mcp_call_require(call, need));
     mcp_json_builder *b = call->b;
     if (call->input_requests == NULL) {

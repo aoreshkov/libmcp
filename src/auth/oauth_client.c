@@ -15,6 +15,7 @@
 
 #include <string.h>
 
+#include "deprecation.h"
 #include "http_parser.h"
 #include "internal.h"
 #include "oauth_internal.h"
@@ -418,6 +419,7 @@ struct mcp_oauth_client {
     mcp_allocator wipe;
     const mcp_allocator *alloc; /* &wipe */
     mcp_oauth_client_options o; /* its strings point at the copies below */
+    mcp__atomic deprecations;   /* mcp_deprecation bits already reported */
     char *redirect_uri;
     char *client_metadata_url;
     char *client_name;
@@ -1296,6 +1298,10 @@ static mcp_status client_for(oc *c, oc_bind *b, oc_reg **out)
                        (mcp_str){NULL, 0}, "none", out);
     }
     if (!c->o.no_dynamic_registration && b->as.register_ep != NULL) {
+        mcp__deprecated(c->o.on_deprecation, c->o.user, &c->deprecations,
+                        MCP_DEPRECATION_DYNAMIC_CLIENT_REGISTRATION,
+                        "registering dynamically: no Client ID Metadata Document to use with "
+                        "this authorization server (client_metadata_url)");
         return register_client(c, b, out);
     }
     say(c,

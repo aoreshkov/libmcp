@@ -218,8 +218,10 @@ typedef struct mcp_client_options {
     mcp_client_input_fn on_elicit;
     bool elicit_url; /**< Also declare URL-mode elicitation. Requires @ref on_elicit. */
     /** Answers `sampling/createMessage`; declares `sampling`. Deprecated feature. */
+    MCP_DEPRECATED_MEMBER(MCP__MSG_SAMPLING)
     mcp_client_input_fn on_sample;
     /** Answers `roots/list`; declares `roots`. Deprecated feature. */
+    MCP_DEPRECATED_MEMBER(MCP__MSG_ROOTS)
     mcp_client_input_fn on_roots;
     /** JSON object merged into `clientCapabilities` (e.g. `extensions`). Empty: none. */
     mcp_str extra_capabilities;
@@ -239,6 +241,14 @@ typedef struct mcp_client_options {
     /** Monotonic milliseconds. NULL: the OS clock. */
     uint64_t (*now_ms_fn)(void *user);
     void *platform_user; /**< Passed to @ref now_ms_fn. */
+    /**
+     * Reports the first use of each deprecated protocol feature: @ref
+     * on_sample and @ref on_roots (at create), and logging requested with
+     * mcp_client_set_log_level() or a request's `log` option. NULL: not
+     * reported.
+     */
+    mcp_deprecation_fn on_deprecation;
+    void *deprecation_user; /**< Passed to @ref on_deprecation. */
 } mcp_client_options;
 
 #define MCP_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_client_options)
@@ -315,9 +325,27 @@ typedef struct mcp_client_request_options {
     mcp_client_notification_fn on_notification;
     void *user;          /**< Passed to the callbacks above. */
     uint32_t timeout_ms; /**< 0: the client's default. */
-    bool log;            /**< Send @ref log_level as `_meta` logLevel. */
+    /** Send @ref log_level as `_meta` logLevel. Deprecated feature. */
+    MCP_DEPRECATED_MEMBER(MCP__MSG_LOGGING)
+    bool log;
+    MCP_DEPRECATED_MEMBER(MCP__MSG_LOGGING)
     mcp_log_level log_level;
     bool bypass_cache; /**< Ignore cached results (the response may still be cached). */
+    /**
+     * Extra members of the request's `_meta`, as JSON object text, for
+     * extensions: sent in both eras and on every round of the request.
+     * Members the engine sets (the `io.modelcontextprotocol/` request fields
+     * and `progressToken`) and the trace context keys (use @ref trace) are
+     * refused with #MCP_ERR_INVALID_ARGUMENT. Copied. Empty: none.
+     */
+    mcp_str meta;
+    /**
+     * OpenTelemetry trace context to propagate (`traceparent`, `tracestate`,
+     * `baggage` in `_meta`), on every round of the request. Must pass
+     * mcp_trace_context_valid(), else #MCP_ERR_INVALID_ARGUMENT. Copied; does
+     * not take part in the result cache key.
+     */
+    mcp_trace_context trace;
 } mcp_client_request_options;
 
 #define MCP_CLIENT_REQUEST_OPTIONS_INIT MCP_STRUCT_INIT(mcp_client_request_options)
@@ -368,7 +396,8 @@ MCP_NODISCARD MCP_API mcp_status mcp_client_get_prompt(mcp_client *client, mcp_s
 MCP_NODISCARD MCP_API mcp_status mcp_client_ping(mcp_client *client,
                                                  const mcp_client_request_options *options,
                                                  mcp_client_request **out);
-/** `logging/setLevel`: the session's minimum level of `notifications/message`. */
+/** `logging/setLevel`: the session's minimum level of `notifications/message`. Deprecated. */
+MCP_DEPRECATED(MCP__MSG_LOGGING)
 MCP_NODISCARD MCP_API mcp_status mcp_client_set_log_level(mcp_client *client, mcp_log_level level,
                                                           const mcp_client_request_options *options,
                                                           mcp_client_request **out);

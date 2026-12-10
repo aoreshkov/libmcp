@@ -10,6 +10,13 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #  define _POSIX_C_SOURCE 200809L /* nanosleep */
 #endif
+/*
+ * Logging is a deprecated protocol feature (log to stderr or use OpenTelemetry
+ * in new servers). This example keeps it because the wire tests check the
+ * messages it sends; the define silences the deprecation warnings.
+ */
+#define MCP_NO_DEPRECATION_WARNINGS
+
 #include <stdio.h>
 #include <string.h>
 

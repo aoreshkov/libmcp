@@ -555,6 +555,8 @@ typedef struct saved_state {
     int64_t expires_at;
     char reg_issuer[64], client_id[32], method[32];
     bool reg_has_secret;
+    int deprecations;
+    mcp_deprecation deprecated;
 } saved_state;
 
 static saved_state g_saved;
@@ -588,6 +590,14 @@ static void save_registration(void *user, const mcp_oauth_credentials *r)
     copy_opt(g_saved.client_id, sizeof g_saved.client_id, r->client_id);
     copy_opt(g_saved.method, sizeof g_saved.method, r->token_endpoint_auth_method);
     g_saved.reg_has_secret = r->client_secret != NULL;
+}
+
+static void on_deprecation(void *user, mcp_deprecation feature, mcp_str detail)
+{
+    (void)user;
+    (void)detail;
+    g_saved.deprecations++;
+    g_saved.deprecated = feature;
 }
 
 /* The saved tokens, with the access and refresh token replaced when given. */
@@ -817,6 +827,7 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     oo.log = on_log;
     oo.save_tokens = save_tokens;
     oo.save_registration = save_registration;
+    oo.on_deprecation = on_deprecation;
     memset(&g_saved, 0, sizeof g_saved);
     mcp_oauth_client *oc = NULL;
     ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
@@ -838,6 +849,9 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     EXPECT_STREQ("dyn-1", g_saved.client_id);
     EXPECT_STREQ("none", g_saved.method);
     EXPECT_FALSE(g_saved.reg_has_secret);
+    /* Dynamic Client Registration is reported as deprecated. */
+    EXPECT_EQ(1, g_saved.deprecations);
+    EXPECT_EQ(MCP_DEPRECATION_DYNAMIC_CLIENT_REGISTRATION, g_saved.deprecated);
     EXPECT_EQ(1, g_saved.token_saves);
     EXPECT_STREQ(g_resource, g_saved.server_url);
     EXPECT_STREQ(g_resource, g_saved.resource);

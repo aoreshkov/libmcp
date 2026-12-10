@@ -77,6 +77,7 @@
 
 #include "mcp/config.h"
 #include "mcp/core.h"
+#include "mcp/protocol.h"
 
 MCP_BEGIN_DECLS
 
@@ -147,7 +148,11 @@ typedef struct mcp_oauth_client_options {
     const char *client_metadata_url;
     /** `client_name` for Dynamic Client Registration. NULL: "libmcp". */
     const char *client_name;
-    /** Never register dynamically. */
+    /**
+     * Never register dynamically. Dynamic Client Registration is a deprecated
+     * feature, kept for authorization servers without Client ID Metadata
+     * Document support: prefer @ref client_metadata_url.
+     */
     bool no_dynamic_registration;
     /**
      * Ask for a refresh token: adds `offline_access` to the requested scopes
@@ -175,6 +180,11 @@ typedef struct mcp_oauth_client_options {
      * new ::mcp_oauth_client registers again. Optional.
      */
     void (*save_registration)(void *user, const mcp_oauth_credentials *registration);
+    /**
+     * Reports the first Dynamic Client Registration this client makes (a
+     * deprecated feature), with @ref user. NULL: not reported.
+     */
+    mcp_deprecation_fn on_deprecation;
 } mcp_oauth_client_options;
 
 #define MCP_OAUTH_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_oauth_client_options)

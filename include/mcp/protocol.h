@@ -89,6 +89,9 @@ MCP_API int mcp_protocol_version_era(mcp_str version);
 #define MCP_META_SERVER_INFO "io.modelcontextprotocol/serverInfo"
 #define MCP_META_SUBSCRIPTION_ID "io.modelcontextprotocol/subscriptionId"
 #define MCP_META_PROGRESS_TOKEN "progressToken"
+#define MCP_META_TRACEPARENT "traceparent" /**< W3C Trace Context (OpenTelemetry). */
+#define MCP_META_TRACESTATE "tracestate"   /**< W3C Trace Context (OpenTelemetry). */
+#define MCP_META_BAGGAGE "baggage"         /**< W3C Baggage (OpenTelemetry). */
 
 /* ---- Result types ------------------------------------------------------------ */
 
@@ -155,6 +158,65 @@ typedef struct mcp_implementation {
     mcp_str title;       /**< Optional display name. */
     mcp_str website_url; /**< Optional. */
 } mcp_implementation;
+
+/**
+ * OpenTelemetry trace context, carried in a request's `_meta` under
+ * `traceparent`, `tracestate` and `baggage` (W3C Trace Context and W3C
+ * Baggage). Each member is empty when absent.
+ */
+typedef struct mcp_trace_context {
+    mcp_str traceparent; /**< `version-traceid-parentid-flags`, e.g. `00-<32 hex>-<16 hex>-01`. */
+    mcp_str tracestate;  /**< Vendor entries; meaningless without a traceparent. */
+    mcp_str baggage;     /**< `key=value` list. */
+} mcp_trace_context;
+
+/**
+ * True if every member of @p trace that is set has the W3C syntax: a
+ * traceparent of a known or future version whose trace-id and parent-id are
+ * not all zeros, a tracestate of at most 32 entries (only with a
+ * traceparent), and a baggage list of at most 64 entries and 8192 bytes.
+ * An empty context is valid.
+ */
+MCP_API bool mcp_trace_context_valid(const mcp_trace_context *trace);
+
+/* ---- Deprecated features ------------------------------------------------------ */
+
+/**
+ * Protocol features in the Deprecated state (2026-07-28 changelog). They keep
+ * working during the deprecation window, but new applications should not
+ * adopt them. The headers mark the matching API with MCP_DEPRECATED, and the
+ * on_deprecation hooks of the server, client and OAuth client report them at
+ * run time.
+ */
+typedef enum mcp_deprecation {
+    /** Roots: pass directories or files via tool parameters, resource URIs or configuration. */
+    MCP_DEPRECATION_ROOTS = 1,
+    /** Sampling: integrate with the LLM provider's API directly. */
+    MCP_DEPRECATION_SAMPLING = 2,
+    /** Sampling `includeContext` "thisServer" or "allServers": omit it or use "none". */
+    MCP_DEPRECATION_SAMPLING_INCLUDE_CONTEXT = 3,
+    /** Logging: log to stderr (stdio) or use OpenTelemetry. */
+    MCP_DEPRECATION_LOGGING = 4,
+    /** OAuth Dynamic Client Registration: use a Client ID Metadata Document. */
+    MCP_DEPRECATION_DYNAMIC_CLIENT_REGISTRATION = 5
+} mcp_deprecation;
+
+/* Messages of the compile-time deprecation warnings. */
+#define MCP__MSG_ROOTS "Roots is deprecated: pass directories via tool parameters or resource URIs"
+#define MCP__MSG_SAMPLING "Sampling is deprecated: integrate with the LLM provider's API directly"
+#define MCP__MSG_LOGGING "Logging is deprecated: log to stderr or use OpenTelemetry"
+
+/** Short name of a feature ("roots", "sampling", ...), or NULL for an unknown value. */
+MCP_API const char *mcp_deprecation_name(mcp_deprecation feature);
+
+/**
+ * Reports the first use of a deprecated feature by one server, client or
+ * OAuth client: at most once per feature and object. @p detail says what used
+ * it and how to migrate; it is valid during the call only. May run on any
+ * thread that calls into the object, and during its create function; must not
+ * call back into the object.
+ */
+typedef void (*mcp_deprecation_fn)(void *user, mcp_deprecation feature, mcp_str detail);
 
 /** An HTTP header field: name (compared case-insensitively) and value. */
 typedef struct mcp_header {

@@ -133,3 +133,74 @@ UTEST(arena, out_of_memory)
     mcp_arena_destroy(a);
     ASSERT_EQ(0L, t.live);
 }
+
+/* W3C Trace Context and Baggage syntax. */
+static bool trace_ok(const char *tp, const char *ts, const char *bg)
+{
+    mcp_trace_context t = {mcp_str_from_cstr(tp), mcp_str_from_cstr(ts), mcp_str_from_cstr(bg)};
+    return mcp_trace_context_valid(&t);
+}
+
+UTEST(trace, context_syntax)
+{
+    const char *tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    EXPECT_FALSE(mcp_trace_context_valid(NULL));
+    EXPECT_TRUE(trace_ok(NULL, NULL, NULL));
+    EXPECT_TRUE(trace_ok(tp, NULL, NULL));
+    EXPECT_TRUE(trace_ok("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", NULL, NULL));
+    /* Future versions may append fields after a dash; version 00 may not. */
+    EXPECT_TRUE(trace_ok("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", NULL, NULL));
+    EXPECT_TRUE(
+        trace_ok("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-xyz", NULL, NULL));
+    EXPECT_FALSE(
+        trace_ok("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01xyz", NULL, NULL));
+    EXPECT_FALSE(
+        trace_ok("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-xyz", NULL, NULL));
+    EXPECT_FALSE(trace_ok("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", NULL, NULL));
+    EXPECT_FALSE(trace_ok("00-00000000000000000000000000000000-00f067aa0ba902b7-01", NULL, NULL));
+    EXPECT_FALSE(trace_ok("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", NULL, NULL));
+    EXPECT_FALSE(trace_ok("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", NULL, NULL));
+    EXPECT_FALSE(trace_ok("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0", NULL, NULL));
+    EXPECT_FALSE(trace_ok("00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", NULL, NULL));
+    EXPECT_FALSE(trace_ok("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-zz", NULL, NULL));
+    EXPECT_FALSE(trace_ok("hello", NULL, NULL));
+
+    /* tracestate: only with a traceparent; keys, values, empty members, 32 entries. */
+    EXPECT_TRUE(trace_ok(tp, "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE", NULL));
+    EXPECT_TRUE(trace_ok(tp, " rojo=1 ,, tenant@vendor=x ", NULL));
+    EXPECT_FALSE(trace_ok(NULL, "rojo=1", NULL));
+    EXPECT_FALSE(trace_ok(tp, "Rojo=1", NULL));
+    EXPECT_FALSE(trace_ok(tp, "rojo", NULL));
+    EXPECT_FALSE(trace_ok(tp, "rojo=", NULL));
+    EXPECT_FALSE(trace_ok(tp, "rojo=a=b", NULL));
+    EXPECT_FALSE(trace_ok(tp, "=1", NULL));
+    EXPECT_FALSE(trace_ok(tp, "rojo=\x01", NULL));
+    char many[33 * 5 + 1];
+    size_t n = 0;
+    for (int i = 0; i < 33; i++) {
+        many[n++] = (char)('a' + i % 26);
+        many[n++] = (char)('a' + i / 26);
+        many[n++] = '=';
+        many[n++] = '1';
+        many[n++] = ',';
+    }
+    many[n - 1] = '\0';
+    EXPECT_FALSE(trace_ok(tp, many, NULL));
+    many[32 * 5 - 1] = '\0'; /* 32 entries */
+    EXPECT_TRUE(trace_ok(tp, many, NULL));
+
+    /* baggage: independent of the traceparent; properties; limits. */
+    EXPECT_TRUE(trace_ok(NULL, NULL, "userId=alice,serverNode=DF%2028,isProduction=false"));
+    EXPECT_TRUE(trace_ok(NULL, NULL, "key1 = value1;property1;property2, key2=value2"));
+    EXPECT_TRUE(trace_ok(NULL, NULL, "empty="));
+    EXPECT_FALSE(trace_ok(NULL, NULL, "novalue"));
+    EXPECT_FALSE(trace_ok(NULL, NULL, "a=b,,c=d"));
+    EXPECT_FALSE(trace_ok(NULL, NULL, "a=\"quoted\""));
+    EXPECT_FALSE(trace_ok(NULL, NULL, "a b=c"));
+    EXPECT_FALSE(trace_ok(NULL, NULL, "a=\xc3\xa9"));
+    static char big[8200];
+    memset(big, 'v', sizeof big - 1);
+    big[0] = 'k';
+    big[1] = '=';
+    EXPECT_FALSE(trace_ok(NULL, NULL, big));
+}

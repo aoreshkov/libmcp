@@ -28,6 +28,14 @@ Migration notes for code written against earlier snapshots of `main`:
 - The `*_INIT` macros now work from C++11 on: in C++ they expand to a lambda that
   value-initializes the struct and sets its members, instead of designated initializers, which
   C++ has only from C++20 (and then warns about the members left out).
+- API for features the 2026-07-28 specification deprecates now warns at compile time
+  (`MCP_DEPRECATED`). This covers logging (`mcp_server_options.logging`, `mcp_call_log*`,
+  `mcp_client_set_log_level`, the request options `log` and `log_level`), sampling
+  (`mcp_client_options.on_sample`) and roots (`mcp_client_options.on_roots`). Struct members
+  are marked in C only, because C++ compilers would warn on every copy of the struct. An
+  application that must keep supporting these features defines `MCP_NO_DEPRECATION_WARNINGS`
+  before including any libmcp header. In C, `MCP_SERVER_OPTIONS_INIT` now uses designated
+  initializers so that it does not name the deprecated member.
 
 ### Added
 
@@ -115,6 +123,16 @@ Migration notes for code written against earlier snapshots of `main`:
   one, so another local process can't keep the browser out. When connections can't be accepted
   at all, for example because the process is out of file descriptors, the wait fails with
   `MCP_ERR_IO` instead of spinning until it times out.
+- OpenTelemetry trace context in `_meta`:
+  - Clients set `mcp_client_request_options.trace` (`traceparent`, `tracestate`, `baggage`),
+    which is checked against the W3C syntax with `mcp_trace_context_valid()`.
+  - Clients can also add extension members with `mcp_client_request_options.meta`. Both are
+    sent in either era and on every round of a request, and are left out of the cache key.
+  - Handlers read the trace context with `mcp_call_trace_context()`, which leaves out values
+    that are not valid, and the whole `_meta` with `mcp_call_meta()`.
+- Deprecation reporting: an `on_deprecation` hook in the server, client and OAuth client options
+  reports the first use of each deprecated feature (`mcp_deprecation`). The features are roots,
+  sampling and its `includeContext` values, logging, and Dynamic Client Registration.
 - Dual-era support for 2025-11-25 peers: server sessions over stdio and HTTP (`Mcp-Session-Id`,
   GET stream), input requests sent as server-to-client requests, a client era probe with
   `initialize` fallback, and SSE resumption.
