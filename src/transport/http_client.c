@@ -10,6 +10,14 @@
  * and a DELETE ends the session on destroy; a GET stream carries the server's
  * own messages; a response stream that breaks before its response is resumed
  * with a GET and `Last-Event-ID`, after the server's `retry` delay.
+ *
+ * HTTP+SSE (2024-11-05) servers: when the initialize POST is refused with a
+ * 4xx, a GET of the URL is tried. If it opens an event stream whose first event
+ * is `endpoint`, the server speaks the old transport: every POST goes to the
+ * endpoint it names (same origin only) and the answers arrive on that stream,
+ * matched to their requests by JSON-RPC id. The stream is the session: when it
+ * ends, the requests awaiting an answer fail, and later ones report a 404 so
+ * that the engine initializes a new session over a new stream.
  */
 #include "mcp/http_client.h"
 
@@ -31,6 +39,7 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
 
 #  include "buf.h"
 #  include "crypto.h"
+#  include "deprecation.h"
 #  include "internal.h"
 #  include "oauth_internal.h"
 #  include "platform.h"
@@ -41,6 +50,7 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
 #  define HC_DELETE_TIMEOUT_MS 2000L /* ending the session on destroy */
 #  define HC_MAX_AUTH 3              /* authorizations for one request */
 #  define HC_MAX_CHALLENGE 8192      /* WWW-Authenticate values kept */
+#  define HC_MAX_ENDPOINT 4096       /* the URL of an HTTP+SSE `endpoint` event */
 
 typedef struct hc_event {
     uint64_t exchange;
@@ -61,7 +71,8 @@ typedef struct hc hc;
 typedef enum hx_kind {
     HX_POST,   /* a message */
     HX_RESUME, /* GET resuming the response stream of an exchange */
-    HX_LISTEN  /* GET stream for the server's own messages (legacy session) */
+    HX_LISTEN, /* GET stream for the server's own messages (legacy session) */
+    HX_SSE     /* GET stream of the HTTP+SSE transport: the session and every answer */
 } hx_kind;
 
 typedef struct hx {
@@ -91,6 +102,9 @@ typedef struct hx {
     unsigned auth_attempts;
     int auth_http;   /* the refusal awaiting authorization: 401 or 403 */
     bool await_auth; /* refused: authorize, then start again */
+    /* HTTP+SSE. */
+    bool await_endpoint; /* a POST held until the stream names its endpoint */
+    uint64_t sse_gen;    /* the stream it was sent on */
     struct hx *next;
 } hx;
 
@@ -110,6 +124,15 @@ struct hc {
     char *session_id; /* NULL: none */
     char *version;    /* protocol version of the session; NULL: modern era */
     bool listen_off;  /* the server refused the GET stream */
+    /* HTTP+SSE (2024-11-05). */
+    bool sse;           /* the server spoke HTTP+SSE: POSTs go to the endpoint */
+    bool sse_reported;  /* the deprecation was reported */
+    char *endpoint;     /* the POST URL the current stream named; NULL: none (yet) */
+    uint64_t sse_gen;   /* the current stream (counts streams) */
+    int fallback_http;  /* the status that refused the initialize POST */
+    uint64_t *awaiting; /* exchanges POSTed on the current stream, answered on it */
+    size_t awaiting_len;
+    size_t awaiting_cap;
 };
 
 /* ---- Events --------------------------------------------------------------- */
@@ -185,7 +208,7 @@ static size_t on_header(char *data, size_t size, size_t n, void *user)
         if (code >= 200) {
             x->head_done = true; /* the final header block (not 1xx) */
         }
-        if (code >= 200 && code < 300 && x->initialize && x->sid_len != 0) {
+        if (code >= 200 && code < 300 && x->initialize && x->sid_len != 0 && !x->t->sse) {
             adopt_session(x->t, (mcp_str){x->sid, x->sid_len});
         }
         return len;
@@ -246,9 +269,119 @@ static size_t on_header(char *data, size_t size, size_t n, void *user)
     return len;
 }
 
+static char lower_ascii(char c)
+{
+    if (c >= 'A' && c <= 'Z') {
+        c = (char)(c - 'A' + 'a');
+    }
+    return c;
+}
+
+static bool eq_ci(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        char ca = lower_ascii(*a);
+        char cb = lower_ascii(*b);
+        if (ca != cb) {
+            return false;
+        }
+        if (ca == '\0') {
+            return true;
+        }
+    }
+}
+
+/* Both URLs have the part, equal, or neither has it. */
+static bool same_part(CURLU *a, CURLU *b, CURLUPart part, unsigned flags, bool nocase)
+{
+    char *pa = NULL;
+    char *pb = NULL;
+    bool ha = curl_url_get(a, part, &pa, flags) == CURLUE_OK;
+    bool hb = curl_url_get(b, part, &pb, flags) == CURLUE_OK;
+    bool same = ha == hb && (!ha || (nocase ? eq_ci(pa, pb) : strcmp(pa, pb) == 0));
+    curl_free(pa);
+    curl_free(pb);
+    return same;
+}
+
+/*
+ * The POST URL of an `endpoint` event: @p ref resolved against the stream's
+ * URL. NULL unless it has the same scheme, host, port and credentials, so that
+ * a server cannot send the client's messages, or its token, elsewhere.
+ */
+static char *resolve_endpoint(hc *t, mcp_str ref)
+{
+    if (ref.len == 0 || ref.len > HC_MAX_ENDPOINT) {
+        return NULL;
+    }
+    for (size_t i = 0; i < ref.len; i++) {
+        unsigned char ch = (unsigned char)ref.ptr[i];
+        if (ch <= 0x20 || ch >= 0x7f) {
+            return NULL; /* a URI reference is printable ASCII */
+        }
+    }
+    char *in = mcp__malloc(t->alloc, ref.len + 1);
+    CURLU *base = curl_url();
+    CURLU *u = curl_url();
+    char *out = NULL;
+    bool ok = in != NULL && base != NULL && u != NULL;
+    if (ok) {
+        memcpy(in, ref.ptr, ref.len);
+        in[ref.len] = '\0';
+        ok = curl_url_set(base, CURLUPART_URL, t->url, 0) == CURLUE_OK &&
+             curl_url_set(u, CURLUPART_URL, t->url, 0) == CURLUE_OK &&
+             curl_url_set(u, CURLUPART_URL, in, 0) == CURLUE_OK; /* relative to the base */
+    }
+    ok = ok && same_part(base, u, CURLUPART_SCHEME, 0, true) &&
+         same_part(base, u, CURLUPART_HOST, 0, true) &&
+         same_part(base, u, CURLUPART_PORT, CURLU_DEFAULT_PORT, false) &&
+         same_part(base, u, CURLUPART_USER, 0, false) &&
+         same_part(base, u, CURLUPART_PASSWORD, 0, false) &&
+         curl_url_set(u, CURLUPART_FRAGMENT, NULL, 0) == CURLUE_OK &&
+         curl_url_get(u, CURLUPART_URL, &out, 0) == CURLUE_OK;
+    char *copy = NULL;
+    if (ok) {
+        size_t n = strlen(out);
+        copy = mcp__malloc(t->alloc, n + 1);
+        if (copy != NULL) {
+            memcpy(copy, out, n + 1);
+        }
+    }
+    curl_free(out);
+    curl_url_cleanup(u);
+    curl_url_cleanup(base);
+    mcp__free(t->alloc, in);
+    return copy;
+}
+
+/* An event of the HTTP+SSE stream: first `endpoint`, then the server's messages. */
+static mcp_status on_sse_event(hx *x, mcp_str event, mcp_str data)
+{
+    hc *t = x->t;
+    if (t->endpoint == NULL) {
+        if (!mcp_str_eq(event, MCP_STR("endpoint"))) {
+            return MCP_ERR_PROTOCOL; /* not an HTTP+SSE server */
+        }
+        t->endpoint = resolve_endpoint(t, data);
+        if (t->endpoint == NULL) {
+            return MCP_ERR_PROTOCOL;
+        }
+        t->sse = true; /* poll starts the held POSTs: no libcurl calls in a callback */
+        return MCP_OK;
+    }
+    if (mcp_str_eq(event, MCP_STR("message")) && data.len != 0) {
+        queue(t, 0, false, MCP_OK, 0, data); /* matched to its request by id */
+        x->delivered = true;
+    }
+    return t->failed;
+}
+
 static mcp_status on_event(void *user, mcp_str event, mcp_str data)
 {
     hx *x = user;
+    if (x->kind == HX_SSE) {
+        return on_sse_event(x, event, data);
+    }
     if (mcp_str_eq(event, MCP_STR("message")) && data.len != 0 &&
         (x->exchange != 0 || x->kind == HX_LISTEN)) {
         hc_event *e = queue(x->t, x->exchange, false, MCP_OK, 0, data);
@@ -402,7 +535,9 @@ static mcp_status setup_easy(hc *t, hx *x, const char *custom)
               r = curl_easy_setopt(e, opt, val);                                                   \
           }                                                                                        \
       } while (0)
-    SET(CURLOPT_URL, t->url);
+    /* HTTP+SSE: messages go to the endpoint of the stream. */
+    bool to_endpoint = x->kind == HX_POST && x->body != NULL && t->endpoint != NULL;
+    SET(CURLOPT_URL, to_endpoint ? t->endpoint : t->url);
     SET(CURLOPT_NOSIGNAL, 1L);
     if (x->body != NULL) {
         SET(CURLOPT_POST, 1L);
@@ -544,14 +679,19 @@ static mcp_status open_get(hc *t, hx_kind kind, uint64_t exchange, mcp_str last_
     return hx_start(t, x);
 }
 
-static hx *find_listen(hc *t)
+static hx *find_kind(hc *t, hx_kind kind)
 {
     for (hx *x = t->xs; x != NULL; x = x->next) {
-        if (x->kind == HX_LISTEN) {
+        if (x->kind == kind) {
             return x;
         }
     }
     return NULL;
+}
+
+static hx *find_listen(hc *t)
+{
+    return find_kind(t, HX_LISTEN);
 }
 
 static uint64_t retry_of(const hx *x)
@@ -575,8 +715,8 @@ static bool answers_request(mcp_str body)
     return yes;
 }
 
-/* A POST the server refused: kept, without its transfer, until poll authorizes. */
-static void park(hc *t, hx *x, int http)
+/* Drops the transfer of a POST, which is kept to be started again. */
+static void reset_transfer(hc *t, hx *x)
 {
     curl_multi_remove_handle(t->multi, x->easy);
     curl_easy_cleanup(x->easy);
@@ -590,8 +730,114 @@ static void park(hc *t, hx *x, int http)
     x->err = MCP_OK;
     x->sid_len = 0;
     x->delivered = false;
+}
+
+/* A POST the server refused: kept, without its transfer, until poll authorizes. */
+static void park(hc *t, hx *x, int http)
+{
+    reset_transfer(t, x);
     x->auth_http = http;
     x->await_auth = true;
+}
+
+/* ---- HTTP+SSE ----------------------------------------------------------------- */
+
+/* A refusal of the initialize POST that may come from an HTTP+SSE server. */
+static bool fallback_status(int http)
+{
+    return http >= 400 && http < 500 && http != 401 && http != 403 && http != 407 && http != 429;
+}
+
+/* Opens a new HTTP+SSE stream; the POSTs held until it names its endpoint wait for it. */
+static mcp_status open_sse(hc *t)
+{
+    mcp__free(t->alloc, t->endpoint);
+    t->endpoint = NULL;
+    t->sse_gen++;
+    return open_get(t, HX_SSE, 0, (mcp_str){NULL, 0}, 0, 0);
+}
+
+/* The exchange waits for its answer on the current stream. */
+static void await_answer(hc *t, uint64_t exchange)
+{
+    if (t->awaiting_len == t->awaiting_cap) {
+        size_t keep = 0; /* drop the answered ones first */
+        for (size_t i = 0; i < t->awaiting_len; i++) {
+            if (mcp_client_exchange_pending(t->client, t->awaiting[i])) {
+                t->awaiting[keep++] = t->awaiting[i];
+            }
+        }
+        t->awaiting_len = keep;
+    }
+    if (t->awaiting_len == t->awaiting_cap) {
+        size_t cap = t->awaiting_cap != 0 ? t->awaiting_cap * 2 : 8;
+        uint64_t *a = cap <= SIZE_MAX / sizeof *a ? mcp__malloc(t->alloc, cap * sizeof *a) : NULL;
+        if (a == NULL) {
+            queue(t, exchange, true, MCP_ERR_NO_MEMORY, 0, (mcp_str){NULL, 0});
+            return;
+        }
+        if (t->awaiting_len != 0) {
+            memcpy(a, t->awaiting, t->awaiting_len * sizeof *a);
+        }
+        mcp__free(t->alloc, t->awaiting);
+        t->awaiting = a;
+        t->awaiting_cap = cap;
+    }
+    t->awaiting[t->awaiting_len++] = exchange;
+}
+
+/*
+ * The HTTP+SSE stream is gone (or replaced): the exchanges awaiting an answer
+ * on it, and the POSTs held for its endpoint, end with @p st and @p http.
+ */
+static void sse_lost(hc *t, mcp_status st, int http)
+{
+    mcp__free(t->alloc, t->endpoint);
+    t->endpoint = NULL;
+    for (size_t i = 0; i < t->awaiting_len; i++) {
+        queue(t, t->awaiting[i], true, MCP_ERR_IO, 0, (mcp_str){NULL, 0});
+    }
+    t->awaiting_len = 0;
+    hx **pp = &t->xs;
+    while (*pp != NULL) {
+        hx *x = *pp;
+        if (x->kind == HX_SSE || x->await_endpoint) {
+            *pp = x->next;
+            if (x->await_endpoint && x->exchange != 0) {
+                queue(t, x->exchange, true, st, http, (mcp_str){NULL, 0});
+            }
+            hx_free(t, x);
+        } else {
+            pp = &x->next;
+        }
+    }
+}
+
+/* Starts the POSTs held for the endpoint, once the stream has named it. */
+static void start_held(hc *t)
+{
+    if (t->endpoint == NULL) {
+        return;
+    }
+    if (!t->sse_reported && t->client != NULL) {
+        t->sse_reported = true;
+        mcp__client_deprecated(t->client, MCP_DEPRECATION_HTTP_SSE,
+                               "the server uses the HTTP+SSE transport of 2024-11-05: "
+                               "it should move to Streamable HTTP");
+    }
+    for (hx *x = t->xs; x != NULL;) {
+        if (!x->await_endpoint) {
+            x = x->next;
+            continue;
+        }
+        x->await_endpoint = false;
+        x->sse_gen = t->sse_gen;
+        uint64_t exchange = x->exchange;
+        if (hx_start(t, x) != MCP_OK && exchange != 0) { /* on failure x is freed */
+            queue(t, exchange, true, MCP_ERR_IO, 0, (mcp_str){NULL, 0});
+        }
+        x = t->xs; /* the list may have changed */
+    }
 }
 
 /* The transfer finished: queue its message (JSON body) and its end. */
@@ -607,11 +853,41 @@ static void finalize(hc *t, hx *x, CURLcode res)
         park(t, x, http);
         return;
     }
-    bool refused = (http == 401 || http == 403) &&
-                   !(x->json && answers_request((mcp_str){x->buf.data, x->buf.len}));
+    bool answers = x->json && answers_request((mcp_str){x->buf.data, x->buf.len});
+    if (x->kind == HX_SSE) {
+        /* The stream ended. Before naming an endpoint: no HTTP+SSE server, and the
+           initialize POST fails with the status that refused it. */
+        bool refused_get = http == 401 || http == 403;
+        mcp_status why = x->err == MCP_ERR_NO_MEMORY ? MCP_ERR_NO_MEMORY
+                         : refused_get               ? MCP_ERR_UNAUTHORIZED
+                                                     : MCP_ERR_IO;
+        sse_lost(t, why, t->sse || refused_get ? http : t->fallback_http); /* frees x */
+        return;
+    }
+    if (x->sse_gen != 0 && res == CURLE_OK && http >= 200 && http < 300) {
+        /* Accepted by the HTTP+SSE endpoint: the answer comes on the stream, if it still runs. */
+        if (x->exchange != 0 && x->sse_gen == t->sse_gen && t->endpoint != NULL) {
+            await_answer(t, x->exchange);
+        } else if (x->exchange != 0) {
+            queue(t, x->exchange, true, MCP_ERR_IO, 0, (mcp_str){NULL, 0});
+        }
+        unlink_hx(t, x);
+        hx_free(t, x);
+        return;
+    }
+    if (res == CURLE_OK && x->kind == HX_POST && x->initialize && !t->sse &&
+        fallback_status(http) && !answers && find_kind(t, HX_SSE) == NULL) {
+        /* Perhaps an HTTP+SSE server: hold the initialize until a GET names its endpoint. */
+        t->fallback_http = http;
+        if (open_sse(t) == MCP_OK) {
+            reset_transfer(t, x);
+            x->await_endpoint = true;
+            return;
+        }
+    }
+    bool refused = (http == 401 || http == 403) && !answers;
     /* 404 for the session: expired, unless the body answers this request (a JSON-RPC error). */
-    bool expired = http == 404 && x->sent_session && t->session_id != NULL &&
-                   !(x->json && answers_request((mcp_str){x->buf.data, x->buf.len}));
+    bool expired = http == 404 && x->sent_session && t->session_id != NULL && !answers;
     if (expired) {
         mcp__free(t->alloc, t->session_id);
         t->session_id = NULL;
@@ -714,6 +990,34 @@ static mcp_status h_send(void *ctx, const mcp_client_message *msg)
     }
     x->next = t->xs;
     t->xs = x;
+    if (t->sse) {
+        if (x->initialize) {
+            sse_lost(t, MCP_ERR_IO, 0); /* a new session needs a new stream */
+            st = open_sse(t);
+            if (st != MCP_OK) {
+                unlink_hx(t, x);
+                hx_free(t, x);
+                return st;
+            }
+        }
+        if (t->endpoint == NULL && find_kind(t, HX_SSE) == NULL) {
+            /* The session ended with its stream: report it like an expired session, so
+               that the engine initializes a new one. */
+            unlink_hx(t, x);
+            hx_free(t, x);
+            if (msg->exchange == 0) {
+                return MCP_ERR_IO;
+            }
+            return queue(t, msg->exchange, true, MCP_ERR_IO, 404, (mcp_str){NULL, 0}) != NULL
+                       ? MCP_OK
+                       : MCP_ERR_NO_MEMORY;
+        }
+        if (t->endpoint == NULL) {
+            x->await_endpoint = true; /* poll starts it once the stream names its endpoint */
+            return MCP_OK;
+        }
+        x->sse_gen = t->sse_gen;
+    }
     return hx_start(t, x);
 }
 
@@ -771,6 +1075,9 @@ static void h_session(void *ctx, mcp_str version)
         hx_free(t, listen);
     }
     if (version.len == 0) {
+        if (t->sse) {
+            sse_lost(t, MCP_ERR_IO, 0);
+        }
         return; /* the session ended (expired) */
     }
     t->version = mcp__malloc(t->alloc, version.len + 1);
@@ -780,7 +1087,7 @@ static void h_session(void *ctx, mcp_str version)
     }
     memcpy(t->version, version.ptr, version.len);
     t->version[version.len] = '\0';
-    if (!t->listen_off) {
+    if (!t->listen_off && !t->sse) { /* HTTP+SSE: the stream already carries everything */
         (void)open_get(t, HX_LISTEN, 0, (mcp_str){NULL, 0}, 0, 0); /* best effort */
     }
 }
@@ -868,6 +1175,7 @@ static mcp_status h_poll(void *ctx, int timeout_ms)
     int timer = start_due(t);
     drive(t);
     run_auth(t);
+    start_held(t);
     if (t->head == NULL && timeout_ms != 0 && t->xs != NULL) {
         int wait = timeout_ms < 0 ? INT_MAX : timeout_ms;
         if (timer >= 0 && timer < wait) {
@@ -877,6 +1185,7 @@ static mcp_status h_poll(void *ctx, int timeout_ms)
         (void)start_due(t);
         drive(t);
         run_auth(t);
+        start_held(t);
     }
     mcp_status st = t->failed;
     t->failed = MCP_OK;
@@ -957,6 +1266,8 @@ static void h_destroy(void *ctx)
     curl_slist_free_all(t->extra);
     mcp__free(t->alloc, t->session_id);
     mcp__free(t->alloc, t->version);
+    mcp__free(t->alloc, t->endpoint);
+    mcp__free(t->alloc, t->awaiting);
     mcp__free(t->alloc, t->url);
     mcp__free(t->alloc, t);
 }

@@ -720,4 +720,359 @@ UTEST(http_client, errors)
     mcp_client_destroy(c);
 }
 
+/* ---- A scripted HTTP+SSE (2024-11-05) server ----------------------------------------- */
+
+typedef struct sfake {
+    tsock listener;
+    uint16_t port;
+    mcp__thread th;
+    atomic_int stop;
+    const char *endpoint;  /* the endpoint event's data; NULL: "/messages?session=<n>" */
+    bool no_endpoint;      /* the stream starts with a message event instead */
+    bool drop_on_call;     /* tools/call: the stream closes instead of answering */
+    tsock stream;          /* the current session's stream */
+    int session;           /* streams opened */
+    atomic_int gets;       /* GETs of /mcp */
+    atomic_int mcp_posts;  /* POSTs to /mcp (refused with 405) */
+    atomic_int msg_posts;  /* POSTs to the endpoint */
+    atomic_int stale;      /* POSTs naming an old session (404) */
+    atomic_int session_id; /* POSTs that carried Mcp-Session-Id */
+    char req[16384];
+} sfake;
+
+static sfake g_sfake;
+
+static void ssend(tsock s, const char *data)
+{
+#  if defined(MSG_NOSIGNAL)
+    (void)send(s, data, (int)strlen(data), MSG_NOSIGNAL);
+#  else
+    (void)send(s, data, (int)strlen(data), 0);
+#  endif
+}
+
+static void sfake_event(sfake *f, const char *event, const char *data)
+{
+    char buf[1024];
+    (void)snprintf(buf, sizeof buf, "event: %s\ndata: %s\n\n", event, data);
+    ssend(f->stream, buf);
+}
+
+static void sfake_answer(sfake *f, const char *id)
+{
+    char body[512];
+    const char *result = "{}";
+    if (strstr(f->req, "\"method\":\"initialize\"") != NULL) {
+        result = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},"
+                 "\"serverInfo\":{\"name\":\"old\",\"version\":\"1\"}}";
+    } else if (strstr(f->req, "\"method\":\"tools/list\"") != NULL) {
+        result = "{\"tools\":[{\"name\":\"x\",\"inputSchema\":{\"type\":\"object\"}}]}";
+    } else if (strstr(f->req, "\"method\":\"tools/call\"") != NULL) {
+        result = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}";
+    }
+    (void)snprintf(body, sizeof body, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}", id, result);
+    sfake_event(f, "message", body);
+}
+
+static void serve_sfake(void *arg)
+{
+    sfake *f = arg;
+    char id[32];
+    char path[64];
+    while (!atomic_load(&f->stop)) {
+        tsock s = accept(f->listener, NULL, NULL);
+        if (s == TBAD) {
+            break;
+        }
+#  if defined(SO_NOSIGPIPE)
+        int one = 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#  endif
+        if (atomic_load(&f->stop) || !read_request(s, f->req, sizeof f->req)) {
+            tclose(s);
+            continue;
+        }
+        id[0] = '\0';
+        const char *ip = strstr(f->req, "\"id\":");
+        if (ip != NULL) {
+            ip += 5;
+            size_t n = strcspn(ip, ",}");
+            if (n < sizeof id) {
+                memcpy(id, ip, n);
+                id[n] = '\0';
+            }
+        }
+        if (strstr(f->req, "\r\nMcp-Session-Id: ") != NULL) {
+            atomic_fetch_add(&f->session_id, 1);
+        }
+        if (strncmp(f->req, "GET /mcp ", 9) == 0) {
+            if (f->stream != TBAD) {
+                tclose(f->stream); /* a new session */
+            }
+            f->stream = s;
+            f->session++;
+            ssend(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                     "Cache-Control: no-cache\r\n\r\n");
+            if (f->no_endpoint) {
+                sfake_event(f, "message", NOTE);
+            } else if (f->endpoint != NULL) {
+                sfake_event(f, "endpoint", f->endpoint);
+            } else {
+                (void)snprintf(path, sizeof path, "/messages?session=%d", f->session);
+                sfake_event(f, "endpoint", path);
+            }
+            atomic_fetch_add(&f->gets, 1);
+            continue; /* kept open */
+        }
+        if (strncmp(f->req, "POST /mcp ", 10) == 0) {
+            atomic_fetch_add(&f->mcp_posts, 1);
+            reply(s, 405, "", "text/plain", "");
+            tclose(s);
+            continue;
+        }
+        (void)snprintf(path, sizeof path, "POST /messages?session=%d ", f->session);
+        if (strncmp(f->req, path, strlen(path)) != 0 || f->stream == TBAD) {
+            atomic_fetch_add(&f->stale, 1);
+            reply(s, 404, "", "text/plain", "");
+            tclose(s);
+            continue;
+        }
+        atomic_fetch_add(&f->msg_posts, 1);
+        reply(s, 202, "", "text/plain", "Accepted");
+        tclose(s);
+        if (f->drop_on_call && strstr(f->req, "\"method\":\"tools/call\"") != NULL) {
+            tclose(f->stream); /* the session ends with a call waiting for its answer */
+            f->stream = TBAD;
+        } else if (id[0] != '\0') {
+            sfake_answer(f, id);
+        }
+    }
+    if (f->stream != TBAD) {
+        tclose(f->stream);
+    }
+}
+
+static sfake *sfake_start(void)
+{
+    sfake *f = &g_sfake;
+    memset(f, 0, sizeof *f);
+    f->stream = TBAD;
+#  if defined(_WIN32)
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        return NULL;
+    }
+#  endif
+    f->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (f->listener == TBAD) {
+        return NULL;
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof a;
+    if (bind(f->listener, (struct sockaddr *)&a, sizeof a) != 0 || listen(f->listener, 8) != 0 ||
+        getsockname(f->listener, (struct sockaddr *)&a, &len) != 0) {
+        tclose(f->listener);
+        return NULL;
+    }
+    f->port = ntohs(a.sin_port);
+    return f;
+}
+
+static bool sfake_run(sfake *f)
+{
+    if (mcp__thread_create(&f->th, serve_sfake, f) != MCP_OK) {
+        tclose(f->listener);
+        return false;
+    }
+    return true;
+}
+
+static void sfake_stop(sfake *f)
+{
+    atomic_store(&f->stop, 1);
+    tsock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != TBAD) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_port = htons(f->port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        (void)connect(s, (struct sockaddr *)&a, sizeof a);
+        tclose(s);
+    }
+    mcp__thread_join(&f->th);
+    tclose(f->listener);
+#  if defined(_WIN32)
+    WSACleanup();
+#  endif
+}
+
+static int g_deprecated;
+static char g_deprecation_detail[256];
+
+static void on_deprecated(void *user, mcp_deprecation feature, mcp_str detail)
+{
+    (void)user;
+    g_deprecated = (int)feature;
+    size_t n =
+        detail.len < sizeof g_deprecation_detail - 1 ? detail.len : sizeof g_deprecation_detail - 1;
+    memcpy(g_deprecation_detail, detail.ptr, n);
+    g_deprecation_detail[n] = '\0';
+}
+
+/* A client with the default (dual-era) versions: it probes, initializes, then falls back. */
+static mcp_client *sfake_client(sfake *f)
+{
+    char url[64];
+    (void)snprintf(url, sizeof url, "http://127.0.0.1:%u/mcp", (unsigned)f->port);
+    mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    ho.url = url;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    if (mcp_http_client_transport_create(&ho, &tr) != MCP_OK) {
+        return NULL;
+    }
+    g_deprecated = 0;
+    g_deprecation_detail[0] = '\0';
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("http-test");
+    o.info.version = MCP_STR("1");
+    o.request_timeout_ms = 5000;
+    o.on_deprecation = on_deprecated;
+    mcp_client *c = NULL;
+    return mcp_client_create(&o, &tr, &c) == MCP_OK ? c : NULL;
+}
+
+UTEST(http_client, falls_back_to_http_sse)
+{
+    sfake *f = sfake_start();
+    ASSERT_TRUE(f != NULL && sfake_run(f));
+    mcp_client *c = sfake_client(f);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    ASSERT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    EXPECT_TRUE(mcp_str_eq(mcp_client_protocol_version(c), MCP_STR(MCP_PROTOCOL_2024_11_05)));
+    EXPECT_EQ((int)MCP_DEPRECATION_HTTP_SSE, g_deprecated);
+    EXPECT_TRUE(strstr(g_deprecation_detail, "HTTP+SSE") != NULL);
+    EXPECT_STREQ("http-sse", mcp_deprecation_name(MCP_DEPRECATION_HTTP_SSE));
+    /* The probe and the initialize were refused; one stream carries the session. */
+    EXPECT_EQ(2, atomic_load(&f->mcp_posts));
+    EXPECT_EQ(1, atomic_load(&f->gets));
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("x"), MCP_STR(""), NULL, &rq));
+    ASSERT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_TRUE(first_text(rq, "done"));
+    mcp_client_request_free(rq);
+    /* initialize, initialized, tools/list, tools/call; no session id, no GET listen stream. */
+    EXPECT_EQ(4, atomic_load(&f->msg_posts));
+    EXPECT_EQ(1, atomic_load(&f->gets));
+    EXPECT_EQ(0, atomic_load(&f->session_id));
+    mcp_client_destroy(c);
+    sfake_stop(f);
+}
+
+UTEST(http_client, http_sse_session_ends_with_its_stream)
+{
+    sfake *f = sfake_start();
+    ASSERT_TRUE(f != NULL);
+    f->drop_on_call = true;
+    ASSERT_TRUE(sfake_run(f));
+    mcp_client *c = sfake_client(f);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    ASSERT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    /* The stream closes while the call waits: the call fails at once, not at its timeout. */
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("x"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_ERR_IO, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    /* The next request starts a new session over a new stream, then goes through. */
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    EXPECT_EQ(2, atomic_load(&f->gets));
+    EXPECT_EQ(0, atomic_load(&f->stale));
+    mcp_client_destroy(c);
+    sfake_stop(f);
+}
+
+UTEST(http_client, http_sse_endpoint_must_be_same_origin)
+{
+    /* Each differs from http://127.0.0.1:<port>/mcp in one way (NULL: empty). */
+    static const struct {
+        const char *fmt;
+        unsigned port_delta;
+    } bad[] = {{"http://127.0.0.2:%u/messages", 0},
+               {"https://127.0.0.1:%u/messages", 0},
+               {"http://127.0.0.1:%u/messages", 1},
+               {"http://user@127.0.0.1:%u/messages", 0},
+               {"http://127.0.0.1:%u\\@127.0.0.3/", 0},
+               {"//127.0.0.3:%u/messages", 0},
+               {"/messages?x=%u b", 0},
+               {NULL, 0}};
+    char ep[96];
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        sfake *f = sfake_start();
+        ASSERT_TRUE(f != NULL);
+        ep[0] = '\0';
+        if (bad[i].fmt != NULL) {
+            (void)snprintf(ep, sizeof ep, bad[i].fmt, (unsigned)f->port + bad[i].port_delta);
+        }
+        f->endpoint = ep;
+        ASSERT_TRUE(sfake_run(f));
+        mcp_client *c = sfake_client(f);
+        ASSERT_TRUE(c != NULL);
+        mcp_client_request *rq = NULL;
+        ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+        EXPECT_EQ(MCP_ERR_IO, mcp_client_wait(rq));
+        mcp_client_request_free(rq);
+        EXPECT_EQ(1, atomic_load(&f->gets));
+        EXPECT_EQ(0, atomic_load(&f->msg_posts) + atomic_load(&f->stale));
+        EXPECT_EQ(0, g_deprecated);
+        mcp_client_destroy(c);
+        sfake_stop(f);
+    }
+}
+
+UTEST(http_client, http_sse_needs_the_endpoint_first)
+{
+    sfake *f = sfake_start();
+    ASSERT_TRUE(f != NULL);
+    f->no_endpoint = true;
+    ASSERT_TRUE(sfake_run(f));
+    mcp_client *c = sfake_client(f);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_ERR_IO, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    EXPECT_EQ(1, atomic_load(&f->gets));
+    EXPECT_EQ(0, atomic_load(&f->msg_posts));
+    mcp_client_destroy(c);
+    sfake_stop(f);
+}
+
+UTEST(http_client, http_sse_absolute_endpoint)
+{
+    sfake *f = sfake_start();
+    ASSERT_TRUE(f != NULL);
+    char ep[96];
+    (void)snprintf(ep, sizeof ep, "HTTP://127.0.0.1:%u/messages?session=1#frag", (unsigned)f->port);
+    f->endpoint = ep;
+    ASSERT_TRUE(sfake_run(f));
+    mcp_client *c = sfake_client(f);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    EXPECT_EQ(3, atomic_load(&f->msg_posts)); /* initialize, initialized, ping */
+    mcp_client_destroy(c);
+    sfake_stop(f);
+}
+
 #endif

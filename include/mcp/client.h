@@ -216,7 +216,7 @@ typedef struct mcp_client_options {
      * versions of both eras the client probes the server (see above).
      */
     const mcp_str *versions;
-    /** 0: #MCP_PROTOCOL_LATEST, then 2025-11-25, 2025-06-18 and 2025-03-26. */
+    /** 0: #MCP_PROTOCOL_LATEST, then 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. */
     size_t version_count;
     /** Limits applied to every inbound message, copied by create. NULL: #MCP_JSON_LIMITS_INIT. */
     const mcp_json_limits *limits;

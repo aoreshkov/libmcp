@@ -33,7 +33,7 @@ Design goals (see [docs/PLAN.md](docs/PLAN.md)):
 | stdio transport | `mcp/stdio.h` | done |
 | Streamable HTTP: framework-neutral adapter and built-in HTTP/1.1 server | `mcp/http.h` | done |
 | Client engine: `_meta`, version retry, multi round-trip input callbacks, cache, `x-mcp-header`, subscriptions, cancellation; in-memory and stdio (process spawn) transports | `mcp/client.h`, `mcp/stdio.h` | done (P3) |
-| Streamable HTTP client on libcurl (optional) | `mcp/http_client.h` | done (P3) |
+| Streamable HTTP client on libcurl (optional), with a fallback to HTTP+SSE (2024-11-05) servers | `mcp/http_client.h` | done (P3; fallback P6) |
 | 2025-11-25 peers: server sessions (stdio, HTTP `Mcp-Session-Id`, GET stream), input requests as server-to-client requests, client era probe and `initialize` fallback, SSE resumption | `mcp/server.h`, `mcp/client.h`, `mcp/http.h` | done (P4) |
 | Authorization: resource server (Protected Resource Metadata, Bearer challenges, a verify callback); OAuth 2.1 client (discovery, PKCE, CIMD, Dynamic Client Registration, step-up, refresh, token store callbacks) on libcurl; loopback redirect helper and browser launcher | `mcp/auth.h`, `mcp/oauth.h` | done (P5), review pending |
 | OpenTelemetry trace context in `_meta` and extension `_meta` members; deprecated protocol features flagged at compile time (`MCP_DEPRECATED`) and at run time (`on_deprecation` hooks) | `mcp/protocol.h`, `mcp/server.h`, `mcp/client.h` | done (P6) |
