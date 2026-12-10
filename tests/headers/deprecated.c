@@ -15,7 +15,9 @@ void mcp_deprecated_probe(mcp_call *call)
     mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
     o.on_sample = NULL; /* a deprecated member (not marked for MSVC's C) */
     (void)o;
-    /* a deprecated function */
-    mcp_status st = mcp_call_log_text(call, MCP_LOG_INFO, MCP_STR(""), MCP_STR("text"));
+    /* a deprecated function, called in an assignment: MSVC's C does not
+     * warn on one called in an initializer */
+    mcp_status st;
+    st = mcp_call_log_text(call, MCP_LOG_INFO, MCP_STR(""), MCP_STR("text"));
     (void)st;
 }
