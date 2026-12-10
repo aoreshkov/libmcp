@@ -414,7 +414,11 @@ int main(int argc, char **argv)
         char *id = context_string(ctx, "client_id");
         char *secret = context_string(ctx, "client_secret");
         char *issuer = context_string(ctx, "issuer");
-        mcp_oauth_credentials pre = {.issuer = issuer, .client_id = id, .client_secret = secret};
+        mcp_oauth_credentials pre = MCP_OAUTH_CREDENTIALS_INIT;
+        pre.issuer = issuer;
+        pre.client_id = id;
+        pre.client_secret = secret;
+        const mcp_oauth_credentials *pre_list[] = {&pre};
         mcp_oauth_client_options oo = MCP_OAUTH_CLIENT_OPTIONS_INIT;
         oo.redirect_uri = "http://localhost:3000/callback";
         oo.authorize = headless_authorize;
@@ -423,7 +427,7 @@ int main(int argc, char **argv)
         oo.offline_access = true;
         oo.log = on_oauth_log;
         if (id != NULL && issuer != NULL) {
-            oo.credentials = &pre;
+            oo.credentials = pre_list;
             oo.credential_count = 1;
         }
         st = mcp_oauth_client_create(&oo, &oauth);

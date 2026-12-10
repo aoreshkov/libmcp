@@ -473,7 +473,8 @@ static mcp_status approve(void *user, const char *url, const char *redirect_uri,
         return g_authorize_result;
     }
     if (g_reenter != NULL) {
-        mcp_oauth_credentials r = {"https://as.example", "id", NULL, NULL};
+        mcp_oauth_credentials r = {(uint32_t)sizeof(mcp_oauth_credentials), "https://as.example",
+                                   "id", NULL, NULL};
         g_reenter_status = mcp_oauth_client_set_registration(g_reenter, &r);
         mcp_oauth_client_destroy(g_reenter); /* deferred until the flow returns */
         g_reenter = NULL;
@@ -604,6 +605,7 @@ static void on_deprecation(void *user, mcp_deprecation feature, mcp_str detail)
 static mcp_oauth_tokens saved_tokens(const char *access, const char *refresh)
 {
     mcp_oauth_tokens t = {
+        .struct_size = (uint32_t)sizeof t,
         .server_url = g_saved.server_url,
         .resource = g_saved.resource,
         .issuer = g_saved.issuer,
@@ -619,7 +621,7 @@ static mcp_oauth_tokens saved_tokens(const char *access, const char *refresh)
 
 static mcp_oauth_credentials saved_registration(void)
 {
-    mcp_oauth_credentials r = {g_saved.reg_issuer, g_saved.client_id, NULL,
+    mcp_oauth_credentials r = {(uint32_t)sizeof r, g_saved.reg_issuer, g_saved.client_id, NULL,
                                g_saved.method[0] != '\0' ? g_saved.method : NULL};
     return r;
 }
@@ -687,18 +689,26 @@ UTEST(oauth, options_are_validated)
     o.redirect_uri = "http://127.0.0.1/callback#frag";
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
     o.redirect_uri = "http://127.0.0.1:8765/callback";
-    mcp_oauth_credentials bad = {"https://as.example", NULL, NULL, NULL};
-    o.credentials = &bad;
+    mcp_oauth_credentials bad = {(uint32_t)sizeof(mcp_oauth_credentials), "https://as.example",
+                                 NULL, NULL, NULL};
+    const mcp_oauth_credentials *bad_list[] = {&bad};
+    o.credentials = bad_list;
     o.credential_count = 1;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
-    mcp_oauth_credentials no_secret = {"https://as.example", "id", NULL, "client_secret_post"};
-    o.credentials = &no_secret;
+    mcp_oauth_credentials no_secret = {(uint32_t)sizeof(mcp_oauth_credentials),
+                                       "https://as.example", "id", NULL, "client_secret_post"};
+    const mcp_oauth_credentials *no_secret_list[] = {&no_secret};
+    o.credentials = no_secret_list;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
-    mcp_oauth_credentials unknown = {"https://as.example", "id", "secret", "private_key_jwt"};
-    o.credentials = &unknown;
+    mcp_oauth_credentials unknown = {(uint32_t)sizeof(mcp_oauth_credentials), "https://as.example",
+                                     "id", "secret", "private_key_jwt"};
+    const mcp_oauth_credentials *unknown_list[] = {&unknown};
+    o.credentials = unknown_list;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
-    mcp_oauth_credentials good = {"https://as.example", "id", "secret", NULL};
-    o.credentials = &good;
+    mcp_oauth_credentials good = {(uint32_t)sizeof(mcp_oauth_credentials), "https://as.example",
+                                  "id", "secret", NULL};
+    const mcp_oauth_credentials *good_list[] = {&good};
+    o.credentials = good_list;
     ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&o, &oc));
 
     /* Restored state is checked the same way. */
@@ -706,7 +716,38 @@ UTEST(oauth, options_are_validated)
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(oc, &no_secret));
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(NULL, &good));
     EXPECT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &good));
+    /* Both structs are extensible: too small is invalid, larger than this build unsupported. */
+    {
+        struct {
+            mcp_oauth_credentials k;
+            char newer[8];
+        } big = {good, {0}};
+        big.k.struct_size = (uint32_t)sizeof big;
+        EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_client_set_registration(oc, &big.k));
+        mcp_oauth_credentials zero = good;
+        zero.struct_size = 0;
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(oc, &zero));
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(oc, NULL));
+        /* An older caller's struct ends before token_endpoint_auth_method: read as NULL. */
+        mcp_oauth_credentials older = good;
+        older.struct_size = (uint32_t)offsetof(mcp_oauth_credentials, token_endpoint_auth_method);
+        older.token_endpoint_auth_method = "private_key_jwt"; /* past its end: not read */
+        EXPECT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &older));
+        mcp_oauth_tokens tz = MCP_OAUTH_TOKENS_INIT;
+        tz.server_url = "https://mcp.example/api/mcp";
+        tz.struct_size = 0;
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &tz));
+        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, NULL));
+        struct {
+            mcp_oauth_tokens t;
+            char newer[8];
+        } bigt = {MCP_OAUTH_TOKENS_INIT, {0}};
+        bigt.t.server_url = "https://mcp.example/api/mcp";
+        bigt.t.struct_size = (uint32_t)sizeof bigt;
+        EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_client_set_tokens(oc, &bigt.t));
+    }
     mcp_oauth_tokens t = {
+        .struct_size = (uint32_t)sizeof t,
         .server_url = "https://mcp.example/api/mcp",
         .resource = "https://mcp.example/api",
         .issuer = "https://as.example",
@@ -745,7 +786,8 @@ UTEST(oauth, options_are_validated)
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
     t.server_url = NULL;
     EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
-    mcp_oauth_tokens none = {.server_url = "https://mcp.example/api/mcp"};
+    mcp_oauth_tokens none = MCP_OAUTH_TOKENS_INIT;
+    none.server_url = "https://mcp.example/api/mcp";
     EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &none)); /* forgets */
     none.server_url = "https://unknown.example/mcp";
     EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &none));

@@ -554,6 +554,7 @@ static void persist(oc *c, const oc_bind *b)
         return;
     }
     mcp_oauth_tokens t = {
+        .struct_size = (uint32_t)sizeof t,
         .server_url = b->server,
         .resource = b->resource,
         .issuer = b->issuer,
@@ -580,19 +581,30 @@ static void forget(oc *c, oc_bind *b)
     }
 }
 
-/* Whether @p k is complete: a client_id, and a method this client supports for its secret. */
-static bool credentials_valid(const mcp_oauth_credentials *k)
+/*
+ * Copies the caller's credentials into @p out (only the struct_size bytes it has), then checks
+ * that they are complete: a client_id, and a method this client supports for its secret.
+ */
+static mcp_status credentials_read(const mcp_oauth_credentials *in, mcp_oauth_credentials *out)
 {
+    if (!MCP__OPTS_VALID(in, mcp_oauth_credentials)) {
+        return MCP__OPTS_ERROR(in, mcp_oauth_credentials);
+    }
+    *out = (mcp_oauth_credentials)MCP_OAUTH_CREDENTIALS_INIT;
+    memcpy(out, in, in->struct_size);
+    const mcp_oauth_credentials *k = out;
     const char *m = k->token_endpoint_auth_method;
     if (k->issuer == NULL || k->issuer[0] == '\0' || k->client_id == NULL ||
         k->client_id[0] == '\0') {
-        return false;
+        return MCP_ERR_INVALID_ARGUMENT;
     }
     if (m == NULL || strcmp(m, "none") == 0) {
-        return true;
+        return MCP_OK;
     }
     return k->client_secret != NULL &&
-           (strcmp(m, "client_secret_basic") == 0 || strcmp(m, "client_secret_post") == 0);
+                   (strcmp(m, "client_secret_basic") == 0 || strcmp(m, "client_secret_post") == 0)
+               ? MCP_OK
+               : MCP_ERR_INVALID_ARGUMENT;
 }
 
 /* ---- Strings ------------------------------------------------------------------------ */
@@ -1278,7 +1290,11 @@ static mcp_status register_client(oc *c, oc_bind *b, oc_reg **out)
         }
         if (st == MCP_OK && c->o.save_registration != NULL) {
             const oc_reg *r = *out;
-            mcp_oauth_credentials saved = {r->issuer, r->client_id, r->client_secret, r->method};
+            mcp_oauth_credentials saved = MCP_OAUTH_CREDENTIALS_INIT;
+            saved.issuer = r->issuer;
+            saved.client_id = r->client_id;
+            saved.client_secret = r->client_secret;
+            saved.token_endpoint_auth_method = r->method;
             c->o.save_registration(c->o.user, &saved);
         }
     }
@@ -1786,10 +1802,19 @@ static bool opt_token_valid(const char *t)
     return t == NULL || token_valid(mcp_str_from_cstr(t));
 }
 
-mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *c, const mcp_oauth_tokens *t)
+mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *c, const mcp_oauth_tokens *tokens)
 {
-    if (c == NULL || c->busy != 0 || t == NULL || t->server_url == NULL ||
-        t->server_url[0] == '\0') {
+    if (c == NULL || c->busy != 0) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (!MCP__OPTS_VALID(tokens, mcp_oauth_tokens)) {
+        return MCP__OPTS_ERROR(tokens, mcp_oauth_tokens);
+    }
+    /* Only the struct_size bytes the caller has are read; later fields keep their defaults. */
+    mcp_oauth_tokens copy = MCP_OAUTH_TOKENS_INIT;
+    memcpy(&copy, tokens, tokens->struct_size);
+    const mcp_oauth_tokens *t = &copy;
+    if (t->server_url == NULL || t->server_url[0] == '\0') {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     if (t->access_token == NULL && t->refresh_token == NULL) {
@@ -1845,11 +1870,15 @@ mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *c, const mcp_oauth_toke
     return MCP_OK;
 }
 
-mcp_status mcp_oauth_client_set_registration(mcp_oauth_client *c, const mcp_oauth_credentials *r)
+mcp_status mcp_oauth_client_set_registration(mcp_oauth_client *c,
+                                             const mcp_oauth_credentials *registration)
 {
-    if (c == NULL || c->busy != 0 || r == NULL || !credentials_valid(r)) {
+    if (c == NULL || c->busy != 0) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
+    mcp_oauth_credentials k;
+    MCP__TRY(credentials_read(registration, &k));
+    const mcp_oauth_credentials *r = &k;
     oc_reg *added = NULL;
     mcp_status st =
         add_reg(c, r->issuer, mcp_str_from_cstr(r->client_id),
@@ -1927,9 +1956,8 @@ mcp_status mcp_oauth_client_create(const mcp_oauth_client_options *options, mcp_
         return MCP_ERR_INVALID_ARGUMENT;
     }
     for (size_t i = 0; i < o.credential_count; i++) {
-        if (!credentials_valid(&o.credentials[i])) {
-            return MCP_ERR_INVALID_ARGUMENT;
-        }
+        mcp_oauth_credentials k;
+        MCP__TRY(credentials_read(o.credentials[i], &k));
     }
     const mcp_allocator *base = mcp_allocator_default();
     oc *c = mcp__calloc(base, 1, sizeof *c);
@@ -1952,7 +1980,9 @@ mcp_status mcp_oauth_client_create(const mcp_oauth_client_options *options, mcp_
                         ? MCP_OK
                         : MCP_ERR_NO_MEMORY;
     for (size_t i = o.credential_count; st == MCP_OK && i-- > 0;) {
-        const mcp_oauth_credentials *k = &o.credentials[i];
+        mcp_oauth_credentials copy;
+        (void)credentials_read(o.credentials[i], &copy); /* checked above */
+        const mcp_oauth_credentials *k = &copy;
         oc_reg *r = NULL;
         st = add_reg(c, k->issuer, mcp_str_from_cstr(k->client_id),
                      k->client_secret != NULL ? mcp_str_from_cstr(k->client_secret)

@@ -40,6 +40,8 @@ MCP_API int mcp_protocol_version_era(mcp_str version);
 #define MCP_RPC_HEADER_MISMATCH (-32020)
 #define MCP_RPC_MISSING_CLIENT_CAPABILITY (-32021)
 #define MCP_RPC_UNSUPPORTED_PROTOCOL_VERSION (-32022)
+/** URLElicitationRequiredError (session-based revisions only, 2025-11-25). */
+#define MCP_RPC_URL_ELICITATION_REQUIRED (-32042)
 
 /* ---- Methods --------------------------------------------------------------- */
 
@@ -81,6 +83,8 @@ MCP_API int mcp_protocol_version_era(mcp_str version);
 /* Session-based revisions only. */
 #define MCP_NOTIFICATION_INITIALIZED "notifications/initialized"
 #define MCP_NOTIFICATION_ROOTS_LIST_CHANGED "notifications/roots/list_changed"
+/** A URL-mode elicitation finished (2025-11-25). */
+#define MCP_NOTIFICATION_ELICITATION_COMPLETE "notifications/elicitation/complete"
 
 /* ---- `_meta` keys ------------------------------------------------------------ */
 
@@ -168,6 +172,8 @@ typedef struct mcp_implementation {
     mcp_str version;     /**< Required. */
     mcp_str title;       /**< Optional display name. */
     mcp_str website_url; /**< Optional. */
+    mcp_str description; /**< Optional. */
+    mcp_str icons;       /**< Optional JSON array of `Icon`, each with a `src`. */
 } mcp_implementation;
 
 /**

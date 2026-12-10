@@ -77,7 +77,7 @@ MCP_API void mcp_auth_grant_set_expiry(mcp_auth_grant *grant, int64_t unix_secon
  * not filter them. Runs on the thread that handles the request, and may run
  * concurrently with itself.
  */
-typedef mcp_status (*mcp_auth_verify_fn)(void *ctx, mcp_str token, mcp_auth_grant *grant);
+typedef mcp_status (*mcp_auth_verify_fn)(void *user, mcp_str token, mcp_auth_grant *grant);
 
 /**
  * The scopes an operation needs beyond
@@ -87,7 +87,7 @@ typedef mcp_status (*mcp_auth_verify_fn)(void *ctx, mcp_str token, mcp_auth_gran
  * array that stays valid until the endpoint is destroyed (or to NULL), and
  * @p *count to its length. Any status other than #MCP_OK answers `500`.
  */
-typedef mcp_status (*mcp_auth_scopes_fn)(void *ctx, mcp_str method, mcp_str name,
+typedef mcp_status (*mcp_auth_scopes_fn)(void *user, mcp_str method, mcp_str name,
                                          const mcp_str **scopes, size_t *count);
 
 /** The resource server's configuration. Everything is copied. */
@@ -121,7 +121,7 @@ typedef struct mcp_auth_resource_options {
     mcp_str metadata_url;
     mcp_auth_verify_fn verify;           /**< Required. */
     mcp_auth_scopes_fn operation_scopes; /**< Optional. */
-    void *ctx;                           /**< Passed to both callbacks. */
+    void *user;                          /**< Passed to both callbacks. */
 } mcp_auth_resource_options;
 
 #define MCP_AUTH_RESOURCE_OPTIONS_INIT MCP_STRUCT_INIT(mcp_auth_resource_options)

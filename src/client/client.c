@@ -171,6 +171,24 @@ static mcp_status write_arena(mcp_client *c, mcp_json_builder *b, const mcp_json
     return out->ptr != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
 }
 
+/* An `icons` array: JSON array text whose elements are objects with a string `src`. */
+static bool icons_ok(const mcp_allocator *alloc, mcp_str text)
+{
+    mcp_json_doc *doc = NULL;
+    if (mcp_json_parse(text.ptr, text.len, NULL, alloc, &doc, NULL) != MCP_OK) {
+        return false;
+    }
+    mcp_json_iter it;
+    bool ok = mcp_json_arr_iter_init(mcp_json_doc_root(doc), &it);
+    const mcp_json *icon;
+    while (ok && (icon = mcp_json_arr_iter_next(&it)) != NULL) {
+        mcp_str src;
+        ok = mcp_json_get_string(mcp_json_obj_get(icon, MCP_STR("src")), &src) == MCP_OK;
+    }
+    mcp_json_doc_free(doc);
+    return ok;
+}
+
 static mcp_status client_init(mcp_client *c)
 {
     MCP__TRY(mcp_arena_create(c->alloc, 1024, 0, &c->arena));
@@ -178,16 +196,21 @@ static mcp_status client_init(mcp_client *c)
     const mcp_implementation *in = &c->o.info;
     if (in->name.len == 0 || in->version.len == 0 || !mcp_utf8_valid(in->name) ||
         !mcp_utf8_valid(in->version) || !mcp_utf8_valid(in->title) ||
-        !mcp_utf8_valid(in->website_url)) {
+        !mcp_utf8_valid(in->website_url) || !mcp_utf8_valid(in->description) ||
+        (in->icons.len != 0 && !icons_ok(c->alloc, in->icons))) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     c->o.info.name = mcp_arena_strdup(c->arena, in->name);
     c->o.info.version = mcp_arena_strdup(c->arena, in->version);
     c->o.info.title = mcp_arena_strdup(c->arena, in->title);
     c->o.info.website_url = mcp_arena_strdup(c->arena, in->website_url);
+    c->o.info.description = mcp_arena_strdup(c->arena, in->description);
+    c->o.info.icons = mcp_arena_strdup(c->arena, in->icons);
     if (c->o.info.name.ptr == NULL || c->o.info.version.ptr == NULL ||
         (in->title.len != 0 && c->o.info.title.ptr == NULL) ||
-        (in->website_url.len != 0 && c->o.info.website_url.ptr == NULL)) {
+        (in->website_url.len != 0 && c->o.info.website_url.ptr == NULL) ||
+        (in->description.len != 0 && c->o.info.description.ptr == NULL) ||
+        (in->icons.len != 0 && c->o.info.icons.ptr == NULL)) {
         return MCP_ERR_NO_MEMORY;
     }
     static const char *const defaults[] = {MCP_PROTOCOL_LATEST, MCP_PROTOCOL_2025_11_25,
@@ -674,6 +697,14 @@ static mcp_status put_client_info(const mcp_client *c, mcp_json_builder *b, mcp_
     if (c->o.info.website_url.len != 0) {
         MCP__TRY(mcp_json_mut_obj_put(b, info, MCP_STR("websiteUrl"),
                                       mcp_json_mut_string(b, c->o.info.website_url)));
+    }
+    if (c->o.info.description.len != 0) {
+        MCP__TRY(mcp_json_mut_obj_put(b, info, MCP_STR("description"),
+                                      mcp_json_mut_string(b, c->o.info.description)));
+    }
+    if (c->o.info.icons.len != 0) {
+        MCP__TRY(mcp_json_mut_obj_put(b, info, MCP_STR("icons"),
+                                      mcp_json_mut_parse(b, c->o.info.icons)));
     }
     return mcp_json_mut_obj_put(b, obj, key, info);
 }
@@ -1485,6 +1516,59 @@ mcp_status mcp_client_get_prompt(mcp_client *c, mcp_str name, mcp_str arguments,
         return MCP_ERR_INVALID_ARGUMENT;
     }
     return start_simple(c, MCP_METHOD_PROMPTS_GET, "name", name, "arguments", arguments, o, out);
+}
+
+mcp_status mcp_client_complete(mcp_client *c, bool prompt, mcp_str ref, mcp_str arg_name,
+                               mcp_str arg_value, mcp_str context_arguments,
+                               const mcp_client_request_options *o, mcp_client_request **out)
+{
+    if (out != NULL) {
+        *out = NULL;
+    }
+    if (c == NULL || out == NULL || ref.len == 0 || arg_name.len == 0 ||
+        (arg_value.ptr == NULL && arg_value.len != 0) ||
+        (context_arguments.ptr == NULL && context_arguments.len != 0)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    mcp_json_builder *b = NULL;
+    MCP__TRY(mcp_json_builder_create(c->alloc, &b));
+    mcp_json_mut *params = mcp_json_mut_object(b);
+    mcp_json_mut *r = mcp_json_mut_object(b);
+    mcp_json_mut *arg = mcp_json_mut_object(b);
+    mcp_status st = mcp_json_mut_obj_put(
+        b, r, MCP_STR("type"),
+        mcp_json_mut_string(b, prompt ? MCP_STR("ref/prompt") : MCP_STR("ref/resource")));
+    if (st == MCP_OK) {
+        st = mcp_json_mut_obj_put(b, r, prompt ? MCP_STR("name") : MCP_STR("uri"),
+                                  mcp_json_mut_string(b, ref));
+    }
+    if (st == MCP_OK) {
+        st = mcp_json_mut_obj_put(b, params, MCP_STR("ref"), r);
+    }
+    if (st == MCP_OK) {
+        st = mcp_json_mut_obj_put(b, arg, MCP_STR("name"), mcp_json_mut_string(b, arg_name));
+    }
+    if (st == MCP_OK) {
+        st = mcp_json_mut_obj_put(b, arg, MCP_STR("value"), mcp_json_mut_string(b, arg_value));
+    }
+    if (st == MCP_OK) {
+        st = mcp_json_mut_obj_put(b, params, MCP_STR("argument"), arg);
+    }
+    if (st == MCP_OK && context_arguments.len != 0) {
+        mcp_json_mut *args = mcp_json_mut_parse(b, context_arguments);
+        mcp_json_mut *ctx = mcp_json_mut_object(b);
+        st = mcp_json_mut_type_of(args) == MCP_JSON_OBJECT
+                 ? mcp_json_mut_obj_put(b, ctx, MCP_STR("arguments"), args)
+                 : MCP_ERR_INVALID_ARGUMENT;
+        if (st == MCP_OK) {
+            st = mcp_json_mut_obj_put(b, params, MCP_STR("context"), ctx);
+        }
+    }
+    if (st != MCP_OK) {
+        mcp_json_builder_free(b);
+        return st == MCP_ERR_NO_MEMORY ? st : MCP_ERR_INVALID_ARGUMENT;
+    }
+    return start_built(c, MCP_METHOD_COMPLETION_COMPLETE, b, params, o, out);
 }
 
 mcp_status mcp_client_ping(mcp_client *c, const mcp_client_request_options *o,

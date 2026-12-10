@@ -571,8 +571,8 @@ static mcp_status check_srv(const mcp_server *srv)
 static mcp_status copy_options(mcp_server *srv, mcp_server_options o)
 {
     if (!required_ok(o.info.name) || !required_ok(o.info.version) || !text_ok(o.info.title) ||
-        !text_ok(o.info.website_url) || !text_ok(o.instructions) ||
-        (o.versions == NULL && o.version_count != 0) ||
+        !text_ok(o.info.website_url) || !text_ok(o.info.description) || !text_ok(o.info.icons) ||
+        !text_ok(o.instructions) || (o.versions == NULL && o.version_count != 0) ||
         (o.state_keys == NULL && o.state_key_count != 0) || o.discover_cache.ttl_ms < 0 ||
         o.list_cache.ttl_ms < 0 || o.state_key_count > 255 ||
         (o.list_changed & ~(unsigned)(MCP_LIST_TOOLS | MCP_LIST_PROMPTS | MCP_LIST_RESOURCES)) !=
@@ -623,9 +623,12 @@ static mcp_status copy_options(mcp_server *srv, mcp_server_options o)
     o.info.version = mcp_arena_strdup(a, o.info.version);
     o.info.title = mcp_arena_strdup(a, o.info.title);
     o.info.website_url = mcp_arena_strdup(a, o.info.website_url);
+    o.info.description = mcp_arena_strdup(a, o.info.description);
+    o.info.icons = mcp_arena_strdup(a, o.info.icons);
     o.instructions = mcp_arena_strdup(a, o.instructions);
     if (o.info.name.ptr == NULL || o.info.version.ptr == NULL || o.info.title.ptr == NULL ||
-        o.info.website_url.ptr == NULL || o.instructions.ptr == NULL) {
+        o.info.website_url.ptr == NULL || o.info.description.ptr == NULL ||
+        o.info.icons.ptr == NULL || o.instructions.ptr == NULL) {
         return MCP_ERR_NO_MEMORY;
     }
 
@@ -706,6 +709,12 @@ static mcp_status build_server_info(mcp_server *srv)
     }
     if (st == MCP_OK) {
         st = put_str(b, impl, "websiteUrl", info->website_url);
+    }
+    if (st == MCP_OK) {
+        st = put_str(b, impl, "description", info->description);
+    }
+    if (st == MCP_OK) {
+        st = put_icons(b, impl, info->icons, srv->alloc);
     }
     if (st == MCP_OK) {
         st = mcp__json_freeze(b, impl, srv->alloc, &srv->server_info);
