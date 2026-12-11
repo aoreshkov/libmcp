@@ -22,6 +22,7 @@ typedef struct mcp__sse {
     char last_id[256]; /* the last event ID: id_buf as of the last dispatch */
     size_t last_id_len;
     int64_t retry_ms; /* the last valid `retry` field; -1: none */
+    size_t bom_len;   /* bytes of a leading BOM read so far */
     bool started;     /* past the optional BOM */
     bool after_cr;    /* the previous byte was CR: a following LF belongs to it */
     bool has_data;    /* a data field was seen */

@@ -166,7 +166,10 @@ typedef enum mcp_role { MCP_ROLE_USER = 0, MCP_ROLE_ASSISTANT = 1 } mcp_role;
 
 /* ---- Shared types ----------------------------------------------------------- */
 
-/** Name and version of an implementation (`Implementation` in the schema). */
+/**
+ * Name and version of an implementation (`Implementation` in the schema).
+ * Embedded in option structs, so its layout is frozen from 1.0 on.
+ */
 typedef struct mcp_implementation {
     mcp_str name;        /**< Required. */
     mcp_str version;     /**< Required. */

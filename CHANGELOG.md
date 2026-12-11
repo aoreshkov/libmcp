@@ -43,6 +43,17 @@ Migration notes for code written against earlier snapshots of `main`:
   server answers one with a single array, so `mcp_sink.send` may get an array in such a session.
   A batch holds at most 100 messages. `mcp_auth_resource_options.operation_scopes` is called for
   each of them.
+- A client whose server answers `initialize` with a protocol version the client does not support
+  fails every later request with `MCP_ERR_UNSUPPORTED`, instead of starting a new handshake on the
+  same connection. Destroy the client to disconnect.
+- The built-in HTTP server listens on every address `mcp_http_server_options.host` resolves to
+  (both `127.0.0.1` and `::1` for `"localhost"`), all on one port; it used to take the first one
+  only. If the port is taken on one of them, create fails with `MCP_ERR_IO`. `"::"` takes IPv4
+  connections too on every OS that can. A new connection has `header_timeout_ms`, not
+  `idle_timeout_ms`, to send its first request.
+- When the HTTP session table is full, a new session ends the least recently used idle session of
+  the same principal, if it has one, before anyone else's.
+- The SSE parser skips a leading byte order mark also when it arrives in pieces.
 - `mcp_server_options.limits` and `mcp_client_options.limits` are now `const mcp_json_limits *`,
   and `mcp_http_server_options.http` is `const mcp_http_options *`. NULL means the defaults, and
   create copies the struct. Instead of `o.limits.max_depth = 32;`, set up an `mcp_json_limits`

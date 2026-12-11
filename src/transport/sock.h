@@ -134,6 +134,17 @@ static inline bool mcp__sock_would_block(void)
 #endif
 }
 
+/* After a failed bind() or listen(): the port is taken. */
+static inline bool mcp__sock_addr_in_use(void)
+{
+#if defined(_WIN32)
+    int e = WSAGetLastError();
+    return e == WSAEADDRINUSE || e == WSAEACCES; /* EACCES: another's exclusive bind */
+#else
+    return errno == EADDRINUSE;
+#endif
+}
+
 /*
  * After a failed accept(): true when trying again later can succeed without
  * help, because nothing was pending or the failure belonged to one connection

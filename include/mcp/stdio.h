@@ -108,6 +108,11 @@ typedef struct mcp_stdio_client_options {
  * server started end with it. Descriptor mode is not available there
  * (#MCP_ERR_UNSUPPORTED).
  *
+ * On systems without pipe2(), such as macOS, a process that another thread
+ * starts during this call may inherit the server's pipes, and the server then
+ * does not see its stdin close until that process ends too. Do not start
+ * processes concurrently there.
+ *
  * Returns #MCP_ERR_NOT_FOUND if the program or the working directory does
  * not exist. POSIX may instead report a missing program when the first
  * request fails with #MCP_ERR_IO.

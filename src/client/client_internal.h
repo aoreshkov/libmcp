@@ -160,6 +160,7 @@ struct mcp_client {
     /* Eras. */
     mcp__era era;
     bool has_modern;
+    bool refused;                  /* the server's answer to initialize had no usable version */
     mcp_str legacy_version;        /* the preferred legacy version; empty: none */
     mcp_client_request *handshake; /* the probe or initialize in flight */
     mcp_json_doc *server_doc;      /* capabilities, serverInfo and instructions */

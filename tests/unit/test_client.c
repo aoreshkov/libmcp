@@ -1851,6 +1851,11 @@ UTEST(client_era, stdio_probe_errors_and_timeouts_mean_legacy)
     EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_request_status(t));
     EXPECT_EQ(3u, s.count); /* no initialized */
     mcp_client_request_free(t);
+    /* That is final: later requests fail at once, and nothing more is sent. */
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &t));
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_request_status(t));
+    EXPECT_EQ(3u, s.count);
+    mcp_client_request_free(t);
     mcp_client_destroy(c);
     script_free(&s);
 

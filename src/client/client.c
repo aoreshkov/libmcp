@@ -1223,6 +1223,8 @@ mcp_status mcp_client_request_start(mcp_client *c, mcp_str method, mcp_str param
     rq_enter(rq);
     if (rq->cacheable && !rq->o.bypass_cache && serve_cached(rq)) {
         finish(rq, MCP_OK);
+    } else if (c->refused) {
+        finish(rq, MCP_ERR_UNSUPPORTED);
     } else if (era_ready(c)) {
         send_round(rq);
     } else {
@@ -1450,6 +1452,7 @@ static void init_done(mcp_client_request *rq)
             st = MCP_ERR_PROTOCOL;
         } else if (version.ptr == NULL) {
             mcp__client_warn(c, "the server chose an unsupported protocol version", chosen, NULL);
+            c->refused = true; /* the application should disconnect */
             st = MCP_ERR_UNSUPPORTED;
         }
     } else if (st == MCP_ERR_RPC) {

@@ -6,15 +6,18 @@
 #     directories that were installed;
 #   - a static install does not name a host-specific library path in its
 #     exported targets;
-#   - a project using find_package(mcp) configures, builds and runs.
+#   - a project using find_package(mcp) configures, builds and runs;
+#   - so does a program compiled with the flags pkg-config gives (GNU-like
+#     compilers), linked with all of a static library.
 # LIBDIR, INCLUDEDIR and BINDIR are the relative CMAKE_INSTALL_* dirs of the build.
 #
 #   cmake -DBUILD_DIR=... -DWORK_DIR=... -DCONFIG=... -DLIBDIR=... -DINCLUDEDIR=...
-#         -DBINDIR=... -DSHARED=ON|OFF -DGENERATOR=... -DC_COMPILER=... -DCONSUMER_DIR=...
+#         -DBINDIR=... -DSHARED=ON|OFF -DGENERATOR=... -DC_COMPILER=... -DGNU_LIKE=ON|OFF
+#         -DCONSUMER_DIR=...
 #         -P check_install.cmake
 cmake_minimum_required(VERSION 3.25)
 
-foreach(var BUILD_DIR WORK_DIR LIBDIR INCLUDEDIR BINDIR SHARED GENERATOR C_COMPILER CONSUMER_DIR)
+foreach(var BUILD_DIR WORK_DIR LIBDIR INCLUDEDIR BINDIR SHARED GENERATOR C_COMPILER GNU_LIKE CONSUMER_DIR)
   if(NOT DEFINED ${var})
     message(FATAL_ERROR "check_install: ${var} is not set")
   endif()
@@ -50,6 +53,8 @@ if(PKG_CONFIG)
   endif()
 endif()
 if(PKG_CONFIG)
+  set(saved_libdir "$ENV{PKG_CONFIG_LIBDIR}")
+  set(saved_path "$ENV{PKG_CONFIG_PATH}")
   set(ENV{PKG_CONFIG_PATH} "${LIBDIR_FULL}/pkgconfig")
   set(ENV{PKG_CONFIG_LIBDIR} "${LIBDIR_FULL}/pkgconfig")
   foreach(kind libdir includedir)
@@ -109,4 +114,72 @@ if(WIN32)
   set(ENV{PATH} "${prefix_native}\\${BINDIR};$ENV{PATH}")
 endif()
 run("${exe}")
+
+# ---- A pkg-config consumer -------------------------------------------------------
+# The flags mcp.pc gives, for a program that links all of libmcp: the lists of
+# private libraries in it are kept by hand. `pkg-config --static` would also ask
+# for the private libraries of libcurl, whose development files are often not
+# installed, so the static flags are put together here, with a shared libcurl.
+function(pkg_config out)
+  execute_process(COMMAND "${PKG_CONFIG}" ${ARGN}
+    RESULT_VARIABLE rc OUTPUT_VARIABLE got ERROR_VARIABLE err OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "check_install: '${PKG_CONFIG} ${ARGN}' failed (${rc}):\n${err}")
+  endif()
+  set(${out} "${got}" PARENT_SCOPE)
+endfunction()
+
+if(PKG_CONFIG AND GNU_LIKE)
+  if(saved_libdir)
+    set(ENV{PKG_CONFIG_LIBDIR} "${saved_libdir}")
+  else()
+    unset(ENV{PKG_CONFIG_LIBDIR})
+  endif()
+  if(saved_path)
+    cmake_path(CONVERT "${saved_path}" TO_CMAKE_PATH_LIST paths)
+    cmake_path(CONVERT "${LIBDIR_FULL}/pkgconfig;${paths}" TO_NATIVE_PATH_LIST paths)
+    set(ENV{PKG_CONFIG_PATH} "${paths}")
+  endif()
+
+  set(missing "")
+  pkg_config(requires --print-requires-private mcp)
+  string(REGEX MATCHALL "[^\r\n]+" requires "${requires}")
+  foreach(req IN LISTS requires)
+    execute_process(COMMAND "${PKG_CONFIG}" --exists "${req}" RESULT_VARIABLE rc)
+    if(NOT rc EQUAL 0)
+      list(APPEND missing "${req}")
+    endif()
+  endforeach()
+  if(missing)
+    message(STATUS "check_install: skipping the pkg-config consumer: no ${missing}.pc")
+  else()
+    pkg_config(cflags --cflags mcp)
+    pkg_config(libs --libs mcp)
+    set(whole "")
+    if(SHARED)
+      if(NOT WIN32)
+        set(whole "-Wl,-rpath,${LIBDIR_FULL}")
+      endif()
+    else()
+      file(STRINGS "${LIBDIR_FULL}/pkgconfig/mcp.pc" private REGEX "^Libs\\.private:")
+      string(REGEX REPLACE "^Libs\\.private:" "" private "${private}")
+      string(APPEND libs " ${private}")
+      foreach(req IN LISTS requires)
+        pkg_config(req_libs --libs "${req}")
+        string(APPEND libs " ${req_libs}")
+      endforeach()
+      if(APPLE)
+        set(whole "-Wl,-force_load,${LIBDIR_FULL}/libmcp.a")
+      else()
+        set(whole -Wl,--whole-archive "${LIBDIR_FULL}/libmcp.a" -Wl,--no-whole-archive)
+      endif()
+    endif()
+    separate_arguments(env_flags UNIX_COMMAND "$ENV{CFLAGS} $ENV{LDFLAGS}") # e.g. -m32
+    separate_arguments(cflags UNIX_COMMAND "${cflags}")
+    separate_arguments(libs UNIX_COMMAND "${libs}")
+    set(exe "${WORK_DIR}/pc_consumer.exe") # the suffix does no harm elsewhere
+    run("${C_COMPILER}" ${env_flags} ${cflags} "${CONSUMER_DIR}/main.c" -o "${exe}" ${whole} ${libs})
+    run("${exe}")
+  endif()
+endif()
 message(STATUS "check_install: ok (${prefix})")
