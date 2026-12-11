@@ -93,7 +93,7 @@ typedef mcp_status (*mcp_auth_scopes_fn)(void *user, mcp_str method, mcp_str nam
 
 /** The resource server's configuration. Everything is copied. */
 typedef struct mcp_auth_resource_options {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< sizeof(mcp_auth_resource_options); set by the INIT macro. */
     /**
      * The canonical URI of the MCP endpoint (RFC 8707), as clients reach it:
      * `https://mcp.example.com/mcp`. `http` is accepted for loopback hosts
@@ -102,16 +102,16 @@ typedef struct mcp_auth_resource_options {
     mcp_str resource;
     /** Issuer identifiers of the authorization servers. At least one. */
     const mcp_str *authorization_servers;
-    size_t authorization_server_count;
+    size_t authorization_server_count; /**< Number of entries in `authorization_servers`. */
     /** Advertised in the metadata document. Optional. */
     const mcp_str *scopes_supported;
-    size_t scopes_supported_count;
+    size_t scopes_supported_count; /**< Number of entries in `scopes_supported`. */
     /** Needed for every request; listed in the `401` challenge. Optional. */
     const mcp_str *required_scopes;
-    size_t required_scope_count;
+    size_t required_scope_count; /**< Number of entries in `required_scopes`. */
     /** Accepted token audiences. NULL: the resource URI only. */
     const mcp_str *audiences;
-    size_t audience_count;
+    size_t audience_count;          /**< Number of entries in `audiences`. */
     mcp_str resource_name;          /**< Human-readable name for the document. Optional. */
     mcp_str resource_documentation; /**< URL of developer documentation. Optional. */
     /**
@@ -125,6 +125,7 @@ typedef struct mcp_auth_resource_options {
     void *user;                          /**< Passed to both callbacks. */
 } mcp_auth_resource_options;
 
+/** Initializes an ::mcp_auth_resource_options with its defaults. */
 #define MCP_AUTH_RESOURCE_OPTIONS_INIT MCP_STRUCT_INIT(mcp_auth_resource_options)
 
 MCP_END_DECLS

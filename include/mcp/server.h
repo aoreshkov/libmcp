@@ -43,9 +43,13 @@
 
 MCP_BEGIN_DECLS
 
+/** An MCP server engine: the registered tools, resources and prompts, and their handlers. */
 typedef struct mcp_server mcp_server;
+/** A connection: the scope of request ids for cancellation (see mcp_conn_create()). */
 typedef struct mcp_conn mcp_conn;
+/** A session of a session-based revision, started by `initialize`. */
 typedef struct mcp_session mcp_session;
+/** One request being handled: what the handler reads and where it builds the result. */
 typedef struct mcp_call mcp_call;
 
 /* ------------------------------------------------------------------------- */
@@ -97,8 +101,10 @@ typedef struct mcp_task_options {
     size_t max_tasks_per_principal;
 } mcp_task_options;
 
+/** Initializes an ::mcp_task_options with its defaults. */
 #define MCP_TASK_OPTIONS_INIT MCP_STRUCT_INIT(mcp_task_options)
 
+/** Options for mcp_server_create(). */
 typedef struct mcp_server_options {
     uint32_t struct_size;           /**< sizeof(mcp_server_options); set by the INIT macro. */
     const mcp_allocator *allocator; /**< NULL: the C library. Must be thread-safe. */
@@ -168,6 +174,7 @@ typedef struct mcp_server_options {
     void *deprecation_user; /**< Passed to @ref on_deprecation. */
 } mcp_server_options;
 
+/** Initializes an ::mcp_server_options with its defaults. */
 #ifdef __cplusplus
 #  define MCP_SERVER_OPTIONS_INIT                                                                  \
       {(uint32_t)sizeof(mcp_server_options),                                                       \
@@ -209,6 +216,11 @@ typedef struct mcp_server_options {
        .max_state_bytes = (size_t)16 * 1024}
 #endif
 
+/**
+ * Creates a server. Register its tools, resources and prompts, then call
+ * mcp_server_start(). On success *out is owned by the caller: destroy it with
+ * mcp_server_destroy().
+ */
 MCP_NODISCARD MCP_API mcp_status mcp_server_create(const mcp_server_options *options,
                                                    mcp_server **out);
 
@@ -240,12 +252,13 @@ typedef mcp_status (*mcp_handler_fn)(mcp_call *call, void *user);
 /** Tri-state hint; zero-initialised means "not set". */
 typedef enum mcp_hint { MCP_HINT_UNSET = 0, MCP_HINT_FALSE = 1, MCP_HINT_TRUE = 2 } mcp_hint;
 
+/** Hints about a tool's behavior (`ToolAnnotations`). Clients must not rely on them. */
 typedef struct mcp_tool_annotations {
-    mcp_str title;
-    mcp_hint read_only;
-    mcp_hint destructive;
-    mcp_hint idempotent;
-    mcp_hint open_world;
+    mcp_str title;        /**< Display name. Optional. */
+    mcp_hint read_only;   /**< `readOnlyHint`: does not modify its environment. */
+    mcp_hint destructive; /**< `destructiveHint`: may delete or overwrite. */
+    mcp_hint idempotent;  /**< `idempotentHint`: repeating a call has no further effect. */
+    mcp_hint open_world;  /**< `openWorldHint`: reaches outside entities, such as the web. */
 } mcp_tool_annotations;
 
 /** Whether a tool may run as a task (see mcp_call_create_task()). */
@@ -264,105 +277,131 @@ typedef enum mcp_task_support {
  * tool is added. Names: 1-128 characters of `A-Z a-z 0-9 _ - .`, unique.
  */
 typedef struct mcp_tool_def {
-    uint32_t struct_size;
+    uint32_t struct_size;  /**< sizeof(mcp_tool_def); set by the INIT macro. */
     mcp_str name;          /**< Required. */
     mcp_str title;         /**< Optional. */
     mcp_str description;   /**< Optional. */
     mcp_str input_schema;  /**< JSON Schema object with `"type":"object"`. Empty: no arguments. */
     mcp_str output_schema; /**< Optional JSON Schema object for `structuredContent`. */
-    mcp_tool_annotations annotations;
-    mcp_str icons; /**< Optional JSON array of `Icon`. */
-    mcp_str meta;  /**< Optional JSON object, sent as `_meta`. */
-    mcp_handler_fn fn;
-    void *user;
+    mcp_tool_annotations annotations; /**< Optional hints. */
+    mcp_str icons;                    /**< Optional JSON array of `Icon`. */
+    mcp_str meta;                     /**< Optional JSON object, sent as `_meta`. */
+    mcp_handler_fn fn;                /**< Required: runs each `tools/call`. */
+    void *user;                       /**< Passed to @ref fn. */
     mcp_task_support
         task_support; /**< Default #MCP_TASK_FORBIDDEN. Needs mcp_server_options.tasks. */
 } mcp_tool_def;
 
+/** Initializes an ::mcp_tool_def with its defaults. */
 #define MCP_TOOL_DEF_INIT MCP_STRUCT_INIT(mcp_tool_def)
 
 /** A static resource. */
 typedef struct mcp_resource_def {
-    uint32_t struct_size;
-    mcp_str uri;  /**< Required, unique. */
-    mcp_str name; /**< Required. */
-    mcp_str title;
-    mcp_str description;
-    mcp_str mime_type;
+    uint32_t struct_size; /**< sizeof(mcp_resource_def); set by the INIT macro. */
+    mcp_str uri;          /**< Required, unique. */
+    mcp_str name;         /**< Required. */
+    mcp_str title;        /**< Optional display name. */
+    mcp_str description;  /**< Optional. */
+    mcp_str mime_type;    /**< Optional. */
     int64_t size;         /**< Size in bytes, or -1 if unknown. */
     mcp_str annotations;  /**< Optional JSON object (`Annotations`). */
     mcp_str icons;        /**< Optional JSON array of `Icon`. */
     mcp_str meta;         /**< Optional JSON object. */
     mcp_cache_hint cache; /**< Hint for reads, if @ref has_cache. */
     bool has_cache;       /**< false: the server's `list_cache`. */
-    mcp_handler_fn fn;
-    void *user;
+    mcp_handler_fn fn;    /**< Required: runs each `resources/read`. */
+    void *user;           /**< Passed to @ref fn. */
 } mcp_resource_def;
 
+/** Initializes an ::mcp_resource_def with its defaults. */
 #define MCP_RESOURCE_DEF_INIT MCP_STRUCT_INIT1(mcp_resource_def, size, -1)
 
 /** A resource template (RFC 6570). Reads of matching URIs go to its handler. */
 typedef struct mcp_resource_template_def {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< sizeof(mcp_resource_template_def); set by the INIT macro. */
     mcp_str uri_template; /**< Required, unique. The explode modifier is not supported. */
     mcp_str name;         /**< Required. */
-    mcp_str title;
-    mcp_str description;
-    mcp_str mime_type;
-    mcp_str annotations;
-    mcp_str icons;
-    mcp_str meta;
-    mcp_cache_hint cache;
-    bool has_cache;
-    mcp_handler_fn fn;
-    void *user;
+    mcp_str title;        /**< Optional display name. */
+    mcp_str description;  /**< Optional. */
+    mcp_str mime_type;    /**< Optional; the type of every matching resource. */
+    mcp_str annotations;  /**< Optional JSON object (`Annotations`). */
+    mcp_str icons;        /**< Optional JSON array of `Icon`. */
+    mcp_str meta;         /**< Optional JSON object. */
+    mcp_cache_hint cache; /**< Hint for reads, if @ref has_cache. */
+    bool has_cache;       /**< false: the server's `list_cache`. */
+    mcp_handler_fn fn;    /**< Required: runs each `resources/read` of a matching URI. */
+    void *user;           /**< Passed to @ref fn. */
 } mcp_resource_template_def;
 
+/** Initializes an ::mcp_resource_template_def with its defaults. */
 #define MCP_RESOURCE_TEMPLATE_DEF_INIT MCP_STRUCT_INIT(mcp_resource_template_def)
 
+/** One argument of a prompt. */
 typedef struct mcp_prompt_arg {
-    mcp_str name; /**< Required. */
-    mcp_str title;
-    mcp_str description;
-    bool required; /**< The engine rejects a `prompts/get` that omits it (-32602). */
+    mcp_str name;        /**< Required. */
+    mcp_str title;       /**< Optional display name. */
+    mcp_str description; /**< Optional. */
+    bool required;       /**< The engine rejects a `prompts/get` that omits it (-32602). */
 } mcp_prompt_arg;
 
+/** A prompt template. */
 typedef struct mcp_prompt_def {
-    uint32_t struct_size;
-    mcp_str name; /**< Required, unique. */
-    mcp_str title;
-    mcp_str description;
-    const mcp_prompt_arg *args;
-    size_t arg_count;
-    mcp_str icons;
-    mcp_str meta;
-    mcp_handler_fn fn;
-    void *user;
+    uint32_t struct_size;       /**< sizeof(mcp_prompt_def); set by the INIT macro. */
+    mcp_str name;               /**< Required, unique. */
+    mcp_str title;              /**< Optional display name. */
+    mcp_str description;        /**< Optional. */
+    const mcp_prompt_arg *args; /**< Its arguments. Copied. */
+    size_t arg_count;           /**< Number of entries in `args`. */
+    mcp_str icons;              /**< Optional JSON array of `Icon`. */
+    mcp_str meta;               /**< Optional JSON object. */
+    mcp_handler_fn fn;          /**< Required: runs each `prompts/get`. */
+    void *user;                 /**< Passed to @ref fn. */
 } mcp_prompt_def;
 
+/** Initializes an ::mcp_prompt_def with its defaults. */
 #define MCP_PROMPT_DEF_INIT MCP_STRUCT_INIT(mcp_prompt_def)
 
+/**
+ * @name Registration
+ * Add a tool, resource, resource template or prompt. The definition is
+ * validated and copied. #MCP_ERR_DUPLICATE_KEY if one with the same key
+ * (name, URI or URI template) exists. May be called before or after
+ * mcp_server_start(), from any thread.
+ * @{
+ */
+/** Adds a tool. */
 MCP_NODISCARD MCP_API mcp_status mcp_server_add_tool(mcp_server *srv, const mcp_tool_def *def);
+/** Adds a static resource. */
 MCP_NODISCARD MCP_API mcp_status mcp_server_add_resource(mcp_server *srv,
                                                          const mcp_resource_def *def);
+/** Adds a resource template. */
 MCP_NODISCARD MCP_API mcp_status
 mcp_server_add_resource_template(mcp_server *srv, const mcp_resource_template_def *def);
+/** Adds a prompt. */
 MCP_NODISCARD MCP_API mcp_status mcp_server_add_prompt(mcp_server *srv, const mcp_prompt_def *def);
+/** @} */
 /** Handles `completion/complete` and declares the `completions` capability. */
 MCP_NODISCARD MCP_API mcp_status mcp_server_set_completion(mcp_server *srv, mcp_handler_fn fn,
                                                            void *user);
 
 /**
+ * @name Removal
  * Remove a tool, resource, resource template or prompt by its key (name, URI
  * or URI template). #MCP_ERR_NOT_FOUND if there is none. Like the add
  * functions, they may be called before or after mcp_server_start(), from any
  * thread; requests already running finish with the entry they started with.
+ * @{
  */
+/** Removes the tool @p name. */
 MCP_NODISCARD MCP_API mcp_status mcp_server_remove_tool(mcp_server *srv, mcp_str name);
+/** Removes the resource at @p uri. */
 MCP_NODISCARD MCP_API mcp_status mcp_server_remove_resource(mcp_server *srv, mcp_str uri);
+/** Removes the resource template @p uri_template. */
 MCP_NODISCARD MCP_API mcp_status mcp_server_remove_resource_template(mcp_server *srv,
                                                                      mcp_str uri_template);
+/** Removes the prompt @p name. */
 MCP_NODISCARD MCP_API mcp_status mcp_server_remove_prompt(mcp_server *srv, mcp_str name);
+/** @} */
 
 /* ------------------------------------------------------------------------- */
 /* Dispatch                                                                  */
@@ -396,12 +435,12 @@ typedef struct mcp_sink {
     mcp_status (*send)(void *ctx, mcp_str message, unsigned flags);
     /** The exchange is over; no further calls for it. Optional. */
     void (*done)(void *ctx);
-    void *ctx;
+    void *ctx; /**< Passed to @ref send and @ref done. */
 } mcp_sink;
 
 /** One inbound message and the facts the transport knows about it. */
 typedef struct mcp_inbound {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< sizeof(mcp_inbound); set by the INIT macro. */
     /**
      * One complete JSON-RPC message. In a session of 2025-03-26, the only
      * revision with batches, it may be an array of 1 to 100 of them. Their
@@ -416,14 +455,14 @@ typedef struct mcp_inbound {
     mcp_conn *conn;
     /**
      * True if the message arrived as a Streamable HTTP POST. The engine then
-     * enforces the request metadata rules on @ref headers: `MCP-Protocol-Version`,
+     * enforces the request metadata rules on #headers: `MCP-Protocol-Version`,
      * `Mcp-Method`, `Mcp-Name` and the `Mcp-Param-*` headers of a tool's
      * `x-mcp-header` parameters must be present and match the body, else
      * `-32020` (HeaderMismatch).
      */
     bool http;
     const mcp_header *headers; /**< The request's header fields. */
-    size_t header_count;
+    size_t header_count;       /**< Number of entries in `headers`. */
     /**
      * The session of a session-based revision the message belongs to, or one
      * that `initialize` may activate. NULL: the transport has no sessions, and
@@ -438,6 +477,7 @@ typedef struct mcp_inbound {
     mcp_str scopes;
 } mcp_inbound;
 
+/** Initializes an ::mcp_inbound with its defaults. */
 #define MCP_INBOUND_INIT MCP_STRUCT_INIT(mcp_inbound)
 
 /**
@@ -457,6 +497,7 @@ MCP_NODISCARD MCP_API mcp_status mcp_server_dispatch(mcp_server *srv, const mcp_
  * requests; its memory is released when the last of them completes.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_conn_create(mcp_server *srv, mcp_conn **out);
+/** Destroys the connection, cancelling its in-flight requests. NULL does nothing. */
 MCP_API void mcp_conn_destroy(mcp_conn *conn);
 /** Cancels every in-flight request of the connection and ends its subscriptions. */
 MCP_API void mcp_conn_cancel_all(mcp_conn *conn);
@@ -583,6 +624,7 @@ MCP_API size_t mcp_server_task_count(mcp_server *srv);
 /* Calls: reading the request                                                */
 /* ------------------------------------------------------------------------- */
 
+/** What a call answers. */
 typedef enum mcp_call_kind {
     MCP_CALL_NONE = 0,      /**< Not a call (a NULL argument). */
     MCP_CALL_TOOL = 1,      /**< `tools/call` */
@@ -591,6 +633,7 @@ typedef enum mcp_call_kind {
     MCP_CALL_COMPLETION = 4 /**< `completion/complete` */
 } mcp_call_kind;
 
+/** What @p call answers. */
 MCP_API mcp_call_kind mcp_call_get_kind(const mcp_call *call);
 /**
  * Tool or prompt name; resource URI. For a completion, the referenced prompt
@@ -604,12 +647,15 @@ MCP_API mcp_str mcp_call_name(const mcp_call *call);
 MCP_API const mcp_json *mcp_call_arguments(const mcp_call *call);
 /** The raw request `params`. */
 MCP_API const mcp_json *mcp_call_params(const mcp_call *call);
+/** The protocol version of the request (or of its session). */
 MCP_API mcp_str mcp_call_protocol_version(const mcp_call *call);
+/** The capabilities the client declared, as JSON. NULL if absent. */
 MCP_API const mcp_json *mcp_call_client_capabilities(const mcp_call *call);
 /** `clientInfo` as sent (self-reported; never use it for security). NULL if absent. */
 MCP_API const mcp_json *mcp_call_client_info(const mcp_call *call);
 /** True if the client declared every capability in @p caps (::mcp_client_cap bits). */
 MCP_API bool mcp_call_client_has(const mcp_call *call, unsigned caps);
+/** The authenticated caller (::mcp_inbound.principal). Empty: none. */
 MCP_API mcp_str mcp_call_principal(const mcp_call *call);
 /** The scopes granted to the caller, space-separated. Empty without authorization. */
 MCP_API mcp_str mcp_call_scopes(const mcp_call *call);
@@ -663,6 +709,7 @@ MCP_API bool mcp_call_log_enabled(const mcp_call *call, mcp_log_level level);
 MCP_DEPRECATED(MCP__MSG_LOGGING)
 MCP_NODISCARD MCP_API mcp_status mcp_call_log(mcp_call *call, mcp_log_level level, mcp_str logger,
                                               mcp_json_mut *data);
+/** Like mcp_call_log(), with @p text as the data. */
 MCP_DEPRECATED(MCP__MSG_LOGGING)
 MCP_NODISCARD MCP_API mcp_status mcp_call_log_text(mcp_call *call, mcp_log_level level,
                                                    mcp_str logger, mcp_str text);
@@ -672,7 +719,9 @@ MCP_NODISCARD MCP_API mcp_status mcp_call_log_text(mcp_call *call, mcp_log_level
 /* ------------------------------------------------------------------------- */
 
 /* Tools (`CallToolResult`). */
+/** Appends a content block (a JSON object from mcp_call_builder()). Tools only. */
 MCP_NODISCARD MCP_API mcp_status mcp_call_add_content(mcp_call *call, mcp_json_mut *block);
+/** Appends a text content block. Tools only. */
 MCP_NODISCARD MCP_API mcp_status mcp_call_add_text(mcp_call *call, mcp_str text);
 /**
  * Sets `structuredContent`. If the result has no content blocks, the engine
@@ -683,8 +732,10 @@ MCP_NODISCARD MCP_API mcp_status mcp_call_set_structured(mcp_call *call, mcp_jso
 MCP_NODISCARD MCP_API mcp_status mcp_call_set_tool_error(mcp_call *call, bool is_error);
 
 /* Resources (`ReadResourceResult`). */
+/** Appends text contents for @p uri. @p mime_type may be empty. */
 MCP_NODISCARD MCP_API mcp_status mcp_call_add_resource_text(mcp_call *call, mcp_str uri,
                                                             mcp_str mime_type, mcp_str text);
+/** Appends binary contents for @p uri, sent base64-encoded. @p mime_type may be empty. */
 MCP_NODISCARD MCP_API mcp_status mcp_call_add_resource_blob(mcp_call *call, mcp_str uri,
                                                             mcp_str mime_type, const void *data,
                                                             size_t len);
@@ -692,13 +743,17 @@ MCP_NODISCARD MCP_API mcp_status mcp_call_add_resource_blob(mcp_call *call, mcp_
 MCP_NODISCARD MCP_API mcp_status mcp_call_set_cache(mcp_call *call, mcp_cache_hint hint);
 
 /* Prompts (`GetPromptResult`). */
+/** Sets the result's `description`. */
 MCP_NODISCARD MCP_API mcp_status mcp_call_set_description(mcp_call *call, mcp_str description);
+/** Appends a message with one content block (a JSON object from mcp_call_builder()). */
 MCP_NODISCARD MCP_API mcp_status mcp_call_add_message(mcp_call *call, mcp_role role,
                                                       mcp_json_mut *content_block);
+/** Appends a message with one text content block. */
 MCP_NODISCARD MCP_API mcp_status mcp_call_add_message_text(mcp_call *call, mcp_role role,
                                                            mcp_str text);
 
 /* Completions (`CompleteResult`). At most 100 values are sent; more set `hasMore`. */
+/** Appends a suggested value. */
 MCP_NODISCARD MCP_API mcp_status mcp_call_add_completion(mcp_call *call, mcp_str value);
 /** @p total < 0 omits `total`. */
 MCP_NODISCARD MCP_API mcp_status mcp_call_set_completion_total(mcp_call *call, int64_t total,

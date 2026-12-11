@@ -75,6 +75,8 @@ typedef struct mcp_json mcp_json;         /**< A value inside an ::mcp_json_doc.
  * Parses @p len bytes at @p data. The input is not modified and need not be
  * NUL-terminated.
  *
+ * @param data   The JSON text.
+ * @param len    Its length in bytes.
  * @param limits NULL selects #MCP_JSON_LIMITS_INIT.
  * @param alloc  Allocator for the document; must outlive it. NULL for the default.
  * @param out    Receives the document on success; set to NULL on failure.
@@ -99,6 +101,7 @@ MCP_API mcp_json_type mcp_json_type_of(const mcp_json *v);
 /** True if @p v is a number with no fractional part or exponent that fits int64 or uint64. */
 MCP_API bool mcp_json_is_integer(const mcp_json *v);
 
+/** The value of a boolean. Fails with MCP_ERR_TYPE_MISMATCH for any other kind. */
 MCP_NODISCARD MCP_API mcp_status mcp_json_get_bool(const mcp_json *v, bool *out);
 
 /** Fails with MCP_ERR_TYPE_MISMATCH for non-integers and MCP_ERR_OUT_OF_RANGE beyond int64. */
@@ -121,7 +124,7 @@ MCP_API const mcp_json *mcp_json_arr_get(const mcp_json *arr, size_t index);
 
 /** Iterator state for arrays and objects. Treat as opaque. */
 typedef struct mcp_json_iter {
-    uintptr_t opaque_[4];
+    uintptr_t opaque_[4]; /**< Private. */
 } mcp_json_iter;
 
 /** Starts iterating array @p arr. Returns false if @p arr is not an array. */
@@ -163,15 +166,27 @@ MCP_API void mcp_json_builder_free(mcp_json_builder *b);
 /** The first error any operation on @p b reported, or MCP_OK. */
 MCP_API mcp_status mcp_json_builder_status(const mcp_json_builder *b);
 
+/**
+ * @name Value constructors
+ * Each returns a new value owned by @p b, or NULL once @p b has failed (see
+ * mcp_json_builder_status()).
+ * @{
+ */
+/** A `null`. */
 MCP_API mcp_json_mut *mcp_json_mut_null(mcp_json_builder *b);
+/** A `true` or `false`. */
 MCP_API mcp_json_mut *mcp_json_mut_bool(mcp_json_builder *b, bool value);
+/** An integer. */
 MCP_API mcp_json_mut *mcp_json_mut_int64(mcp_json_builder *b, int64_t value);
 /** Fails (NULL, MCP_ERR_INVALID_ARGUMENT) for NaN and infinities, which JSON cannot represent. */
 MCP_API mcp_json_mut *mcp_json_mut_double(mcp_json_builder *b, double value);
 /** Copies @p value. Fails with MCP_ERR_INVALID_UTF8 for malformed text. */
 MCP_API mcp_json_mut *mcp_json_mut_string(mcp_json_builder *b, mcp_str value);
+/** An empty array. */
 MCP_API mcp_json_mut *mcp_json_mut_array(mcp_json_builder *b);
+/** An empty object. */
 MCP_API mcp_json_mut *mcp_json_mut_object(mcp_json_builder *b);
+/** @} */
 
 /** Deep-copies an immutable value into the builder. */
 MCP_API mcp_json_mut *mcp_json_mut_copy(mcp_json_builder *b, const mcp_json *v);

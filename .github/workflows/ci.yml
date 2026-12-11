@@ -248,6 +248,54 @@ jobs:
           git ls-files '*.c' '*.h' '*.cpp' ':!:third_party/**'
           | xargs "clang-format-$LLVM_VERSION" --dry-run --Werror
 
+  api-docs:
+    name: api docs (doxygen)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # The release tested locally: other versions warn about different things.
+      DOXYGEN_VERSION: "1.15.0"
+      DOXYGEN_SHA256: 0ec2e5b2c3cd82b7106d19cb42d8466450730b8cb7a9e85af712be38bf4523a1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Doxygen (release archive, checksum verified)
+        run: |
+          archive="$RUNNER_TEMP/doxygen.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/doxygen/doxygen/releases/download/Release_${DOXYGEN_VERSION//./_}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
+          echo "$DOXYGEN_SHA256  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/doxygen-$DOXYGEN_VERSION/bin" >> "$GITHUB_PATH"
+      - name: Doxygen (fails on any warning, including an undocumented declaration)
+        run: doxygen docs/api/Doxyfile
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-docs
+          path: build/docs/html
+
+  abi:
+    name: abi (libabigail)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev abigail-tools
+      - run: git fetch --no-tags --depth=1 origin "$BASE_SHA"
+      - name: ABI of the shared library against the base branch (report only before 1.0)
+        run: ABI_CMAKE_ARGS="-G Ninja" scripts/abi_check.sh "$BASE_SHA"
+      - name: Report
+        if: always()
+        run: |
+          if [ -f build/abi/report.txt ]; then
+            { echo '### ABI report'; echo '```'; cat build/abi/report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   clang-tidy:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

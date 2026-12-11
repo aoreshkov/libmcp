@@ -91,8 +91,8 @@ MCP_API const char *mcp_status_str(mcp_status status);
 
 /** A borrowed UTF-8 string slice. `ptr` may be NULL only when `len` is 0. */
 typedef struct mcp_str {
-    const char *ptr;
-    size_t len;
+    const char *ptr; /**< First byte. */
+    size_t len;      /**< Length in bytes. */
 } mcp_str;
 
 /** Builds an ::mcp_str from a string literal without calling strlen. */
@@ -111,6 +111,15 @@ typedef struct mcp_str {
  * struct and assigns the members instead (C++11 and later; a constant
  * expression from C++17).
  * @{
+ *
+ * @def MCP_STRUCT_INIT
+ * A @p T with only its struct_size set.
+ *
+ * @def MCP_STRUCT_INIT1
+ * A @p T with its struct_size and member @p m1 set to @p v1.
+ *
+ * @def MCP_STRUCT_INIT2
+ * A @p T with its struct_size, @p m1 set to @p v1 and @p m2 set to @p v2.
  */
 #if defined(__cplusplus)
 #  define MCP_STRUCT_INIT(T)                                                                       \
@@ -168,10 +177,11 @@ MCP_API bool mcp_utf8_valid(mcp_str s);
  * - `free_fn` is never called with NULL.
  */
 typedef struct mcp_allocator {
-    void *(*alloc_fn)(void *ctx, size_t size);
+    void *(*alloc_fn)(void *ctx, size_t size); /**< Allocates @p size bytes. */
+    /** Resizes the block at @p ptr from @p old_size to @p new_size bytes. */
     void *(*realloc_fn)(void *ctx, void *ptr, size_t old_size, size_t new_size);
-    void (*free_fn)(void *ctx, void *ptr);
-    void *ctx;
+    void (*free_fn)(void *ctx, void *ptr); /**< Frees the block at @p ptr. */
+    void *ctx;                             /**< Passed to the three functions. */
 } mcp_allocator;
 
 /** The allocator used when NULL is passed: the C library's malloc/realloc/free. */
