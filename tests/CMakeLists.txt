@@ -31,6 +31,7 @@ add_executable(mcp_unit_tests
   unit/test_http_parser.c
   unit/test_json.c
   unit/test_jsonrpc.c
+  unit/test_notify.c
   unit/test_server.c
   unit/test_sse.c
   unit/test_tasks.c

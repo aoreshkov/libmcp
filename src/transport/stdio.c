@@ -82,10 +82,13 @@ static mcp_status std_write(void *user, const void *buf, size_t len)
 
 typedef struct stdio_state {
     mcp_stdio_options o;
-    mcp__mutex mu;
+    mcp__mutex out_mu; /* held while writing a message, which may block */
+    bool write_failed; /* guarded by out_mu */
+    mcp__mutex mu;     /* guards the rest; never held while writing */
     mcp__cond cv;
-    size_t outstanding; /* exchanges whose done() has not run; guarded by mu */
-    bool write_failed;  /* guarded by mu */
+    size_t outstanding; /* exchanges whose done() has not run */
+    size_t notifying;   /* session notifications being written */
+    bool ending;        /* the input ended: no more session notifications */
 } stdio_state;
 
 static mcp_status sink_send(void *ctx, mcp_str message, unsigned flags)
@@ -93,7 +96,7 @@ static mcp_status sink_send(void *ctx, mcp_str message, unsigned flags)
     (void)flags;
     stdio_state *s = ctx;
     mcp_status st = MCP_OK;
-    mcp__mutex_lock(&s->mu);
+    mcp__mutex_lock(&s->out_mu);
     if (s->write_failed) {
         st = MCP_ERR_IO;
     } else {
@@ -105,6 +108,31 @@ static mcp_status sink_send(void *ctx, mcp_str message, unsigned flags)
             s->write_failed = true;
         }
     }
+    mcp__mutex_unlock(&s->out_mu);
+    return st;
+}
+
+/*
+ * The session's sink. Destroying the session waits, without sleeping, for a
+ * call of it that is in progress; counting the calls lets mcp_stdio_serve()
+ * sleep until they are over first.
+ */
+static mcp_status notify_send(void *ctx, mcp_str message, unsigned flags)
+{
+    stdio_state *s = ctx;
+    mcp__mutex_lock(&s->mu);
+    bool ending = s->ending;
+    if (!ending) {
+        s->notifying++;
+    }
+    mcp__mutex_unlock(&s->mu);
+    if (ending) {
+        return MCP_ERR_IO;
+    }
+    mcp_status st = sink_send(ctx, message, flags);
+    mcp__mutex_lock(&s->mu);
+    s->notifying--;
+    mcp__cond_broadcast(&s->cv);
     mcp__mutex_unlock(&s->mu);
     return st;
 }
@@ -189,9 +217,10 @@ mcp_status mcp_stdio_serve(mcp_server *srv, const mcp_stdio_options *options)
         mcp_conn_destroy(conn);
         return MCP_ERR_NO_MEMORY;
     }
+    mcp__mutex_init(&s.out_mu);
     mcp__mutex_init(&s.mu);
     mcp__cond_init(&s.cv);
-    mcp_sink unsolicited = {sink_send, NULL, &s};
+    mcp_sink unsolicited = {notify_send, NULL, &s};
     mcp_session_set_sink(session, &unsolicited);
 
     enum { CHUNK = 64 * 1024 };
@@ -248,18 +277,24 @@ mcp_status mcp_stdio_serve(mcp_server *srv, const mcp_stdio_options *options)
     mcp__buf_dispose(&buf);
 
     /* End of input: cancel what is still running and wait for it to finish. */
-    mcp_session_destroy(session);
     mcp_conn_cancel_all(conn);
+    mcp__mutex_lock(&s.mu);
+    s.ending = true;
+    while (s.notifying != 0) {
+        mcp__cond_wait(&s.cv, &s.mu);
+    }
+    mcp__mutex_unlock(&s.mu);
+    mcp_session_destroy(session);
     mcp__mutex_lock(&s.mu);
     while (s.outstanding != 0) {
         mcp__cond_wait(&s.cv, &s.mu);
     }
-    bool write_failed = s.write_failed;
     mcp__mutex_unlock(&s.mu);
     mcp_conn_destroy(conn);
     mcp__cond_dispose(&s.cv);
     mcp__mutex_dispose(&s.mu);
-    if (result == MCP_OK && write_failed) {
+    mcp__mutex_dispose(&s.out_mu);
+    if (result == MCP_OK && s.write_failed) {
         result = MCP_ERR_IO;
     }
     return result;
