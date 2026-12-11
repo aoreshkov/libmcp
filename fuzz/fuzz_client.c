@@ -123,10 +123,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                            .max_string_bytes = (size_t)1024 * 1024,
                                            .max_container_items = 100000};
     o.limits = &limits;
-    static const mcp_str legacy[] = {{"2025-11-25", 10}, {"2025-06-18", 10}};
+    static const mcp_str legacy[] = {{"2025-11-25", 10}, {"2025-06-18", 10}, {"2025-03-26", 10}};
     if ((data[0] & 2) != 0) {
         o.versions = legacy;
-        o.version_count = 2;
+        o.version_count = 3;
     }
     mcp_client *c = NULL;
     if (mcp_client_create(&o, &tr, &c) != MCP_OK) {

@@ -9,6 +9,7 @@
 
 #include "buf.h"
 #include "http_parser.h"
+#include "jsonrpc.h"
 #include "mcp/json.h"
 
 #define MCP__AUTH_WELL_KNOWN "/.well-known/oauth-protected-resource"
@@ -573,68 +574,89 @@ static void refuse(const mcp__auth_rs *rs, mcp__auth_outcome *out, int status, c
     out->challenge = c.b.data;
 }
 
-/* The JSON-RPC method and Mcp-Name subject of a request body; empty if absent. */
-static mcp_status operation(const mcp__auth_rs *rs, mcp_str body, const mcp_json_limits *limits,
-                            mcp_json_doc **doc, mcp_str *method, mcp_str *name)
+/* The JSON-RPC method and Mcp-Name subject of a message; empty if absent. */
+static void operation(const mcp_json *message, mcp_str *method, mcp_str *name)
 {
-    *method = MCP_STR("");
     *name = MCP_STR("");
-    mcp_status st = mcp_json_parse(body.ptr, body.len, limits, rs->alloc, doc, NULL);
-    if (st == MCP_ERR_NO_MEMORY) {
-        return st;
-    }
-    if (st != MCP_OK) {
-        return MCP_OK; /* the engine answers with a parse error and runs nothing */
-    }
-    const mcp_json *root = mcp_json_doc_root(*doc);
-    if (mcp_json_get_string(mcp_json_obj_get(root, MCP_STR("method")), method) != MCP_OK) {
+    if (mcp_json_get_string(mcp_json_obj_get(message, MCP_STR("method")), method) != MCP_OK) {
         *method = MCP_STR("");
-        return MCP_OK;
+        return;
     }
     const char *field = mcp_str_eq(*method, MCP_STR(MCP_METHOD_RESOURCES_READ)) ? "uri" : "name";
-    const mcp_json *params = mcp_json_obj_get(root, MCP_STR("params"));
+    const mcp_json *params = mcp_json_obj_get(message, MCP_STR("params"));
     if (mcp_json_get_string(mcp_json_obj_get(params, mcp_str_from_cstr(field)), name) != MCP_OK) {
         *name = MCP_STR("");
     }
-    return MCP_OK;
+}
+
+/* Appends the scopes (mcp_str) one message needs to ops; fills out on failure. */
+static void add_operation(const mcp__auth_rs *rs, const mcp_json *message, mcp__buf *ops,
+                          mcp__auth_outcome *out)
+{
+    mcp_str method;
+    mcp_str name;
+    const mcp_str *scopes = NULL;
+    size_t n = 0;
+    operation(message, &method, &name);
+    if (rs->op_scopes(rs->ctx, method, name, &scopes, &n) != MCP_OK || (scopes == NULL && n != 0)) {
+        out->status = 500;
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!valid_scope(scopes[i])) {
+            out->status = 500;
+            return;
+        }
+        if (mcp__buf_append(ops, &scopes[i], sizeof scopes[i]) != MCP_OK) {
+            out->status = 503;
+            return;
+        }
+    }
+}
+
+/* The scopes the body needs, as mcp_str in ops: those of its message, or of everything in
+   a batch. Fills out on failure. */
+static void body_scopes(const mcp__auth_rs *rs, mcp_str body, const mcp_json_limits *limits,
+                        mcp__buf *ops, mcp__auth_outcome *out)
+{
+    mcp_json_doc *doc = NULL;
+    if (mcp_json_parse(body.ptr, body.len, limits, rs->alloc, &doc, NULL) == MCP_ERR_NO_MEMORY) {
+        out->status = 503;
+        return;
+    }
+    /* Unparsed, empty or too long a batch: the engine answers with an error and runs nothing. */
+    const mcp_json *root = mcp_json_doc_root(doc);
+    size_t n = mcp_json_type_of(root) == MCP_JSON_ARRAY ? mcp_json_size(root) : 0;
+    if (n == 0 || n > MCP__BATCH_MAX) {
+        add_operation(rs, root, ops, out);
+    } else {
+        for (size_t i = 0; i < n && out->status == 0; i++) {
+            add_operation(rs, mcp_json_arr_get(root, i), ops, out);
+        }
+    }
+    mcp_json_doc_free(doc);
 }
 
 static void check_scopes(const mcp__auth_rs *rs, const mcp_auth_grant *g, mcp_str body,
                          const mcp_json_limits *limits, mcp__auth_outcome *out)
 {
-    const mcp_str *ops = NULL;
-    size_t opn = 0;
-    mcp_json_doc *doc = NULL;
+    mcp__buf buf;
+    mcp__buf_init(&buf, rs->alloc, 0);
     if (rs->op_scopes != NULL) {
-        mcp_str method;
-        mcp_str name;
-        mcp_status st = operation(rs, body, limits, &doc, &method, &name);
-        if (st != MCP_OK) {
-            out->status = 503;
-            return;
-        }
-        st = rs->op_scopes(rs->ctx, method, name, &ops, &opn);
-        mcp_json_doc_free(doc);
-        if (st != MCP_OK || (ops == NULL && opn != 0)) {
-            out->status = 500;
-            return;
-        }
-        for (size_t i = 0; i < opn; i++) {
-            if (!valid_scope(ops[i])) {
-                out->status = 500;
-                return;
-            }
-        }
+        body_scopes(rs, body, limits, &buf, out);
     }
+    const void *data = buf.data;
+    const mcp_str *ops = data;
+    size_t opn = buf.len / sizeof *ops;
     mcp_str granted = {g->scopes.data, g->scopes.len};
-    for (size_t k = 0; k < rs->required_n + opn; k++) {
+    for (size_t k = 0; out->status == 0 && k < rs->required_n + opn; k++) {
         mcp_str s = k < rs->required_n ? rs->required[k] : ops[k - rs->required_n];
         if (!mcp__auth_scope_in(granted, s)) {
             refuse(rs, out, 403, "insufficient_scope",
                    "The access token lacks a scope this operation needs", ops, opn);
-            return;
         }
     }
+    mcp__buf_dispose(&buf);
 }
 
 void mcp__auth_rs_check(const mcp__auth_rs *rs, const mcp_header *h, size_t hn, mcp_str body,

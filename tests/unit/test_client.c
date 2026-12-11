@@ -2043,6 +2043,77 @@ UTEST(client_era, ping_before_initialized_is_answered)
     script_free(&s);
 }
 
+static const mcp_str batch_versions[] = {
+    {MCP_PROTOCOL_2025_11_25, sizeof MCP_PROTOCOL_2025_11_25 - 1},
+    {MCP_PROTOCOL_2025_03_26, sizeof MCP_PROTOCOL_2025_03_26 - 1}};
+
+/* A client in a session of the given revision, with two pings in flight (s->msgs[2] and [3]). */
+static mcp_client *batch_client(script *s, const char *version, mcp_client_request *rq[2],
+                                const mcp_client_request_options *o)
+{
+    mcp_client *c = make_era_client(s, MCP_CLIENT_TRANSPORT_HTTP, batch_versions, 2);
+    char init[256];
+    (void)snprintf(init, sizeof init,
+                   "\"result\":{\"protocolVersion\":\"%s\",\"capabilities\":{},\"serverInfo\":{"
+                   "\"name\":\"old\",\"version\":\"9\"}}",
+                   version);
+    if (c == NULL || mcp_client_ping(c, o, &rq[0]) != MCP_OK ||
+        mcp_client_ping(c, o, &rq[1]) != MCP_OK || reply(s, 0, init) != MCP_OK || s->count != 4) {
+        mcp_client_destroy(c);
+        return NULL;
+    }
+    return c;
+}
+
+/* Both answers, the last one sent first, around a ping of the server's and an invalid message. */
+static const char *batch_of_answers(const script *s)
+{
+    static char buf[512];
+    (void)snprintf(buf, sizeof buf,
+                   "[{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":{\"n\":2}},[],"
+                   "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"},"
+                   "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"result\":{\"n\":1}}]",
+                   id_of(&s->msgs[3]), id_of(&s->msgs[2]));
+    return buf;
+}
+
+UTEST(client_era, batches_are_taken_in_2025_03_26)
+{
+    script s;
+    mcp_client_request *rq[2] = {NULL, NULL};
+    mcp_client *c = batch_client(&s, "2025-03-26", rq, NULL);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, 0, MCP_STR("[]")));
+    EXPECT_EQ(4u, s.count);
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, 0, mcp_str_from_cstr(batch_of_answers(&s))));
+    for (int i = 0; i < 2; i++) {
+        ASSERT_TRUE(mcp_client_request_done(rq[i]));
+        EXPECT_EQ(MCP_OK, mcp_client_request_status(rq[i]));
+        int64_t n = 0;
+        EXPECT_EQ(MCP_OK,
+                  mcp_json_get_int64(
+                      mcp_json_obj_get(mcp_client_request_result(rq[i]), MCP_STR("n")), &n));
+        EXPECT_EQ(2 - i, (int)n); /* the newest request was sent first */
+        mcp_client_request_free(rq[i]);
+    }
+    ASSERT_EQ(5u, s.count);
+    EXPECT_STREQ("{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"result\":{}}", s.msgs[4].body);
+    mcp_client_destroy(c);
+    script_free(&s);
+
+    /* Nowhere else. */
+    c = batch_client(&s, "2025-11-25", rq, NULL);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, 0, mcp_str_from_cstr(batch_of_answers(&s))));
+    EXPECT_FALSE(mcp_client_request_done(rq[0]));
+    EXPECT_FALSE(mcp_client_request_done(rq[1]));
+    EXPECT_EQ(4u, s.count);
+    mcp_client_request_free(rq[0]);
+    mcp_client_request_free(rq[1]);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
 UTEST(client_era, scripted_transport_session_hook)
 {
     /* Without the session hook nothing breaks (stdio transports). */
@@ -2670,6 +2741,25 @@ static void done_destroys_client(mcp_client_request *rq, void *user)
     mcp_client **c = user;
     mcp_client_destroy(*c);
     *c = NULL;
+}
+
+/* The same from a message of a batch: the ones after it are not for anybody. */
+UTEST(client_era, destroy_inside_a_batch)
+{
+    script s;
+    mcp_client *c = NULL;
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.on_done = done_destroys_client;
+    o.user = &c;
+    mcp_client_request *rq[2] = {NULL, NULL};
+    c = batch_client(&s, "2025-03-26", rq, &o);
+    ASSERT_TRUE(c != NULL);
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0, mcp_str_from_cstr(batch_of_answers(&s))));
+    EXPECT_TRUE(c == NULL);
+    EXPECT_TRUE(s.destroyed);
+    ASSERT_EQ(5u, s.count); /* the other request's cancellation, and no answer to the ping */
+    EXPECT_TRUE(has(s.msgs[4].body, "notifications/cancelled"));
+    script_free(&s);
 }
 
 /* The same from inside a transport's poll, which goes on after the callback. */

@@ -1456,6 +1456,26 @@ static void handle_subscribe(const exchange *ex, const mcp_inbound *in, const mc
     }
 }
 
+/* False if the MCP-Protocol-Version header names another revision than the session's. */
+static bool session_header_ok(const mcp_inbound *in)
+{
+    if (!in->http) {
+        return true;
+    }
+    mcp_str v = {NULL, 0};
+    size_t n = find_header(in, MCP_STR("MCP-Protocol-Version"), MCP_STR(""), &v);
+    return n == 0 || (n == 1 && mcp_str_eq(v, mcp_session_protocol_version(in->session)));
+}
+
+/* 400 Bad Request, for session_header_ok(). */
+static void session_header_error(exchange *ex)
+{
+    ex->legacy = true;
+    ex->rejected = true;
+    ex_error(ex, MCP_RPC_INVALID_REQUEST,
+             MCP_STR("Invalid Request: MCP-Protocol-Version does not match the session"), NULL);
+}
+
 /* A request of an active legacy session. */
 static mcp_status handle_legacy_request(exchange *ex, mcp_json_doc **doc, const mcp__rpc_msg *msg,
                                         mcp__method method, const mcp_inbound *in)
@@ -1464,17 +1484,10 @@ static mcp_status handle_legacy_request(exchange *ex, mcp_json_doc **doc, const 
     mcp_session *s = in->session;
     ex->legacy = true;
     mcp_str session_version = {s->version, s->version_len};
-    if (in->http) {
-        mcp_str v = {NULL, 0};
-        size_t n = find_header(in, MCP_STR("MCP-Protocol-Version"), MCP_STR(""), &v);
-        if (n > 1 || (n == 1 && !mcp_str_eq(v, session_version))) {
-            ex->rejected = true; /* 400 Bad Request */
-            ex_error(ex, MCP_RPC_INVALID_REQUEST,
-                     MCP_STR("Invalid Request: MCP-Protocol-Version does not match the session"),
-                     NULL);
-            ex_done(ex);
-            return MCP_OK;
-        }
+    if (!session_header_ok(in)) {
+        session_header_error(ex);
+        ex_done(ex);
+        return MCP_OK;
     }
     ex->cat = mcp__catalog_acquire(srv);
     if (method == MCP__M_UNKNOWN || !legacy_method_available(srv, ex->cat, s, method)) {
@@ -1619,6 +1632,237 @@ static mcp_status handle_request(exchange *ex, mcp_json_doc **doc, const mcp__rp
     return MCP_OK;
 }
 
+/* Routes one message, the root of *doc. Returns MCP_PENDING if the exchange stays open. */
+static mcp_status handle_message(exchange *ex, mcp_json_doc **doc, const mcp_inbound *in)
+{
+    mcp__rpc_msg msg;
+    mcp__rpc_classify(mcp_json_doc_root(*doc), &msg);
+    ex->id = msg.id;
+    switch (msg.kind) {
+    case MCP__RPC_REQUEST:
+        return handle_request(ex, doc, &msg, in);
+    case MCP__RPC_NOTIFICATION:
+        handle_notification(&msg, in);
+        break;
+    case MCP__RPC_RESULT:
+    case MCP__RPC_ERROR:
+        /* Only legacy sessions send server-to-client requests. */
+        if (in->session != NULL && msg.id != NULL) {
+            mcp__session_deliver(in->session, msg.id, msg.result, msg.error);
+        }
+        break;
+    case MCP__RPC_INVALID:
+    default:
+        /* A malformed response is dropped: replying could fail a request of the peer's
+           with the same id. */
+        if (!msg.response) {
+            ex_error2(ex, MCP_RPC_INVALID_REQUEST, MCP_STR("Invalid Request: "),
+                      mcp_str_from_cstr(msg.reason));
+        }
+        break;
+    }
+    ex_done(ex);
+    return MCP_OK;
+}
+
+/* Answers a message that mcp_json_parse() refused with st. */
+static void parse_error(const exchange *ex, mcp_status st, const mcp_json_error *err)
+{
+    if (st == MCP_ERR_NO_MEMORY) {
+        ex_error(ex, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
+    } else if (st == MCP_ERR_LIMIT_EXCEEDED) {
+        ex_error2(ex, MCP_RPC_INVALID_REQUEST, MCP_STR("Invalid Request: "),
+                  mcp_str_from_cstr(err->message));
+    } else {
+        ex_error2(ex, MCP_RPC_PARSE_ERROR, MCP_STR("Parse error: "),
+                  mcp_str_from_cstr(err->message));
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Batches (revision 2025-03-26 only)                                        */
+/* ------------------------------------------------------------------------- */
+
+typedef struct batch_response {
+    struct batch_response *next;
+    size_t len;
+    char text[];
+} batch_response;
+
+/*
+ * A batch being answered. Its messages are exchanges of their own, whose sink
+ * keeps the responses; when the last one is done, they go to the batch's sink
+ * as one array. Notifications and input requests are passed on at once.
+ */
+typedef struct batch {
+    const mcp_allocator *alloc;
+    mcp_sink sink;
+    mcp__atomic open;          /* exchanges not done, +1 while the messages are dispatched */
+    mcp__spinlock lock;        /* guards responses */
+    batch_response *responses; /* newest first */
+} batch;
+
+static mcp_status batch_send(void *ctx, mcp_str message, unsigned flags)
+{
+    batch *b = ctx;
+    if ((flags & MCP_SINK_FINAL) == 0) {
+        return b->sink.send(b->sink.ctx, message, flags);
+    }
+    size_t size;
+    batch_response *r =
+        mcp__add_overflow(sizeof *r, message.len, &size) ? NULL : mcp__malloc(b->alloc, size);
+    if (r == NULL) {
+        return b->sink.send(b->sink.ctx, message, 0); /* on its own, rather than not at all */
+    }
+    r->len = message.len;
+    memcpy(r->text, message.ptr, message.len);
+    mcp__spin_lock(&b->lock);
+    r->next = b->responses;
+    b->responses = r;
+    mcp__spin_unlock(&b->lock);
+    return MCP_OK;
+}
+
+/* The responses as a JSON array, *len bytes; NULL if memory is short. */
+static char *batch_join(const batch *b, size_t *len)
+{
+    size_t size = 1; /* '[', then each response with the ',' or ']' after it */
+    for (const batch_response *r = b->responses; r != NULL; r = r->next) {
+        if (mcp__add_overflow(size, r->len, &size) || mcp__add_overflow(size, 1, &size)) {
+            return NULL;
+        }
+    }
+    char *text = mcp__malloc(b->alloc, size);
+    if (text == NULL) {
+        return NULL;
+    }
+    size_t at = size;
+    char after = ']';
+    for (const batch_response *r = b->responses; r != NULL; r = r->next) {
+        text[--at] = after;
+        at -= r->len;
+        memcpy(text + at, r->text, r->len);
+        after = ',';
+    }
+    text[0] = '[';
+    *len = size;
+    return text;
+}
+
+/* An exchange of the batch is done. True if it was the last one: the batch is answered
+   and gone. */
+static bool batch_leave(batch *b)
+{
+    if (mcp__atomic_add(&b->open, -1) != 0) {
+        return false;
+    }
+    if (b->responses != NULL) {
+        size_t len = 0;
+        char *text = batch_join(b, &len);
+        if (text != NULL) {
+            (void)b->sink.send(b->sink.ctx, (mcp_str){text, len}, MCP_SINK_FINAL);
+            mcp__free(b->alloc, text);
+        }
+        while (b->responses != NULL) {
+            batch_response *r = b->responses;
+            b->responses = r->next;
+            if (text == NULL) {
+                (void)b->sink.send(b->sink.ctx, (mcp_str){r->text, r->len}, 0);
+            }
+            mcp__free(b->alloc, r);
+        }
+    }
+    if (b->sink.done != NULL) {
+        b->sink.done(b->sink.ctx);
+    }
+    mcp__free(b->alloc, b);
+    return true;
+}
+
+static void batch_done(void *ctx)
+{
+    (void)batch_leave(ctx);
+}
+
+/* Dispatches one message of a batch, whose sink's done will run. */
+static void batch_message(mcp_server *srv, batch *b, const mcp_json *message, const mcp_inbound *in)
+{
+    mcp_sink sink = {batch_send, batch_done, b};
+    exchange ex = {srv, NULL, &sink, NULL, NULL, false, false};
+    if (mcp_json_builder_create(srv->alloc, &ex.b) != MCP_OK) {
+        static const char oom[] = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,"
+                                  "\"message\":\"Internal error\"}}";
+        (void)batch_send(b, (mcp_str){oom, sizeof oom - 1}, MCP_SINK_FINAL);
+        ex_done(&ex);
+        return;
+    }
+    /* A document of its own, which the call it starts can keep. */
+    char *text = NULL;
+    size_t len = 0;
+    mcp_json_doc *doc = NULL;
+    mcp_json_error jerr = {MCP_OK, 0, ""};
+    mcp_status st = mcp_json_write(message, srv->alloc, &text, &len);
+    if (st == MCP_OK) {
+        mcp_json_limits limits = srv->limits;
+        limits.max_input_bytes = SIZE_MAX / 2; /* written again it may be a little longer */
+        st = mcp_json_parse(text, len, &limits, srv->alloc, &doc, &jerr);
+        mcp_free(srv->alloc, text);
+    }
+    if (st != MCP_OK) {
+        parse_error(&ex, st, &jerr);
+        ex_done(&ex);
+    } else {
+        (void)handle_message(&ex, &doc, in);
+    }
+    mcp__catalog_release(srv->alloc, ex.cat);
+    mcp_json_builder_free(ex.b);
+    mcp_json_doc_free(doc);
+}
+
+/* Dispatches a batch, an array. Returns MCP_PENDING if one of its exchanges stays open. */
+static mcp_status handle_batch(exchange *ex, const mcp_json *messages, const mcp_inbound *in)
+{
+    size_t n = mcp_json_size(messages);
+    if (!session_header_ok(in)) {
+        session_header_error(ex);
+        ex_done(ex);
+        return MCP_OK;
+    }
+    if (n == 0 || n > MCP__BATCH_MAX) {
+        ex_error(ex, MCP_RPC_INVALID_REQUEST,
+                 n == 0 ? MCP_STR("Invalid Request: the batch is empty")
+                        : MCP_STR("Invalid Request: too many messages in the batch"),
+                 NULL);
+        ex_done(ex);
+        return MCP_OK;
+    }
+    const mcp_allocator *alloc = ex->srv->alloc;
+    batch *b = mcp__calloc(alloc, 1, sizeof *b);
+    if (b == NULL) {
+        ex_error(ex, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
+        ex_done(ex);
+        return MCP_OK;
+    }
+    b->alloc = alloc;
+    b->sink = *ex->sink;
+    mcp__atomic_store(&b->open, (long)n + 1);
+    mcp_json_iter it;
+    const mcp_json *m;
+    if (mcp_json_arr_iter_init(messages, &it)) {
+        while ((m = mcp_json_arr_iter_next(&it)) != NULL) {
+            batch_message(ex->srv, b, m, in);
+        }
+    }
+    return batch_leave(b) ? MCP_OK : MCP_PENDING;
+}
+
+/* Only revision 2025-03-26 has batches, and `initialize` must not be in one. */
+static bool takes_batches(const mcp_session *s)
+{
+    return mcp_session_is_active(s) &&
+           mcp_str_eq(mcp_session_protocol_version(s), MCP_STR(MCP_PROTOCOL_2025_03_26));
+}
+
 mcp_status mcp_server_dispatch(mcp_server *srv, const mcp_inbound *in, const mcp_sink *sink)
 {
     if (srv == NULL || mcp__atomic_load(&srv->started) == 0 || !MCP__OPTS_VALID(in, mcp_inbound) ||
@@ -1645,47 +1889,14 @@ mcp_status mcp_server_dispatch(mcp_server *srv, const mcp_inbound *in, const mcp
     mcp_status st =
         mcp_json_parse(in->message.ptr, in->message.len, &srv->limits, srv->alloc, &doc, &jerr);
     mcp_status result = MCP_OK;
-    if (st == MCP_ERR_NO_MEMORY) {
-        ex_error(&ex, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
+    if (st != MCP_OK) {
+        parse_error(&ex, st, &jerr);
         ex_done(&ex);
-    } else if (st == MCP_ERR_LIMIT_EXCEEDED) {
-        ex_error2(&ex, MCP_RPC_INVALID_REQUEST, MCP_STR("Invalid Request: "),
-                  mcp_str_from_cstr(jerr.message));
-        ex_done(&ex);
-    } else if (st != MCP_OK) {
-        ex_error2(&ex, MCP_RPC_PARSE_ERROR, MCP_STR("Parse error: "),
-                  mcp_str_from_cstr(jerr.message));
-        ex_done(&ex);
+    } else if (mcp_json_type_of(mcp_json_doc_root(doc)) == MCP_JSON_ARRAY &&
+               takes_batches(in->session)) {
+        result = handle_batch(&ex, mcp_json_doc_root(doc), in);
     } else {
-        mcp__rpc_msg msg;
-        mcp__rpc_classify(mcp_json_doc_root(doc), &msg);
-        ex.id = msg.id;
-        switch (msg.kind) {
-        case MCP__RPC_INVALID:
-            /* A malformed response is dropped: replying could fail a request of the peer's
-               with the same id. */
-            if (!msg.response) {
-                ex_error2(&ex, MCP_RPC_INVALID_REQUEST, MCP_STR("Invalid Request: "),
-                          mcp_str_from_cstr(msg.reason));
-            }
-            ex_done(&ex);
-            break;
-        case MCP__RPC_NOTIFICATION:
-            handle_notification(&msg, in);
-            ex_done(&ex);
-            break;
-        case MCP__RPC_RESULT:
-        case MCP__RPC_ERROR:
-            /* Only legacy sessions send server-to-client requests. */
-            if (in->session != NULL && msg.id != NULL) {
-                mcp__session_deliver(in->session, msg.id, msg.result, msg.error);
-            }
-            ex_done(&ex);
-            break;
-        case MCP__RPC_REQUEST:
-            result = handle_request(&ex, &doc, &msg, in);
-            break;
-        }
+        result = handle_message(&ex, &doc, in);
     }
     mcp__catalog_release(srv->alloc, ex.cat);
     mcp_json_builder_free(ex.b);

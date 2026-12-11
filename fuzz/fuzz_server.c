@@ -5,7 +5,7 @@
  *   - mcp_server_dispatch returns MCP_OK and calls done() exactly once,
  *   - at most one message is final, and it is the last one,
  *   - every emitted message is valid JSON without a raw newline and is a
- *     JSON-RPC response or notification.
+ *     JSON-RPC response or notification, or an array of responses.
  * The literal "@STATE@" in the input is replaced with a requestState sealed
  * by the server, so the fuzzer reaches the state-opening paths with genuine
  * ciphertexts (and mutated surroundings).
@@ -108,6 +108,12 @@ typedef struct capture {
     char *last;
 } capture;
 
+static bool is_response(const mcp_json *v)
+{
+    return mcp_json_obj_get(v, MCP_STR("result")) != NULL ||
+           mcp_json_obj_get(v, MCP_STR("error")) != NULL;
+}
+
 static mcp_status cap_send(void *ctx, mcp_str message, unsigned flags)
 {
     capture *c = ctx;
@@ -117,12 +123,19 @@ static mcp_status cap_send(void *ctx, mcp_str message, unsigned flags)
     mcp_json_doc *doc = NULL;
     CHECK(mcp_json_parse(message.ptr, message.len, NULL, NULL, &doc, NULL) == MCP_OK);
     const mcp_json *root = mcp_json_doc_root(doc);
-    CHECK(mcp_json_type_of(root) == MCP_JSON_OBJECT);
-    bool is_response = mcp_json_obj_get(root, MCP_STR("result")) != NULL ||
-                       mcp_json_obj_get(root, MCP_STR("error")) != NULL;
-    CHECK(is_response || mcp_json_obj_get(root, MCP_STR("method")) != NULL);
-    CHECK(!c->notify_only || mcp_json_obj_get(root, MCP_STR("id")) == NULL);
-    CHECK(is_response == ((flags & MCP_SINK_FINAL) != 0));
+    if (mcp_json_type_of(root) == MCP_JSON_ARRAY) {
+        /* The answer to a batch: final, and responses only. */
+        CHECK(flags == MCP_SINK_FINAL);
+        CHECK(mcp_json_size(root) != 0);
+        for (size_t i = 0; i < mcp_json_size(root); i++) {
+            CHECK(is_response(mcp_json_arr_get(root, i)));
+        }
+    } else {
+        CHECK(mcp_json_type_of(root) == MCP_JSON_OBJECT);
+        CHECK(is_response(root) || mcp_json_obj_get(root, MCP_STR("method")) != NULL);
+        CHECK(!c->notify_only || mcp_json_obj_get(root, MCP_STR("id")) == NULL);
+        CHECK(is_response(root) == ((flags & MCP_SINK_FINAL) != 0));
+    }
     mcp_json_doc_free(doc);
     c->sent++;
     c->finals += (flags & MCP_SINK_FINAL) != 0;

@@ -52,7 +52,8 @@ against it. The main points:
   - A malformed or repeated `Authorization` header gets `400 invalid_request`.
   - A token whose audiences don't include the resource, or whose expiry (when `verify` reports one; 0 means none) has passed, is rejected
     whatever `verify` says.
-  - A `403` lists every scope the operation needs.
+  - A `403` lists every scope the operation needs. A JSON-RPC batch (2025-03-26 sessions
+    only) needs the scopes of everything in it.
   - A `requestState` or legacy session that belongs to one principal is refused for any other.
 - **OAuth client**
   - The PRM `resource` must have the MCP server's origin and a path prefix of its URL. It is sent
