@@ -29,6 +29,9 @@ mcp_target_warnings(subscriptions)
 
 add_executable(http_server http_server/main.c)
 target_link_libraries(http_server PRIVATE mcp::mcp)
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+  target_compile_options(http_server PRIVATE /experimental:c11atomics) # <stdatomic.h>
+endif()
 mcp_target_warnings(http_server)
 
 add_executable(http_client http_client/main.c) # reports MCP_ERR_UNSUPPORTED without libcurl

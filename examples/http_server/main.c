@@ -18,6 +18,8 @@
  * production server checks a JWT's signature, issuer and claims, or asks the
  * authorization server (token introspection), in its verify callback.
  *
+ * The metadata names this server's URI, so --token needs a fixed port.
+ *
  * Try it with examples/http_client, or any MCP client, at
  * http://127.0.0.1:8080/mcp. Behind a reverse proxy, see docs/DEPLOYMENT.md.
  */
@@ -26,6 +28,7 @@
 #endif
 
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,7 +39,7 @@
 /* ---- Tools and resources -------------------------------------------------- */
 
 static mcp_server *g_srv;
-static volatile sig_atomic_t g_hits;
+static atomic_int g_hits; /* the handlers run on several worker threads */
 
 static mcp_status tool_time(mcp_call *call, void *user)
 {
@@ -50,7 +53,7 @@ static mcp_status tool_time(mcp_call *call, void *user)
     gmtime_r(&now, &tmv);
 #endif
     size_t n = strftime(text, sizeof text, "%Y-%m-%dT%H:%M:%SZ", &tmv);
-    g_hits++;
+    atomic_fetch_add(&g_hits, 1);
     /* Tell subscribers that hits://count changed; any thread may do this. */
     mcp_status st = mcp_server_notify_resource_updated(g_srv, MCP_STR("hits://count"));
     return st != MCP_OK ? st : mcp_call_add_text(call, (mcp_str){text, n});
@@ -60,7 +63,7 @@ static mcp_status tool_time(mcp_call *call, void *user)
 static mcp_status tool_reset(mcp_call *call, void *user)
 {
     (void)user;
-    g_hits = 0;
+    atomic_store(&g_hits, 0);
     mcp_status st = mcp_server_notify_resource_updated(g_srv, MCP_STR("hits://count"));
     return st != MCP_OK ? st : mcp_call_add_text(call, MCP_STR("counter reset"));
 }
@@ -69,7 +72,7 @@ static mcp_status read_hits(mcp_call *call, void *user)
 {
     (void)user;
     char text[32];
-    int n = snprintf(text, sizeof text, "%d", (int)g_hits);
+    int n = snprintf(text, sizeof text, "%d", atomic_load(&g_hits));
     return mcp_call_add_resource_text(call, mcp_call_name(call), MCP_STR("text/plain"),
                                       (mcp_str){text, n > 0 ? (size_t)n : 0});
 }
@@ -181,8 +184,11 @@ int main(int argc, char **argv)
             issuer = argv[i + 1];
         }
     }
-    if (port > 65535 || (g_token != NULL && issuer == NULL)) {
-        fprintf(stderr, "usage: %s [--port N] [--token T --issuer URL]\n", argv[0]);
+    /* The resource URI below is set before the port is bound, so --port 0 would make it wrong. */
+    if (port > 65535 || (g_token != NULL && (issuer == NULL || port == 0))) {
+        fprintf(stderr,
+                "usage: %s [--port N] [--token T --issuer URL] (--token: not with port 0)\n",
+                argv[0]);
         return 2;
     }
 
@@ -241,6 +247,9 @@ int main(int argc, char **argv)
                g_token != NULL ? " (bearer token required)" : "");
         fflush(stdout);
         st = mcp_http_server_run(g_http); /* returns after a signal, once drained */
+        /* A second Ctrl-C must not reach the server once it is freed. */
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
     }
     mcp_http_server_destroy(g_http);
     mcp_server_destroy(g_srv);

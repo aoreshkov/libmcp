@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [fuzz_json, fuzz_text, fuzz_server, fuzz_uritemplate, fuzz_http, fuzz_sse, fuzz_client,
-                 fuzz_oauth]
+                 fuzz_oauth, fuzz_stdio]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

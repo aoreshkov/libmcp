@@ -4,17 +4,17 @@
 # downstream project would use it:
 #   - pkg-config (when present) resolves libdir and includedir to the
 #     directories that were installed;
-# LIBDIR and INCLUDEDIR are the relative CMAKE_INSTALL_* dirs of the build.
 #   - a static install does not name a host-specific library path in its
 #     exported targets;
 #   - a project using find_package(mcp) configures, builds and runs.
+# LIBDIR, INCLUDEDIR and BINDIR are the relative CMAKE_INSTALL_* dirs of the build.
 #
 #   cmake -DBUILD_DIR=... -DWORK_DIR=... -DCONFIG=... -DLIBDIR=... -DINCLUDEDIR=...
-#         -DSHARED=ON|OFF -DGENERATOR=... -DC_COMPILER=... -DCONSUMER_DIR=...
+#         -DBINDIR=... -DSHARED=ON|OFF -DGENERATOR=... -DC_COMPILER=... -DCONSUMER_DIR=...
 #         -P check_install.cmake
 cmake_minimum_required(VERSION 3.25)
 
-foreach(var BUILD_DIR WORK_DIR LIBDIR INCLUDEDIR SHARED GENERATOR C_COMPILER CONSUMER_DIR)
+foreach(var BUILD_DIR WORK_DIR LIBDIR INCLUDEDIR BINDIR SHARED GENERATOR C_COMPILER CONSUMER_DIR)
   if(NOT DEFINED ${var})
     message(FATAL_ERROR "check_install: ${var} is not set")
   endif()
@@ -102,6 +102,11 @@ run("${CMAKE_COMMAND}" --build "${cbuild}" ${config_args})
 find_program(exe mcp_consumer PATHS "${cbuild}" "${cbuild}/${CONFIG}" NO_DEFAULT_PATH)
 if(NOT exe)
   message(FATAL_ERROR "check_install: the consumer was not built")
+endif()
+if(WIN32)
+  # Windows looks for a shared libmcp on the PATH: there is no rpath.
+  cmake_path(NATIVE_PATH prefix NORMALIZE prefix_native)
+  set(ENV{PATH} "${prefix_native}\\${BINDIR};$ENV{PATH}")
 endif()
 run("${exe}")
 message(STATUS "check_install: ok (${prefix})")

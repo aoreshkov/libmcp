@@ -48,6 +48,13 @@ int main(int argc, char **argv)
             return 1;
         }
         fclose(f);
+        /* No spare bytes after the input, so that ASan sees reads past its end. */
+        uint8_t *exact = realloc(buf, len != 0 ? len : 1);
+        if (exact == NULL) {
+            free(buf);
+            return 1;
+        }
+        buf = exact;
         (void)LLVMFuzzerTestOneInput(buf, len);
         free(buf);
         ran++;

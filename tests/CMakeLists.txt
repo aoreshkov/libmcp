@@ -63,6 +63,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
   target_compile_options(mcp_unit_tests PRIVATE /experimental:c11atomics) # <stdatomic.h>
 endif()
 add_test(NAME unit COMMAND mcp_unit_tests)
+set_tests_properties(unit PROPERTIES TIMEOUT 600) # a hang fails sooner than CTest's 25 minutes
 
 # A stdio server the stdio client tests launch.
 add_executable(mcp_stdio_peer stdio_peer.c)
@@ -182,22 +183,26 @@ if(TARGET hello_stdio_server)
 endif()
 
 # ---- Examples as smoke tests: the self-contained ones run to the end ---------------
-# A pass regex makes CTest ignore the exit code, so each matches a line printed only on success.
+# mcp_example_test(NAME REGEX COMMAND...): the example must exit with 0 and print a line
+# matching REGEX. (CTest's PASS_REGULAR_EXPRESSION would make it ignore the exit code.)
+function(mcp_example_test name regex)
+  add_test(NAME ${name}
+    COMMAND "${CMAKE_COMMAND}" "-DEXPECT=${regex}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/support/run_example.cmake" -- ${ARGN})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 90)
+endfunction()
+
 if(TARGET stdio_client AND TARGET hello_stdio_server)
-  add_test(NAME example_stdio_client
-    COMMAND stdio_client "$<TARGET_FILE:hello_stdio_server>")
-  set_tests_properties(example_stdio_client PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"values\":\\[\"Ada\",\"Alan\"\\]" TIMEOUT 60)
+  # "values":["Ada","Alan"], without the quotes and brackets a command line may mangle
+  mcp_example_test(example_stdio_client "values.:..Ada.,.Alan.."
+    "$<TARGET_FILE:stdio_client>" "$<TARGET_FILE:hello_stdio_server>")
 endif()
 if(TARGET tasks)
-  add_test(NAME example_tasks COMMAND tasks)
-  set_tests_properties(example_tasks PROPERTIES
-    PASS_REGULAR_EXPRESSION "result: render complete: 3 parts[\r\n]" TIMEOUT 60)
+  mcp_example_test(example_tasks "result: render complete: 3 parts[^ ]" "$<TARGET_FILE:tasks>")
 endif()
 if(TARGET subscriptions)
-  add_test(NAME example_subscriptions COMMAND subscriptions)
-  set_tests_properties(example_subscriptions PROPERTIES
-    PASS_REGULAR_EXPRESSION "done: 1 update\\(s\\), 1 list change\\(s\\)" TIMEOUT 60)
+  mcp_example_test(example_subscriptions "done: 1 update.s., 1 list change.s."
+    "$<TARGET_FILE:subscriptions>")
 endif()
 
 # ---- Install tree: pkg-config, exported targets, a find_package consumer ----------
@@ -205,7 +210,8 @@ endif()
 # cross builds (the consumer could not run) and absolute install dirs (the test
 # would write outside its scratch prefix).
 if(MCP_INSTALL AND NOT _mcp_sanitizing AND NOT MCP_ENABLE_COVERAGE AND NOT CMAKE_CROSSCOMPILING
-   AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+   AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}"
+   AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}")
   add_test(NAME install_consumer
     COMMAND "${CMAKE_COMMAND}"
       "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
@@ -213,6 +219,7 @@ if(MCP_INSTALL AND NOT _mcp_sanitizing AND NOT MCP_ENABLE_COVERAGE AND NOT CMAKE
       "-DCONFIG=$<CONFIG>"
       "-DLIBDIR=${CMAKE_INSTALL_LIBDIR}"
       "-DINCLUDEDIR=${CMAKE_INSTALL_INCLUDEDIR}"
+      "-DBINDIR=${CMAKE_INSTALL_BINDIR}"
       "-DSHARED=${BUILD_SHARED_LIBS}"
       "-DGENERATOR=${CMAKE_GENERATOR}"
       "-DC_COMPILER=${CMAKE_C_COMPILER}"

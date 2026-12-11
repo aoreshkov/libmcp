@@ -40,6 +40,52 @@ static void sleep_ms(unsigned ms)
 
 /* ---- Server --------------------------------------------------------------- */
 
+/*
+ * The workers that may still use the server. A task's result reaches the
+ * client before mcp_call_complete() returns on the worker, so main() waits for
+ * this to drop to zero before it destroys the server.
+ */
+#if defined(_WIN32)
+static SRWLOCK g_workers_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_workers_done = CONDITION_VARIABLE_INIT;
+#else
+static pthread_mutex_t g_workers_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_workers_done = PTHREAD_COND_INITIALIZER;
+#endif
+static int g_workers; /* guarded by g_workers_lock */
+
+static void workers_add(int n)
+{
+#if defined(_WIN32)
+    AcquireSRWLockExclusive(&g_workers_lock);
+    g_workers += n;
+    WakeAllConditionVariable(&g_workers_done);
+    ReleaseSRWLockExclusive(&g_workers_lock);
+#else
+    pthread_mutex_lock(&g_workers_lock);
+    g_workers += n;
+    pthread_cond_broadcast(&g_workers_done);
+    pthread_mutex_unlock(&g_workers_lock);
+#endif
+}
+
+static void wait_for_workers(void)
+{
+#if defined(_WIN32)
+    AcquireSRWLockExclusive(&g_workers_lock);
+    while (g_workers != 0) {
+        SleepConditionVariableSRW(&g_workers_done, &g_workers_lock, INFINITE, 0);
+    }
+    ReleaseSRWLockExclusive(&g_workers_lock);
+#else
+    pthread_mutex_lock(&g_workers_lock);
+    while (g_workers != 0) {
+        pthread_cond_wait(&g_workers_done, &g_workers_lock);
+    }
+    pthread_mutex_unlock(&g_workers_lock);
+#endif
+}
+
 /* The work behind one task: runs on its own thread and completes the call. */
 #if defined(_WIN32)
 static unsigned __stdcall render_job(void *arg)
@@ -62,25 +108,30 @@ static void *render_job(void *arg)
         st = mcp_call_add_text(call, MCP_STR("render complete: 3 parts"));
     }
     mcp_call_complete(call, st); /* settles the task: completed, or failed on an error */
+    workers_add(-1);             /* last: the server may be gone from here on */
     return 0;
 }
 
 static bool start_thread(mcp_call *call)
 {
+    workers_add(1);
 #if defined(_WIN32)
     uintptr_t h = _beginthreadex(NULL, 0, render_job, call, 0, NULL);
-    if (h != 0) {
+    bool started = h != 0;
+    if (started) {
         CloseHandle((HANDLE)h);
     }
-    return h != 0;
 #else
     pthread_t th;
-    if (pthread_create(&th, NULL, render_job, call) != 0) {
-        return false;
+    bool started = pthread_create(&th, NULL, render_job, call) == 0;
+    if (started) {
+        (void)pthread_detach(th);
     }
-    (void)pthread_detach(th);
-    return true;
 #endif
+    if (!started) {
+        workers_add(-1);
+    }
+    return started;
 }
 
 /*
@@ -199,7 +250,8 @@ int main(void)
     }
     mcp_client_request_free(rq);
     mcp_client_destroy(c);
-    mcp_server_cancel_tasks(srv); /* none is left running here; a real server waits for them */
+    mcp_server_cancel_tasks(srv); /* a worker still rendering stops early */
+    wait_for_workers();           /* every call must be complete before the server goes */
     mcp_server_destroy(srv);
     if (st != MCP_OK) {
         fprintf(stderr, "tasks: %s\n", mcp_status_str(st));

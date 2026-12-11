@@ -151,18 +151,28 @@ static void check_ended(const capture *c)
     CHECK(c->sent == 0 || c->finals == 0 || c->final_last);
 }
 
-/* Dispatches one message; returns the status (MCP_OK or MCP_PENDING). */
+/*
+ * Dispatches one message; returns the status (MCP_OK or MCP_PENDING). The server
+ * gets a copy that is just the message and is freed on return, so that ASan sees
+ * reads past its end and reads after the dispatch.
+ */
 static mcp_status dispatch_on(mcp_server *srv, mcp_session *s, mcp_conn *conn, const char *msg,
                               size_t len, capture *c)
 {
     memset(c, 0, sizeof *c);
+    char *copy = malloc(len != 0 ? len : 1);
+    CHECK(copy != NULL);
+    if (len != 0) {
+        memcpy(copy, msg, len);
+    }
     mcp_inbound in = MCP_INBOUND_INIT;
-    in.message = (mcp_str){msg, len};
+    in.message = (mcp_str){copy, len};
     in.principal = MCP_STR("fuzzer");
     in.session = s;
     in.conn = conn;
     mcp_sink sink = {cap_send, cap_done, c};
     mcp_status st = mcp_server_dispatch(srv, &in, &sink);
+    free(copy);
     CHECK(st == MCP_OK || st == MCP_PENDING);
     CHECK(c->done == (st == MCP_OK ? 1u : 0u));
     return st;
