@@ -379,7 +379,7 @@ static mcp_status to_wide(const mcp_allocator *a, const char *s, size_t n, wchar
             return MCP_ERR_INVALID_ARGUMENT;
         }
     }
-    wchar_t *w = mcp__malloc(a, ((size_t)len + 1) * sizeof *w);
+    wchar_t *w = mcp__malloc_n(a, (size_t)len + 1, sizeof *w);
     if (w == NULL) {
         return MCP_ERR_NO_MEMORY;
     }
@@ -525,7 +525,12 @@ static mcp_status try_path(const mcp_allocator *a, const wchar_t *dir, size_t dl
 {
     size_t nlen = wcslen(name);
     size_t elen = wcslen(ext);
-    wchar_t *p = mcp__malloc(a, (dlen + 1 + nlen + elen + 1) * sizeof *p);
+    size_t units;
+    if (mcp__add_overflow(dlen, nlen, &units) || mcp__add_overflow(units, elen, &units) ||
+        mcp__add_overflow(units, 2, &units)) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    wchar_t *p = mcp__malloc_n(a, units, sizeof *p);
     if (p == NULL) {
         return MCP_ERR_NO_MEMORY;
     }
@@ -1233,7 +1238,11 @@ static mcp_status t_send(void *ctx, const mcp_client_message *msg)
         return MCP_ERR_LIMIT_EXCEEDED;
     }
     /* All or nothing: a body without its newline would run into the next message. */
-    MCP__TRY(mcp__buf_reserve(&t->out, msg->body.len + 1));
+    size_t need;
+    if (mcp__add_overflow(msg->body.len, 1, &need)) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    MCP__TRY(mcp__buf_reserve(&t->out, need));
     MCP__TRY(mcp__buf_append(&t->out, msg->body.ptr, msg->body.len));
     MCP__TRY(mcp__buf_append_byte(&t->out, '\n'));
     return flush_out(t);

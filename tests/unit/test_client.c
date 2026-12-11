@@ -140,10 +140,26 @@ static size_t g_held_count;
 static bool g_cancel_in_callback; /* cancels the request, then answers */
 static mcp_status g_late_status;
 
+/* Destroying the client from a callback. */
+static script *g_destroy; /* set: on_elicit destroys this script's client */
+static int g_destroys;
+static bool g_destroyed_early; /* the transport was destroyed inside the callback */
+
+static void destroy_now(void)
+{
+    g_destroys++;
+    mcp_client_destroy(g_destroy->client);
+    g_destroyed_early |= g_destroy->destroyed;
+}
+
 static mcp_status on_elicit(mcp_client_input *in, void *user)
 {
     (void)user;
     g_inputs++;
+    if (g_destroy != NULL) {
+        destroy_now();
+        return g_input_status;
+    }
     mcp_str k = mcp_client_input_key(in);
     snprintf(g_last_input, sizeof g_last_input, "%.*s", (int)k.len, k.ptr);
     if (g_cancel_in_callback) {
@@ -2473,5 +2489,533 @@ UTEST(client, deprecation_hook_reports_each_feature_once)
     EXPECT_EQ(1u, d.count[MCP_DEPRECATION_LOGGING]);
     EXPECT_EQ(3u, d.total);
     mcp_client_destroy(c);
+    script_free(&s);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Destroying the client from a callback                                     */
+/* ------------------------------------------------------------------------- */
+
+static void done_destroys(mcp_client_request *rq, void *user)
+{
+    (void)rq;
+    (void)user;
+    destroy_now();
+}
+
+static void note_destroys(mcp_client *c, mcp_client_request *rq, mcp_str method,
+                          const mcp_json *params, void *user)
+{
+    (void)c;
+    (void)rq;
+    (void)method;
+    (void)params;
+    (void)user;
+    destroy_now();
+}
+
+static void progress_destroys(mcp_client_request *rq, double progress, double total,
+                              mcp_str message, void *user)
+{
+    (void)rq;
+    (void)progress;
+    (void)total;
+    (void)message;
+    (void)user;
+    destroy_now();
+}
+
+enum destroy_how {
+    DESTROY_DONE,
+    DESTROY_CACHED,
+    DESTROY_CANCEL,
+    DESTROY_CLOSED,
+    DESTROY_TIMEOUT,
+    DESTROY_WAIT,
+    DESTROY_NOTIFICATION,
+    DESTROY_PROGRESS,
+    DESTROY_INPUT,
+    DESTROY_INPUT_HELD,
+    DESTROY_INPUT_FAIL,
+    DESTROY_PROBE,
+    DESTROY_SERVER_REQUEST,
+    DESTROY_HOW_COUNT
+};
+
+/*
+ * A callback destroys the client: the call it runs in returns normally, no
+ * other callback runs, and nothing is used after it was freed or leaks.
+ */
+static void destroy_in_callback(int *utest_result, enum destroy_how how)
+{
+    test_alloc ta;
+    test_alloc_init(&ta, -1);
+    g_alloc = &ta.base;
+    script s;
+    mcp_client *c = how == DESTROY_PROBE            ? make_era_client(&s, 0, dual, 2)
+                    : how == DESTROY_SERVER_REQUEST ? make_era_client(&s, 0, legacy_only, 1)
+                                                    : make_client(&s, 0, true);
+    g_alloc = NULL;
+    ASSERT_TRUE(c != NULL);
+    g_destroys = 0;
+    g_destroyed_early = false;
+    mcp_client_request *rq = NULL;
+    if (how == DESTROY_CACHED) {
+        ASSERT_EQ(MCP_OK, mcp_client_list_prompts(c, MCP_STR(""), NULL, &rq));
+        ASSERT_EQ(MCP_OK, reply(&s, 0, "\"result\":{\"ttlMs\":1000,\"prompts\":[]}"));
+        mcp_client_request_free(rq);
+    }
+    if (how == DESTROY_INPUT_FAIL) {
+        g_input_status = MCP_PENDING;
+    }
+    /* Two requests whose every callback destroys the client: only one may run. */
+    g_destroy = &s;
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.on_done = done_destroys;
+    o.on_progress = progress_destroys;
+    o.on_notification = note_destroys;
+    o.timeout_ms = 50;
+    mcp_client_request *other = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("a"), MCP_STR(""), &o, &rq));
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("b"), MCP_STR(""), &o, &other));
+    size_t at = how == DESTROY_CACHED ? 1 : 0;
+    const char *note = NULL;
+    switch (how) {
+    case DESTROY_DONE:
+        EXPECT_EQ(MCP_OK, reply(&s, at, "\"result\":{\"content\":[]}"));
+        break;
+    case DESTROY_CACHED:
+        EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_list_prompts(c, MCP_STR(""), &o, &rq));
+        EXPECT_TRUE(rq == NULL);
+        break;
+    case DESTROY_CANCEL:
+        mcp_client_request_cancel(rq);
+        break;
+    case DESTROY_CLOSED:
+        mcp_client_transport_closed(c, MCP_ERR_IO);
+        break;
+    case DESTROY_TIMEOUT:
+        g_now += 50;
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 0));
+        break;
+    case DESTROY_WAIT:
+        g_now += 50;
+        /* The status of the one waited for: timed out, or ended by the other's callback. */
+        EXPECT_NE(MCP_OK, mcp_client_wait(rq));
+        break;
+    case DESTROY_NOTIFICATION:
+        /* On an exchange of its own, so that it belongs to the request. */
+        EXPECT_EQ(MCP_OK, mcp_client_deliver(c, s.msgs[at].exchange,
+                                             MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":"
+                                                     "\"notifications/message\"}")));
+        break;
+    case DESTROY_PROGRESS:
+        note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{"
+               "\"progressToken\":1,\"progress\":1}}";
+        EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0, mcp_str_from_cstr(note)));
+        break;
+    case DESTROY_INPUT_HELD:
+        g_input_status = MCP_PENDING; /* the handle is never answered */
+        EXPECT_EQ(MCP_OK, reply(&s, at, two_inputs));
+        break;
+    case DESTROY_INPUT:
+        EXPECT_EQ(MCP_OK, reply(&s, at, two_inputs));
+        break;
+    case DESTROY_INPUT_FAIL:
+        g_destroy = NULL;
+        EXPECT_EQ(MCP_OK, reply(&s, at, two_inputs));
+        g_destroy = &s;
+        ASSERT_TRUE(g_held != NULL);
+        mcp_client_input_fail(g_held, MCP_ERR_IO); /* on_done destroys the client */
+        break;
+    case DESTROY_PROBE:
+        /* Both wait for the probe; its failure ends them. */
+        mcp_client_exchange_end(c, s.msgs[0].exchange, MCP_ERR_NO_MEMORY, 0);
+        break;
+    case DESTROY_SERVER_REQUEST:
+        ASSERT_EQ(MCP_OK, reply(&s, 0, init_ok));
+        EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0,
+                                             MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":"
+                                                     "\"elicitation/create\",\"params\":{}}")));
+        break;
+    case DESTROY_HOW_COUNT:
+        break;
+    }
+    g_destroy = NULL;
+    EXPECT_EQ(1, g_destroys);
+    EXPECT_FALSE(g_destroyed_early);
+    EXPECT_TRUE(s.destroyed);
+    for (size_t i = 0; i < s.count; i++) {
+        EXPECT_FALSE(has(s.msgs[i].body, "\"id\":6")); /* no answer from a destroyed client */
+    }
+    script_free(&s);
+    EXPECT_EQ(0, ta.live);
+}
+
+UTEST(client, destroy_from_a_callback)
+{
+    for (int how = 0; how < DESTROY_HOW_COUNT; how++) {
+        destroy_in_callback(utest_result, (enum destroy_how)how);
+    }
+}
+
+static void done_destroys_client(mcp_client_request *rq, void *user)
+{
+    (void)rq;
+    mcp_client **c = user;
+    mcp_client_destroy(*c);
+    *c = NULL;
+}
+
+/* The same from inside a transport's poll, which goes on after the callback. */
+UTEST(client_e2e, destroy_while_waiting)
+{
+    for (int http = 0; http < 2; http++) {
+        mcp_server *srv = e2e_server();
+        ASSERT_TRUE(srv != NULL);
+        mcp_client *c = e2e_client(srv, http != 0, NULL);
+        ASSERT_TRUE(c != NULL);
+        mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+        o.on_done = done_destroys_client;
+        o.user = &c;
+        mcp_client_request *rq = NULL;
+        ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), &o, &rq));
+        EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+        EXPECT_TRUE(c == NULL);
+        mcp_server_destroy(srv);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* What the server may and may not make the client do                        */
+/* ------------------------------------------------------------------------- */
+
+UTEST(client_era, a_freed_discover_runs_no_callbacks)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, 0, dual, 2);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.on_progress = on_progress;
+    o.on_notification = on_note;
+    mcp_client_request *d = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, &o, &d));
+    mcp_client_request_free(d); /* the engine still finishes the probe */
+    g_progress[0] = 0;
+    g_note[0] = '\0';
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":"
+                                                 "\"notifications/progress\",\"params\":{"
+                                                 "\"progressToken\":1,\"progress\":7}}")));
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(c, s.msgs[0].exchange,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":"
+                                                 "\"notifications/message\",\"params\":{}}")));
+    EXPECT_EQ(0.0, g_progress[0]);
+    EXPECT_STREQ("", g_note);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, server_cancels_a_subscription)
+{
+    for (int http = 0; http < 2; http++) {
+        script s;
+        mcp_client *c = make_client(&s, http != 0 ? MCP_CLIENT_TRANSPORT_HTTP : 0, false);
+        ASSERT_TRUE(c != NULL);
+        mcp_listen_filter f = MCP_LISTEN_FILTER_INIT;
+        f.tools_list_changed = true;
+        mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+        o.on_notification = on_note;
+        mcp_client_request *l = NULL;
+        mcp_client_request *t = NULL;
+        ASSERT_EQ(MCP_OK, mcp_client_listen(c, &f, &o, &l));
+        ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &t));
+        uint64_t ex[2] = {http != 0 ? s.msgs[0].exchange : 0, http != 0 ? s.msgs[1].exchange : 0};
+        char note[160];
+        /* A server may cancel nothing but a subscription, and only one there is. */
+        const long ignored[] = {id_of(&s.msgs[1]), 999};
+        for (size_t i = 0; i < 2; i++) {
+            snprintf(note, sizeof note,
+                     "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{"
+                     "\"requestId\":%ld}}",
+                     ignored[i]);
+            EXPECT_EQ(MCP_OK, mcp_client_deliver(c, ex[1], mcp_str_from_cstr(note)));
+        }
+        EXPECT_FALSE(mcp_client_request_done(l));
+        EXPECT_FALSE(mcp_client_request_done(t));
+        g_note[0] = '\0';
+        snprintf(note, sizeof note,
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{"
+                 "\"requestId\":%ld}}",
+                 id_of(&s.msgs[0]));
+        EXPECT_EQ(MCP_OK, mcp_client_deliver(c, ex[0], mcp_str_from_cstr(note)));
+        ASSERT_TRUE(mcp_client_request_done(l));
+        EXPECT_EQ(MCP_ERR_CANCELLED, mcp_client_request_status(l));
+        EXPECT_FALSE(mcp_client_request_done(t));
+        /* The stream is closed over HTTP; the server's own cancellation is not answered. */
+        EXPECT_EQ(2u, s.count);
+        EXPECT_EQ(http != 0 ? 1u : 0u, s.cancel_count);
+        mcp_client_request_free(l);
+        mcp_client_request_free(t);
+        mcp_client_destroy(c);
+        script_free(&s);
+    }
+}
+
+/* In the legacy era a server only cancels its own requests, whose ids may equal the client's. */
+UTEST(client_era, legacy_cancellation_is_not_for_the_clients_requests)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, 0, legacy_only, 1);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *l = NULL;
+    ASSERT_EQ(MCP_OK,
+              mcp_client_request_start(c, MCP_STR("subscriptions/listen"), MCP_STR(""), NULL, &l));
+    ASSERT_EQ(MCP_OK, reply(&s, 0, init_ok));
+    char note[160];
+    snprintf(note, sizeof note,
+             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{"
+             "\"requestId\":%ld}}",
+             id_of(&s.msgs[s.count - 1]));
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0, mcp_str_from_cstr(note)));
+    EXPECT_FALSE(mcp_client_request_done(l));
+    mcp_client_request_free(l);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, legacy_malformed_answer_may_be_retried)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, 0, legacy_only, 1);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *t = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("x"), MCP_STR(""), NULL, &t));
+    ASSERT_EQ(MCP_OK, reply(&s, 0, init_ok));
+    size_t sent_before = s.count;
+    g_input_status = MCP_PENDING;
+    ASSERT_EQ(MCP_OK, mcp_client_deliver(c, 0,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":"
+                                                 "\"elicitation/create\",\"params\":{}}")));
+    ASSERT_TRUE(g_held != NULL);
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_input_respond(g_held, MCP_STR("{bad")));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_input_respond(g_held, MCP_STR("[1]")));
+    EXPECT_EQ(sent_before, s.count);
+    EXPECT_EQ(MCP_OK, mcp_client_input_respond(g_held, MCP_STR("{\"action\":\"decline\"}")));
+    ASSERT_EQ(sent_before + 1, s.count);
+    EXPECT_STREQ("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"action\":\"decline\"}}",
+                 s.msgs[sent_before].body);
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client_era, legacy_input_required_is_refused)
+{
+    script s;
+    mcp_client *c = make_era_client(&s, 0, legacy_only, 1);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *t = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("x"), MCP_STR(""), NULL, &t));
+    ASSERT_EQ(MCP_OK, reply(&s, 0, init_ok));
+    size_t last = s.count - 1;
+    EXPECT_EQ(MCP_OK, reply(&s, last, two_inputs));
+    EXPECT_EQ(0, g_inputs);
+    EXPECT_EQ(MCP_ERR_PROTOCOL, mcp_client_request_status(t));
+    EXPECT_EQ(last + 1, s.count);
+    mcp_client_request_free(t);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, input_requests_per_round_are_limited)
+{
+    for (int n = 16; n <= 17; n++) {
+        script s;
+        mcp_client *c = make_client(&s, 0, true);
+        ASSERT_TRUE(c != NULL);
+        char payload[1800] = "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{";
+        for (int i = 0; i < n; i++) {
+            size_t len = strlen(payload);
+            snprintf(payload + len, sizeof payload - len,
+                     "%s\"k%d\":{\"method\":\"elicitation/create\",\"params\":{}}",
+                     i != 0 ? "," : "", i);
+        }
+        size_t len = strlen(payload);
+        snprintf(payload + len, sizeof payload - len, "}}");
+        mcp_client_request *rq = NULL;
+        ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+        EXPECT_EQ(MCP_OK, reply(&s, 0, payload));
+        if (n == 16) {
+            EXPECT_EQ(16, g_inputs);
+            EXPECT_FALSE(mcp_client_request_done(rq));
+            EXPECT_EQ(2u, s.count);
+        } else {
+            EXPECT_EQ(0, g_inputs);
+            EXPECT_EQ(MCP_ERR_LIMIT_EXCEEDED, mcp_client_request_status(rq));
+            EXPECT_EQ(1u, s.count);
+        }
+        mcp_client_request_free(rq);
+        mcp_client_destroy(c);
+        script_free(&s);
+    }
+}
+
+UTEST(client, input_request_limit_option)
+{
+    script s;
+    memset(&s, 0, sizeof s);
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.attach = s_attach;
+    tr.send = s_send;
+    tr.ctx = &s;
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("c");
+    o.info.version = MCP_STR("1");
+    o.versions = modern_only;
+    o.version_count = 1;
+    o.on_elicit = on_elicit;
+    o.max_input_requests = 1;
+    g_inputs = 0;
+    mcp_client *c = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_create(&o, &tr, &c));
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 0, two_inputs));
+    EXPECT_EQ(MCP_ERR_LIMIT_EXCEEDED, mcp_client_request_status(rq));
+    EXPECT_EQ(0, g_inputs);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+/* What passed the client's own limits is not parsed again under the default ones. */
+UTEST(client, raised_limits_apply_to_filtered_and_cached_results)
+{
+    script s;
+    memset(&s, 0, sizeof s);
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.attach = s_attach;
+    tr.send = s_send;
+    tr.ctx = &s;
+    tr.flags = MCP_CLIENT_TRANSPORT_HTTP;
+    mcp_json_limits lim = MCP_JSON_LIMITS_INIT;
+    lim.max_depth = 128;
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("c");
+    o.info.version = MCP_STR("1");
+    o.versions = modern_only;
+    o.version_count = 1;
+    o.limits = &lim;
+    mcp_client *c = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_create(&o, &tr, &c));
+    char deep[161];
+    memset(deep, '[', 80); /* the default max_depth is 64 */
+    memset(deep + 80, ']', 80);
+    deep[160] = '\0';
+    char payload[1024];
+    snprintf(payload, sizeof payload,
+             "\"result\":{\"ttlMs\":1000,\"x\":%s,\"tools\":["
+             "{\"name\":\"bad\",\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+             "\"s\":{\"type\":\"number\",\"x-mcp-header\":\"S\"}}}},"
+             "{\"name\":\"ok\",\"inputSchema\":{\"type\":\"object\"}}]}",
+             deep);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 0, payload));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+    EXPECT_EQ(1u, mcp_json_size(mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("tools"))));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_TRUE(mcp_client_request_cached(rq));
+    mcp_client_request_free(rq);
+
+    snprintf(payload, sizeof payload,
+             "\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"x\":%s}}",
+             deep);
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, s.count - 1, payload));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(rq));
+    EXPECT_TRUE(mcp_json_obj_get(mcp_client_server_capabilities(c), MCP_STR("x")) != NULL);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+/* A response to a request sent before a change notification is not cached. */
+UTEST(client, change_notification_before_the_response)
+{
+    script s;
+    mcp_client *c = make_client(&s, 0, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *tools = NULL;
+    mcp_client_request *r = NULL;
+    mcp_client_request *q = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &tools));
+    ASSERT_EQ(MCP_OK, mcp_client_read_resource(c, MCP_STR("file:///r"), NULL, &r));
+    ASSERT_EQ(MCP_OK, mcp_client_read_resource(c, MCP_STR("file:///q"), NULL, &q));
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(c, 0,
+                                         MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":"
+                                                 "\"notifications/tools/list_changed\"}")));
+    EXPECT_EQ(MCP_OK, mcp_client_deliver(
+                          c, 0,
+                          MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/"
+                                  "updated\",\"params\":{\"uri\":\"file:///r\"}}")));
+    EXPECT_EQ(MCP_OK, reply(&s, 0, "\"result\":{\"ttlMs\":1000,\"tools\":[]}"));
+    EXPECT_EQ(MCP_OK, reply(&s, 1, "\"result\":{\"ttlMs\":1000,\"contents\":[]}"));
+    EXPECT_EQ(MCP_OK, reply(&s, 2, "\"result\":{\"ttlMs\":1000,\"contents\":[]}"));
+    EXPECT_EQ(MCP_OK, mcp_client_request_status(tools));
+    mcp_client_request_free(tools);
+    mcp_client_request_free(r);
+    mcp_client_request_free(q);
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &tools));
+    EXPECT_FALSE(mcp_client_request_cached(tools));
+    ASSERT_EQ(MCP_OK, mcp_client_read_resource(c, MCP_STR("file:///r"), NULL, &r));
+    EXPECT_FALSE(mcp_client_request_cached(r));
+    /* Another resource is not affected, and the next response is cached again. */
+    ASSERT_EQ(MCP_OK, mcp_client_read_resource(c, MCP_STR("file:///q"), NULL, &q));
+    EXPECT_TRUE(mcp_client_request_cached(q));
+    EXPECT_EQ(MCP_OK, reply(&s, 3, "\"result\":{\"ttlMs\":1000,\"tools\":[]}"));
+    mcp_client_request_free(tools);
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &tools));
+    EXPECT_TRUE(mcp_client_request_cached(tools));
+    mcp_client_request_free(tools);
+    mcp_client_request_free(r);
+    mcp_client_request_free(q);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+/* A transport must reach at least up to ctx; nothing past its struct_size is read. */
+UTEST(client, transport_struct_size_is_checked)
+{
+    script s;
+    memset(&s, 0, sizeof s);
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.send = s_send;
+    tr.destroy = s_destroy;
+    tr.ctx = &s;
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("c");
+    o.info.version = MCP_STR("1");
+    const size_t sizes[] = {sizeof(uint32_t), offsetof(mcp_client_transport, cancel),
+                            offsetof(mcp_client_transport, ctx),
+                            offsetof(mcp_client_transport, flags)};
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        mcp_client_transport *t = short_copy(&tr, sizes[i]);
+        ASSERT_TRUE(t != NULL);
+        mcp_client *c = NULL;
+        bool ok = sizes[i] >= offsetof(mcp_client_transport, flags);
+        EXPECT_EQ(ok ? MCP_OK : MCP_ERR_INVALID_ARGUMENT, mcp_client_create(&o, t, &c));
+        EXPECT_TRUE(ok == (c != NULL));
+        free(t);
+        mcp_client_destroy(c);
+        EXPECT_TRUE(ok == s.destroyed);
+    }
+    s.destroyed = false;
+    tr.send = NULL;
+    mcp_client *c = NULL;
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_create(&o, &tr, &c));
+    EXPECT_TRUE(s.destroyed);
     script_free(&s);
 }

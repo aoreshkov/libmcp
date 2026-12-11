@@ -74,7 +74,7 @@ static mcp_status rebuild(mcp_client *c, mcp_client_request *rq, const mcp_json 
     mcp_json_builder_free(b);
     mcp_json_doc *doc = NULL;
     if (st == MCP_OK) {
-        st = mcp_json_parse(text, len, NULL, c->alloc, &doc, NULL);
+        st = mcp__client_reparse(c, (mcp_str){text, len}, &doc);
     }
     mcp__free(c->alloc, text);
     if (st == MCP_OK) {

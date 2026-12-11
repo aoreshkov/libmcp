@@ -47,9 +47,16 @@ void mcp__client_warn(const mcp_client *c, const char *what, mcp_str detail, con
     mcp__buf_dispose(&b);
 }
 
+mcp_status mcp__client_reparse(const mcp_client *c, mcp_str text, mcp_json_doc **out)
+{
+    mcp_json_limits lim = c->limits;
+    lim.max_input_bytes = SIZE_MAX / 2; /* written again it may be a little longer */
+    return mcp_json_parse(text.ptr, text.len, &lim, c->alloc, out, NULL);
+}
+
 static mcp_status dup_text(const mcp_allocator *a, mcp_str s, char **out, size_t *len)
 {
-    char *p = mcp__malloc(a, s.len + 1);
+    char *p = mcp__malloc_str(a, s.len);
     if (p == NULL) {
         return MCP_ERR_NO_MEMORY;
     }
@@ -220,7 +227,7 @@ static mcp_status client_init(mcp_client *c)
     if (c->o.version_count != 0 && c->o.versions == NULL) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
-    c->versions = mcp_arena_alloc(c->arena, n * sizeof *c->versions, 0);
+    c->versions = mcp__arena_alloc_n(c->arena, n, sizeof *c->versions);
     if (c->versions == NULL) {
         return MCP_ERR_NO_MEMORY;
     }
@@ -262,6 +269,9 @@ static mcp_status client_init(mcp_client *c)
     if (c->o.max_input_rounds == 0) {
         c->o.max_input_rounds = 8;
     }
+    if (c->o.max_input_requests == 0) {
+        c->o.max_input_requests = 16;
+    }
     if (c->o.cache_entries == 0) {
         c->o.cache_entries = 64;
     }
@@ -277,19 +287,26 @@ static mcp_status client_init(mcp_client *c)
     return mcp_client_set_auth_context(c, c->o.auth_context);
 }
 
+/* Whether the caller's transport has every member up to ctx: all but flags and session. */
+static bool transport_complete(const mcp_client_transport *t)
+{
+    return t != NULL && t->struct_size >= offsetof(mcp_client_transport, ctx) + sizeof t->ctx;
+}
+
 mcp_status mcp_client_create(const mcp_client_options *options,
                              const mcp_client_transport *transport, mcp_client **out)
 {
     if (out != NULL) {
         *out = NULL;
     }
-    bool tr_ok = MCP__OPTS_VALID(transport, mcp_client_transport) && transport->send != NULL;
+    bool tr_ok = MCP__OPTS_VALID(transport, mcp_client_transport) &&
+                 transport_complete(transport) && transport->send != NULL;
     if (!tr_ok || out == NULL || !MCP__OPTS_VALID(options, mcp_client_options)) {
         mcp_status st = MCP__OPTS_ERROR(transport, mcp_client_transport);
         if (st == MCP_ERR_INVALID_ARGUMENT) {
             st = MCP__OPTS_ERROR(options, mcp_client_options);
         }
-        if (transport != NULL && transport->destroy != NULL) {
+        if (transport_complete(transport) && transport->destroy != NULL) {
             transport->destroy(transport->ctx);
         }
         return st;
@@ -485,6 +502,37 @@ static bool rq_leave(mcp_client_request *rq)
     return true;
 }
 
+/* The application freed the request: none of its callbacks may run any more. */
+static void silence(mcp_client_request *rq)
+{
+    rq->o.on_done = NULL;
+    rq->o.on_progress = NULL;
+    rq->o.on_notification = NULL;
+    rq->o.on_task = NULL;
+}
+
+static void client_free(mcp_client *c);
+
+/*
+ * Around every public call that may run the application's callbacks: a
+ * callback may destroy the client, which is then freed by the outermost
+ * client_leave().
+ */
+static void client_enter(mcp_client *c)
+{
+    c->busy++;
+}
+
+/* Returns false if the client was freed. */
+static bool client_leave(mcp_client *c)
+{
+    if (--c->busy == 0 && c->closing) {
+        client_free(c);
+        return false;
+    }
+    return true;
+}
+
 static void handshake_done(mcp_client_request *rq);
 static bool era_ready(const mcp_client *c);
 static void begin_handshake(mcp_client *c, mcp_client_request *first);
@@ -566,6 +614,9 @@ static void finish(mcp_client_request *rq, mcp_status st)
 /* Sends a notification or a response (no exchange), with the era's HTTP headers. */
 static mcp_status send_text(mcp_client *c, mcp_str method, mcp_str text, bool legacy)
 {
+    if (c->closing) {
+        return MCP_ERR_CANCELLED;
+    }
     mcp_header h = {MCP_STR("MCP-Protocol-Version"), c->version};
     bool with = c->http && legacy;
     mcp_client_message m = {0, method, text, with ? &h : NULL, with ? 1 : 0};
@@ -614,8 +665,11 @@ void mcp_client_request_cancel(mcp_client_request *rq)
     if (rq == NULL || rq->state == MCP__RQ_DONE) {
         return;
     }
+    mcp_client *c = rq->c;
+    client_enter(c);
     abandon_round(rq);
     finish(rq, MCP_ERR_CANCELLED);
+    (void)client_leave(c);
 }
 
 void mcp_client_request_free(mcp_client_request *rq)
@@ -623,7 +677,7 @@ void mcp_client_request_free(mcp_client_request *rq)
     if (rq == NULL) {
         return;
     }
-    rq->o.on_done = NULL; /* the caller is done with it */
+    silence(rq); /* the caller is done with it */
     if (rq->c->handshake == rq && rq->kind == MCP__RQ_USER) {
         rq->kind = MCP__RQ_PROBE; /* the application's probe: the engine finishes it */
         return;
@@ -643,12 +697,47 @@ void mcp_client_request_free(mcp_client_request *rq)
     rq_destroy(rq);
 }
 
+/*
+ * Destroyed by a callback: ends everything now, so that nothing more is sent
+ * or reported while the calls in progress return. They still use the client
+ * and its requests, so the last one to return frees them.
+ */
+static void client_close(mcp_client *c)
+{
+    c->destroying = true;
+    c->o.on_notification = NULL;
+    c->o.on_warning = NULL;
+    c->o.on_deprecation = NULL;
+    c->o.on_elicit = NULL;
+    c->o.on_sample = NULL;
+    c->o.on_roots = NULL;
+    for (mcp_client_request *rq = c->live; rq != NULL; rq = rq->next) {
+        silence(rq);
+        if (rq->state != MCP__RQ_DONE) {
+            abandon_round(rq);
+            rq->state = MCP__RQ_DONE;
+            rq->status = MCP_ERR_CANCELLED;
+        }
+    }
+    c->closing = true;
+}
+
 void mcp_client_destroy(mcp_client *c)
 {
-    if (c == NULL) {
+    if (c == NULL || c->closing) {
         return;
     }
+    if (c->busy != 0) {
+        client_close(c);
+        return;
+    }
+    client_free(c);
+}
+
+static void client_free(mcp_client *c)
+{
     c->destroying = true;
+    c->busy++; /* nothing below may free it again */
     while (c->live != NULL) {
         mcp_client_request *rq = c->live;
         rq->o.on_done = NULL;
@@ -802,7 +891,10 @@ static mcp_status put_meta(mcp_client *c, mcp_client_request *rq, mcp_json_build
 
 static mcp_str concat(mcp_arena *arena, mcp_str a, mcp_str b)
 {
-    char *p = mcp_arena_alloc(arena, a.len + b.len + 1, 1);
+    size_t size;
+    char *p = mcp__add_overflow(a.len, b.len, &size) || mcp__add_overflow(size, 1, &size)
+                  ? NULL
+                  : mcp_arena_alloc(arena, size, 1);
     if (p == NULL) {
         return (mcp_str){NULL, 0};
     }
@@ -824,8 +916,11 @@ static mcp_status build_headers(mcp_client *c, mcp_client_request *rq, mcp_heade
         tool = mcp__tools_find(c, rq->name);
         args = mcp_json_obj_get(mcp_json_doc_root(rq->params_doc), MCP_STR("arguments"));
     }
-    size_t cap = 3 + (tool != NULL ? tool->count : 0);
-    mcp_header *h = mcp_arena_alloc(rq->arena, cap * sizeof *h, 0);
+    size_t cap = 3;
+    if (tool != NULL && mcp__add_overflow(cap, tool->count, &cap)) {
+        return MCP_ERR_NO_MEMORY;
+    }
+    mcp_header *h = mcp__arena_alloc_n(rq->arena, cap, sizeof *h);
     if (h == NULL) {
         return MCP_ERR_NO_MEMORY;
     }
@@ -909,6 +1004,10 @@ static mcp_status compose(mcp_client *c, mcp_client_request *rq, char **text, si
 static void send_round(mcp_client_request *rq)
 {
     mcp_client *c = rq->c;
+    if (c->closing) {
+        finish(rq, MCP_ERR_CANCELLED);
+        return;
+    }
     rq->id = ++c->next_id;
     rq->exchange = ++c->next_exchange;
     rq->legacy = c->era == MCP__ERA_LEGACY || rq->kind == MCP__RQ_INIT;
@@ -1093,8 +1192,7 @@ static bool serve_cached(mcp_client_request *rq)
     mcp_client *c = rq->c;
     mcp_str key = cache_key(rq);
     const mcp__centry *e = key.ptr != NULL ? mcp__cache_get(c, key) : NULL;
-    if (e == NULL ||
-        mcp_json_parse(e->body, e->body_len, NULL, c->alloc, &rq->doc, NULL) != MCP_OK) {
+    if (e == NULL || mcp__client_reparse(c, (mcp_str){e->body, e->body_len}, &rq->doc) != MCP_OK) {
         return false;
     }
     rq->result = mcp_json_doc_root(rq->doc);
@@ -1112,8 +1210,15 @@ mcp_status mcp_client_request_start(mcp_client *c, mcp_str method, mcp_str param
     if (c == NULL || out == NULL) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
+    if (c->closing) {
+        return MCP_ERR_CANCELLED;
+    }
     mcp_client_request *rq = NULL;
-    MCP__TRY(rq_create(c, method, params, options, &rq));
+    client_enter(c);
+    mcp_status st = rq_create(c, method, params, options, &rq);
+    if (st != MCP_OK) {
+        return client_leave(c) ? st : MCP_ERR_CANCELLED;
+    }
     *out = rq;
     rq_enter(rq);
     if (rq->cacheable && !rq->o.bypass_cache && serve_cached(rq)) {
@@ -1127,7 +1232,12 @@ mcp_status mcp_client_request_start(mcp_client *c, mcp_str method, mcp_str param
     if (!rq_leave(rq)) {
         *out = NULL; /* freed by its own on_done */
     }
-    return MCP_OK;
+    if (c->closing) {
+        *out = NULL; /* a callback destroyed the client, and the request with it */
+        st = MCP_ERR_CANCELLED;
+    }
+    (void)client_leave(c);
+    return st;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1185,7 +1295,7 @@ static void store_server(mcp_client *c, const mcp_json *result, bool modern)
     size_t len = 0;
     mcp_json_doc *doc = NULL;
     if (mcp_json_write(result, c->alloc, &text, &len) != MCP_OK ||
-        mcp_json_parse(text, len, NULL, c->alloc, &doc, NULL) != MCP_OK) {
+        mcp__client_reparse(c, (mcp_str){text, len}, &doc) != MCP_OK) {
         mcp__free(c->alloc, text);
         return; /* out of memory: keep what was known */
     }
@@ -1256,7 +1366,7 @@ static void start_initialize(mcp_client *c)
 /* Starts the probe (or initialize) unless one is in flight. @p first: a queued request. */
 static void begin_handshake(mcp_client *c, mcp_client_request *first)
 {
-    if (c->handshake != NULL) {
+    if (c->handshake != NULL || c->closing) {
         return;
     }
     if (!c->has_modern) {
@@ -1389,12 +1499,13 @@ static mcp_status start_built(mcp_client *c, const char *method, mcp_json_builde
 {
     char *text = NULL;
     size_t len = 0;
-    mcp_status st = mcp_json_mut_write(b, params, c->alloc, &text, &len);
+    const mcp_allocator *alloc = c->alloc; /* a callback may destroy the client */
+    mcp_status st = mcp_json_mut_write(b, params, alloc, &text, &len);
     mcp_json_builder_free(b);
     if (st == MCP_OK) {
         st = mcp_client_request_start(c, mcp_str_from_cstr(method), (mcp_str){text, len}, o, out);
     }
-    mcp__free(c->alloc, text);
+    mcp__free(alloc, text);
     return st;
 }
 
@@ -1581,17 +1692,20 @@ mcp_status mcp_client_set_log_level(mcp_client *c, mcp_log_level level,
                                     const mcp_client_request_options *o, mcp_client_request **out)
 {
     const char *name = mcp_log_level_name(level);
-    if (name == NULL) {
-        if (out != NULL) {
-            *out = NULL;
-        }
+    if (out != NULL) {
+        *out = NULL;
+    }
+    if (c == NULL || out == NULL || name == NULL) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
+    client_enter(c); /* on_deprecation may destroy the client */
     client_deprecated(c, MCP_DEPRECATION_LOGGING,
                       "the client sent logging/setLevel; servers should log to stderr or use "
                       "OpenTelemetry");
-    return start_simple(c, MCP_METHOD_LOGGING_SET_LEVEL, "level", mcp_str_from_cstr(name), NULL,
-                        MCP_STR(""), o, out);
+    mcp_status st = start_simple(c, MCP_METHOD_LOGGING_SET_LEVEL, "level", mcp_str_from_cstr(name),
+                                 NULL, MCP_STR(""), o, out);
+    (void)client_leave(c);
+    return st;
 }
 
 mcp_status mcp_client_subscribe_resource(mcp_client *c, mcp_str uri,
@@ -1817,6 +1931,11 @@ static void ask_inputs(mcp_client_request *rq, mcp_json_doc *doc, const mcp_json
     mcp_status st = MCP_OK;
     size_t count = mcp_json_size(reqs);
     rq->state = MCP__RQ_INPUT;
+    if (count > c->o.max_input_requests) {
+        mcp_json_doc_free(doc);
+        finish(rq, MCP_ERR_LIMIT_EXCEEDED);
+        return;
+    }
     rq->ir_doc = doc;
     rq->inputs = (mcp_client_input **)mcp__calloc(c->alloc, count, sizeof *rq->inputs);
     if (rq->inputs == NULL || mcp_json_builder_create(c->alloc, &rq->ib) != MCP_OK ||
@@ -2406,6 +2525,12 @@ static void handle_response(mcp_client_request *rq, mcp_json_doc *doc, const mcp
     const mcp_json *rt = mcp_json_obj_get(m->result, MCP_STR("resultType"));
     mcp_str type = rt != NULL ? json_str(rt) : MCP_STR(MCP_RESULT_TYPE_COMPLETE);
     if (str_is(type, MCP_RESULT_TYPE_INPUT_REQUIRED)) {
+        if (rq->legacy) {
+            /* Not in this era: the answers could not be sent. */
+            mcp_json_doc_free(doc);
+            finish(rq, MCP_ERR_PROTOCOL);
+            return;
+        }
         handle_input(rq, doc, m->result);
         return;
     }
@@ -2469,6 +2594,25 @@ static bool same_id(const mcp_json *a, const mcp_json *b)
     mcp_str sa = json_str(a);
     mcp_str sb = json_str(b);
     return sa.ptr != NULL && sb.ptr != NULL && mcp_str_eq(sa, sb);
+}
+
+/*
+ * The server ended one of the client's subscriptions/listen. A modern server
+ * may cancel nothing else, and a legacy one only its own requests.
+ */
+static void listen_cancelled(mcp_client *c, uint64_t exchange, const mcp_json *params)
+{
+    const mcp_json *id = mcp_json_obj_get(params, MCP_STR("requestId"));
+    int64_t n = 0;
+    mcp_client_request *rq = json_int(id, &n) ? find_sent(c, id, exchange) : NULL;
+    if (rq == NULL || rq->legacy || !str_is(rq->method, MCP_METHOD_SUBSCRIPTIONS_LISTEN)) {
+        return;
+    }
+    if (c->http && c->tr.cancel != NULL) {
+        c->tr.cancel(c->tr.ctx, rq->exchange);
+    }
+    rq->exchange = 0;
+    finish(rq, MCP_ERR_CANCELLED);
 }
 
 static void handle_notification(mcp_client *c, uint64_t exchange, const mcp__rpc_msg *m)
@@ -2540,7 +2684,12 @@ static void handle_notification(mcp_client *c, uint64_t exchange, const mcp__rpc
         rq->o.on_notification(c, rq, m->method, m->params, rq->o.user);
         (void)rq_leave(rq);
     } else if (c->o.on_notification != NULL) {
-        c->o.on_notification(c, rq, m->method, m->params, c->o.user);
+        /* Not the engine's own requests, nor one the application freed. */
+        bool user = rq != NULL && rq->kind == MCP__RQ_USER;
+        c->o.on_notification(c, user ? rq : NULL, m->method, m->params, c->o.user);
+    }
+    if (str_is(m->method, MCP_NOTIFICATION_CANCELLED)) {
+        listen_cancelled(c, exchange, m->params);
     }
 }
 
@@ -2577,8 +2726,8 @@ static mcp_status reply_to_server(mcp_client *c, const mcp_json *id, mcp_str res
     char *text = NULL;
     size_t len = 0;
     mcp_status st = msg != NULL ? mcp_json_mut_write(b, msg, c->alloc, &text, &len)
-                                : (mcp_json_builder_status(b) != MCP_OK ? MCP_ERR_NO_MEMORY
-                                                                        : MCP_ERR_INVALID_ARGUMENT);
+                    : mcp_json_builder_status(b) == MCP_ERR_NO_MEMORY ? MCP_ERR_NO_MEMORY
+                                                                      : MCP_ERR_INVALID_ARGUMENT;
     mcp_json_builder_free(b);
     if (st == MCP_OK) {
         /* Like initialize, a reply before initialized carries no protocol version. */
@@ -2676,11 +2825,8 @@ static mcp_status handle_server_request(mcp_client *c, uint64_t exchange, mcp_js
     return MCP_OK;
 }
 
-mcp_status mcp_client_deliver(mcp_client *c, uint64_t exchange, mcp_str message)
+static mcp_status deliver(mcp_client *c, uint64_t exchange, mcp_str message)
 {
-    if (c == NULL || (message.ptr == NULL && message.len != 0)) {
-        return MCP_ERR_INVALID_ARGUMENT;
-    }
     mcp_json_doc *doc = NULL;
     mcp_status st = mcp_json_parse(message.ptr, message.len, &c->limits, c->alloc, &doc, NULL);
     if (st == MCP_ERR_NO_MEMORY) {
@@ -2733,11 +2879,22 @@ mcp_status mcp_client_deliver(mcp_client *c, uint64_t exchange, mcp_str message)
     return MCP_OK;
 }
 
-void mcp_client_exchange_end(mcp_client *c, uint64_t exchange, mcp_status status, int http_status)
+mcp_status mcp_client_deliver(mcp_client *c, uint64_t exchange, mcp_str message)
 {
-    if (c == NULL || exchange == 0) {
-        return;
+    if (c == NULL || (message.ptr == NULL && message.len != 0)) {
+        return MCP_ERR_INVALID_ARGUMENT;
     }
+    if (c->closing) {
+        return MCP_OK; /* destroyed by a callback: nobody wants it */
+    }
+    client_enter(c);
+    mcp_status st = deliver(c, exchange, message);
+    (void)client_leave(c);
+    return st;
+}
+
+static void exchange_end(mcp_client *c, uint64_t exchange, mcp_status status, int http_status)
+{
     mcp_client_request *rq = find_sent(c, NULL, exchange);
     if (rq == NULL) {
         return;
@@ -2765,6 +2922,16 @@ void mcp_client_exchange_end(mcp_client *c, uint64_t exchange, mcp_status status
         return;
     }
     finish(rq, status != MCP_OK ? status : MCP_ERR_IO);
+}
+
+void mcp_client_exchange_end(mcp_client *c, uint64_t exchange, mcp_status status, int http_status)
+{
+    if (c == NULL || exchange == 0) {
+        return;
+    }
+    client_enter(c);
+    exchange_end(c, exchange, status, http_status);
+    (void)client_leave(c);
 }
 
 bool mcp_client_exchange_pending(const mcp_client *c, uint64_t exchange)
@@ -2805,8 +2972,10 @@ void mcp_client_transport_closed(mcp_client *c, mcp_status status)
     if (c == NULL) {
         return;
     }
+    client_enter(c);
     while (fail_one(c, status != MCP_OK ? status : MCP_ERR_IO, 0)) {
     }
+    (void)client_leave(c);
 }
 
 static void expire(mcp_client *c)
@@ -2852,11 +3021,13 @@ mcp_status mcp_client_poll(mcp_client *c, int timeout_ms)
     if (c->tr.poll == NULL) {
         return MCP_ERR_UNSUPPORTED;
     }
+    client_enter(c);
     mcp_status st = c->tr.poll(c->tr.ctx, next_timeout(c, timeout_ms));
     if (st != MCP_OK) {
         mcp_client_transport_closed(c, st);
     }
     expire(c);
+    (void)client_leave(c);
     return st;
 }
 
@@ -2866,8 +3037,9 @@ mcp_status mcp_client_wait(mcp_client_request *rq)
         return MCP_ERR_INVALID_ARGUMENT;
     }
     mcp_client *c = rq->c;
+    client_enter(c);
     rq_enter(rq);
-    while (rq->state != MCP__RQ_DONE) {
+    while (rq->state != MCP__RQ_DONE && !c->closing) {
         if (c->tr.poll == NULL) {
             mcp_client_request_cancel(rq);
             break;
@@ -2877,8 +3049,9 @@ mcp_status mcp_client_wait(mcp_client_request *rq)
             finish(rq, st);
         }
     }
-    mcp_status st = rq->status;
+    mcp_status st = rq->status != MCP_PENDING ? rq->status : MCP_ERR_CANCELLED;
     (void)rq_leave(rq);
+    (void)client_leave(c);
     return st;
 }
 
@@ -2952,14 +3125,12 @@ const mcp_json *mcp_client_input_params(const mcp_client_input *in)
 
 mcp_client_request *mcp_client_input_request(const mcp_client_input *in)
 {
-    return in != NULL ? in->rq : NULL;
+    /* Not one the engine took over when the application freed it. */
+    return in != NULL && in->rq != NULL && in->rq->kind == MCP__RQ_USER ? in->rq : NULL;
 }
 
-mcp_status mcp_client_input_respond(mcp_client_input *in, mcp_str result)
+static mcp_status respond(mcp_client_input *in, mcp_str result)
 {
-    if (in == NULL || in->answered || (result.ptr == NULL && result.len != 0)) {
-        return MCP_ERR_INVALID_ARGUMENT;
-    }
     if (in->legacy) {
         mcp_status st = MCP_OK;
         if (!in->cancelled) {
@@ -3013,6 +3184,18 @@ mcp_status mcp_client_input_respond(mcp_client_input *in, mcp_str result)
     return MCP_OK;
 }
 
+mcp_status mcp_client_input_respond(mcp_client_input *in, mcp_str result)
+{
+    if (in == NULL || in->answered || (result.ptr == NULL && result.len != 0)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    mcp_client *c = in->c;
+    client_enter(c);
+    mcp_status st = respond(in, result);
+    (void)client_leave(c);
+    return st;
+}
+
 void mcp_client_input_fail(mcp_client_input *in, mcp_status status)
 {
     if (in != NULL && in->legacy) {
@@ -3033,6 +3216,9 @@ void mcp_client_input_fail(mcp_client_input *in, mcp_status status)
     }
     in->answered = true; /* the application is done with it */
     if (in->rq->state == MCP__RQ_INPUT) {
+        mcp_client *c = in->c;
+        client_enter(c);
         finish(in->rq, status != MCP_OK ? status : MCP_ERR_CANCELLED);
+        (void)client_leave(c);
     }
 }

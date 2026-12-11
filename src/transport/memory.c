@@ -74,7 +74,7 @@ static mcp_status x_send(void *ctx, mcp_str message, unsigned flags)
     mem_x *x = ctx;
     mem_tr *t = x->t;
     mem_event *e = mcp__calloc(t->alloc, 1, sizeof *e);
-    char *data = mcp__malloc(t->alloc, message.len + 1);
+    char *data = mcp__malloc_str(t->alloc, message.len);
     if (e == NULL || data == NULL) {
         mcp__free(t->alloc, e);
         mcp__free(t->alloc, data);
@@ -141,7 +141,7 @@ static mcp_status session_send(void *ctx, mcp_str message, unsigned flags)
     (void)flags;
     mem_tr *t = ctx;
     mem_event *e = mcp__calloc(t->alloc, 1, sizeof *e);
-    char *data = mcp__malloc(t->alloc, message.len + 1);
+    char *data = mcp__malloc_str(t->alloc, message.len);
     if (e == NULL || data == NULL) {
         mcp__free(t->alloc, e);
         mcp__free(t->alloc, data);

@@ -124,7 +124,7 @@ static void record_header(hdr_walk *w, const mcp_json *schema, const mcp_json *h
     if (w->arena == NULL) {
         return; /* validation only */
     }
-    mcp_str *copy = mcp_arena_alloc(w->arena, w->depth * sizeof(mcp_str), 0);
+    mcp_str *copy = mcp__arena_alloc_n(w->arena, w->depth, sizeof(mcp_str));
     mcp_str hcopy = mcp_arena_strdup(w->arena, name);
     if (copy == NULL || hcopy.ptr == NULL) {
         w->oom = true;
@@ -238,7 +238,7 @@ mcp_status mcp__xhdr_collect(const mcp_allocator *alloc, mcp_arena *arena, const
         *reason = w->reason;
     }
     if (st == MCP_OK && w->count != 0 && out != NULL) {
-        *out = mcp_arena_alloc(arena, w->count * sizeof **out, 0);
+        *out = mcp__arena_alloc_n(arena, w->count, sizeof **out);
         if (*out == NULL) {
             st = MCP_ERR_NO_MEMORY;
         } else {

@@ -271,6 +271,12 @@ typedef struct mcp_client_options {
      */
     mcp_deprecation_fn on_deprecation;
     void *deprecation_user; /**< Passed to @ref on_deprecation. */
+    /**
+     * Input requests answered in one round of a request; a round with more
+     * fails the request with #MCP_ERR_LIMIT_EXCEEDED, before any callback.
+     * Default 16, as on the server.
+     */
+    uint32_t max_input_requests;
 } mcp_client_options;
 
 #define MCP_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_client_options)
@@ -286,6 +292,12 @@ MCP_NODISCARD MCP_API mcp_status mcp_client_create(const mcp_client_options *opt
 /**
  * Destroys the client and its transport. Requests still in flight are
  * cancelled; every request not yet freed is freed.
+ *
+ * A callback of the client or of its requests may call this too. No callback
+ * runs after that, and the client, its requests and its input handles must
+ * not be used again. The transport is destroyed when the outermost call into
+ * the client returns: mcp_client_wait() then returns the request's status,
+ * and a call that starts a request #MCP_ERR_CANCELLED.
  */
 MCP_API void mcp_client_destroy(mcp_client *client);
 
@@ -477,7 +489,8 @@ typedef struct mcp_listen_filter {
 /**
  * Opens a `subscriptions/listen` stream. Notifications, starting with the
  * acknowledgement, go to the request's `on_notification`. Stop it with
- * mcp_client_request_cancel(); the server may also end it with a result.
+ * mcp_client_request_cancel(); the server may also end it, with a result or
+ * with `notifications/cancelled` (then it fails with #MCP_ERR_CANCELLED).
  */
 MCP_NODISCARD MCP_API mcp_status mcp_client_listen(mcp_client *client,
                                                    const mcp_listen_filter *filter,
@@ -516,7 +529,7 @@ MCP_API bool mcp_client_request_done(const mcp_client_request *request);
  * #MCP_ERR_RPC (a JSON-RPC error), #MCP_ERR_CANCELLED, #MCP_ERR_TIMEOUT,
  * #MCP_ERR_IO (the exchange broke), #MCP_ERR_PROTOCOL (an invalid response),
  * #MCP_ERR_UNSUPPORTED (an input request the client cannot answer),
- * #MCP_ERR_LIMIT_EXCEEDED (too many rounds) or the error of a callback.
+ * #MCP_ERR_LIMIT_EXCEEDED (too many rounds or input requests) or the error of a callback.
  * A request followed as a task ends like this too: a `completed` task with
  * #MCP_OK and its result, a `failed` one with #MCP_ERR_RPC and its error, a
  * `cancelled` one with #MCP_ERR_CANCELLED.
@@ -551,7 +564,10 @@ MCP_API mcp_str mcp_client_request_task_id(const mcp_client_request *request);
  */
 MCP_API void mcp_client_request_cancel(mcp_client_request *request);
 
-/** Cancels the request if needed and frees it. NULL is a no-op. */
+/**
+ * Cancels the request if needed and frees it. None of its callbacks runs
+ * after that. NULL is a no-op.
+ */
 MCP_API void mcp_client_request_free(mcp_client_request *request);
 
 /**

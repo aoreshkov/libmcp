@@ -24,6 +24,21 @@ Migration notes for code written against earlier snapshots of `main`:
 - The HTTP client reopens the session's GET stream after any failure except 405, waiting from
   1 s up to 30 s between tries, and after a 404 on that stream keeps the session id, so the next
   request starts a new session.
+- `mcp_client_destroy` may be called from a callback of the client or of its requests. No callback
+  runs after that, and the transport is destroyed when the outermost call into the client returns.
+  After `mcp_client_request_free`, none of the request's callbacks runs, including those of a
+  `server/discover` that the client still uses as its era probe.
+- The client answers at most `mcp_client_options.max_input_requests` input requests in one round
+  (a new member, default 16 as on the server). A round with more fails with
+  `MCP_ERR_LIMIT_EXCEEDED`, before any callback. An `input_required` result in a legacy-era session
+  fails with `MCP_ERR_PROTOCOL`.
+- A `subscriptions/listen` that the server ends with `notifications/cancelled` completes with
+  `MCP_ERR_CANCELLED`.
+- `mcp_client_input_respond` returns `MCP_ERR_INVALID_ARGUMENT` for malformed JSON in answer to a
+  legacy-era server request too, and leaves the handle usable.
+- The client does not cache a response to a request sent before a notification that the result
+  changed, and applies its own `limits`, not the default ones, wherever it reads a result again.
+- `mcp_client_create` refuses a transport whose `struct_size` ends before `ctx`.
 - `mcp_server_options.limits` and `mcp_client_options.limits` are now `const mcp_json_limits *`,
   and `mcp_http_server_options.http` is `const mcp_http_options *`. NULL means the defaults, and
   create copies the struct. Instead of `o.limits.max_depth = 32;`, set up an `mcp_json_limits`
