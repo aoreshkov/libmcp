@@ -28,6 +28,7 @@
 #  include <arpa/inet.h>
 #  include <errno.h>
 #  include <fcntl.h>
+#  include <netdb.h>
 #  include <netinet/in.h>
 #  include <poll.h>
 #  include <sys/socket.h>
@@ -1044,6 +1045,132 @@ UTEST(http_server, keep_alive_chunked_errors_and_drain)
     mcp_server_destroy(srv);
 }
 
+/* A connection that never sends a request does not get the keep-alive idle time. */
+UTEST(http_server, a_silent_connection_is_closed_after_the_header_timeout)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+    o.healthz = true;
+    o.header_timeout_ms = 200;
+    o.idle_timeout_ms = 20000;
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+
+    tsock a = tconnect(mcp_http_server_port(hs));
+    tsock b = tconnect(mcp_http_server_port(hs));
+    ASSERT_TRUE(a != TBAD && b != TBAD);
+    char buf[512];
+    ASSERT_TRUE(tsend(b, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"));
+    EXPECT_LT((size_t)0, trecv_until(b, buf, sizeof buf, "ok\n"));
+    uint64_t t0 = mcp__mono_ms();
+    EXPECT_EQ((size_t)0, trecv_until(a, buf, sizeof buf, NULL));
+    EXPECT_LT(mcp__mono_ms() - t0, (uint64_t)10000);
+    /* Between requests it does. */
+    ASSERT_TRUE(tsend(b, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"));
+    EXPECT_LT((size_t)0, trecv_until(b, buf, sizeof buf, "ok\n"));
+    tclose(a);
+    tclose(b);
+
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    EXPECT_EQ(MCP_OK, g_run_status);
+    mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}
+
+/* Connects to [::1]. *no_ipv6: this machine has no IPv6 loopback. */
+static tsock tconnect6(uint16_t port, bool *no_ipv6)
+{
+    struct sockaddr_in6 a;
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_addr.s6_addr[15] = 1;
+    *no_ipv6 = true;
+    tsock s = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    if (s == TBAD) {
+        return TBAD;
+    }
+    tsock probe = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    if (probe != TBAD) {
+        *no_ipv6 = bind(probe, (struct sockaddr *)&a, sizeof a) != 0;
+        tclose(probe);
+    }
+    a.sin6_port = htons(port);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) {
+        tclose(s);
+        return TBAD;
+    }
+    return s;
+}
+
+UTEST(http_server, listens_on_every_address_of_the_host)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+    mcp_http_server *hs = NULL;
+    bool no_ipv6 = false;
+
+    /* A name with several addresses: one port on each. */
+    o.host = "localhost";
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
+    uint16_t port = mcp_http_server_port(hs);
+    EXPECT_NE(0, (int)port);
+    tsock s = tconnect(port);
+    EXPECT_TRUE(s != TBAD);
+    tclose(s);
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC; /* some C libraries find ::1 only when asked for IPv6 alone */
+    hints.ai_socktype = SOCK_STREAM;
+    bool has_ipv6 = false;
+    if (getaddrinfo("localhost", NULL, &hints, &res) == 0) {
+        for (const struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+            has_ipv6 = has_ipv6 || ai->ai_family == AF_INET6;
+        }
+        freeaddrinfo(res);
+    }
+    if (has_ipv6) {
+        s = tconnect6(port, &no_ipv6);
+        EXPECT_TRUE(s != TBAD || no_ipv6);
+        if (s != TBAD) {
+            tclose(s);
+        }
+    }
+
+    /* A port that is taken on one of them is refused. */
+    mcp_http_server *second = NULL;
+    o.port = port;
+    EXPECT_EQ(MCP_ERR_IO, mcp_http_server_create(srv, &o, &second));
+    s = tconnect6(port, &no_ipv6);
+    if (s != TBAD) {
+        tclose(s);
+    }
+    mcp_http_server_destroy(hs);
+
+    /* "::" takes both. */
+    o.host = "::";
+    o.port = 0;
+    if (!no_ipv6) {
+        ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &o, &hs));
+        port = mcp_http_server_port(hs);
+        s = tconnect6(port, &no_ipv6);
+        EXPECT_TRUE(s != TBAD);
+        tclose(s);
+#if !defined(__OpenBSD__)
+        s = tconnect(port);
+        EXPECT_TRUE(s != TBAD);
+        tclose(s);
+#endif
+        mcp_http_server_destroy(hs);
+    }
+    mcp_server_destroy(srv);
+}
+
 #if !defined(_WIN32)
 /*
  * The event loop sleeps between events. It used to drain its wake pipe with
@@ -1718,6 +1845,58 @@ UTEST(http_auth, sessions_are_bound_to_the_principal)
     b.req.principal = MCP_STR("carol");
     resp_init(&r);
     EXPECT_EQ(200, handle(ep, &b, &r));
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+/* Opens a session for `principal`; on success fills sid. */
+static bool open_session_as(mcp_http_endpoint *ep, mcp_str principal, char sid[33])
+{
+    req_builder b;
+    resp r;
+    rb_legacy(&b, INIT_BODY, NULL);
+    b.req.principal = principal;
+    resp_init(&r);
+    return handle(ep, &b, &r) == 200 && session_of(&r, sid);
+}
+
+static int ping_as(mcp_http_endpoint *ep, mcp_str principal, const char *sid)
+{
+    req_builder b;
+    resp r;
+    rb_legacy(&b, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", sid);
+    b.req.principal = principal;
+    resp_init(&r);
+    return handle(ep, &b, &r);
+}
+
+/* A full table makes room with a session of the same principal first. */
+UTEST(http_auth, a_principal_evicts_its_own_sessions_first)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
+    o.max_sessions = 3;
+    mcp_http_endpoint *ep = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &ep));
+    char alice[33];
+    char bob[5][33];
+    ASSERT_TRUE(open_session_as(ep, MCP_STR("alice"), alice)); /* the least recently used */
+    for (size_t i = 0; i < 5; i++) {
+        ASSERT_TRUE(open_session_as(ep, MCP_STR("bob"), bob[i]));
+    }
+    EXPECT_EQ((size_t)3, mcp_http_endpoint_session_count(ep));
+    EXPECT_EQ(404, ping_as(ep, MCP_STR("bob"), bob[2]));
+    EXPECT_EQ(200, ping_as(ep, MCP_STR("bob"), bob[3]));
+    EXPECT_EQ(200, ping_as(ep, MCP_STR("bob"), bob[4]));
+    EXPECT_EQ(200, ping_as(ep, MCP_STR("alice"), alice));
+
+    /* A principal without sessions still gets in: the least recently used one goes. */
+    char carol[33];
+    ASSERT_TRUE(open_session_as(ep, MCP_STR("carol"), carol));
+    EXPECT_EQ(404, ping_as(ep, MCP_STR("bob"), bob[3]));
+    EXPECT_EQ(200, ping_as(ep, MCP_STR("bob"), bob[4]));
+    EXPECT_EQ(200, ping_as(ep, MCP_STR("alice"), alice));
     mcp_http_endpoint_destroy(ep);
     mcp_server_destroy(srv);
 }

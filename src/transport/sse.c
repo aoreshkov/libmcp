@@ -105,13 +105,15 @@ mcp_status mcp__sse_feed(mcp__sse *p, const char *bytes, size_t len, mcp__sse_ev
     }
     mcp_status st = MCP_OK;
     size_t i = 0;
-    if (!p->started && len != 0) {
+    while (!p->started && i < len) {
         static const char bom[] = "\xEF\xBB\xBF";
-        /* A BOM split across calls is rare enough to treat as data. */
-        if (len >= 3 && memcmp(bytes, bom, 3) == 0) {
-            i = 3;
+        if (bytes[i] == bom[p->bom_len]) {
+            i++;
+            p->started = ++p->bom_len == 3;
+        } else {
+            p->started = true; /* not a BOM: what looked like one is data */
+            st = mcp__buf_append(&p->line, bom, p->bom_len);
         }
-        p->started = true;
     }
     while (st == MCP_OK && i < len) {
         char ch = bytes[i];

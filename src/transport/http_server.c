@@ -45,6 +45,7 @@
 #define MCP__HS_READ_CHUNK 16384u
 #define MCP__HS_MAX_OUT ((size_t)32 * 1024 * 1024) /* per connection, beyond: drop the client */
 #define MCP__HS_WRITE_TIMEOUT 5000u                /* ms without progress on a complete response */
+#define MCP__HS_MAX_LISTENERS 8                    /* addresses of a host name */
 #define MCP__HS_LINGER_MS 2000u                    /* ms to drain unread input before closing */
 #define MCP__HS_LINGER_BYTES ((size_t)1024 * 1024) /* input discarded before giving up */
 
@@ -105,7 +106,8 @@ struct mcp_http_server {
     mcp_server *srv;
     const mcp_allocator *alloc; /* the server's */
     mcp_http_endpoint *ep;
-    mcp__sock lfd;
+    mcp__sock lfd[MCP__HS_MAX_LISTENERS];
+    size_t nlfd;
     uint16_t port;
     mcp__sock wake_r;
     mcp__sock wake_w;
@@ -441,7 +443,7 @@ static hconn *conn_new(mcp_http_server *hs, mcp__sock fd, uint64_t now)
     c->hs = hs;
     c->fd = fd;
     c->phase = PH_READ;
-    c->deadline = now + hs->idle_timeout;
+    c->deadline = now + hs->header_timeout; /* idle_timeout is for after a response */
     mcp__mutex_init(&c->mu);
     return c;
 }
@@ -740,6 +742,115 @@ static bool conn_progress(mcp_http_server *hs, hconn *c, uint64_t now)
 /* Server                                                                    */
 /* ------------------------------------------------------------------------- */
 
+static uint16_t sock_port(mcp__sock s)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl = (socklen_t)sizeof ss;
+    if (getsockname(s, (struct sockaddr *)&ss, &sl) == 0) {
+        if (ss.ss_family == AF_INET) {
+            return ntohs(((struct sockaddr_in *)&ss)->sin_port);
+        }
+        if (ss.ss_family == AF_INET6) {
+            return ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+        }
+    }
+    return 0;
+}
+
+/* Listens on @p ai's address and @p port. MCP__BAD_SOCK: it cannot; *in_use: the port is taken. */
+static mcp__sock listen_on(const struct addrinfo *ai, uint16_t port, bool *in_use)
+{
+    struct sockaddr_storage ss;
+    *in_use = false;
+    if ((size_t)ai->ai_addrlen > sizeof ss) {
+        return MCP__BAD_SOCK;
+    }
+    memset(&ss, 0, sizeof ss);
+    memcpy(&ss, ai->ai_addr, (size_t)ai->ai_addrlen);
+    mcp__sock s = mcp__sock_open(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (s == MCP__BAD_SOCK) {
+        return MCP__BAD_SOCK;
+    }
+    int one = 1;
+    if (ai->ai_family == AF_INET6) {
+        struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&ss;
+        in6->sin6_port = htons(port);
+        /* The default differs by OS: "::" takes IPv4 too wherever the OS can. */
+        int only = IN6_IS_ADDR_UNSPECIFIED(&in6->sin6_addr) ? 0 : 1;
+        (void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&only, sizeof only);
+    } else {
+        ((struct sockaddr_in *)&ss)->sin_port = htons(port);
+    }
+#if defined(_WIN32)
+    (void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
+#else
+    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#endif
+    if (bind(s, (struct sockaddr *)&ss, (mcp__socklen)ai->ai_addrlen) != 0 || listen(s, 128) != 0) {
+        *in_use = mcp__sock_addr_in_use();
+        mcp__sock_close(s);
+        return MCP__BAD_SOCK;
+    }
+    if (!mcp__sock_nonblocking(s)) {
+        mcp__sock_close(s);
+        return MCP__BAD_SOCK;
+    }
+    return s;
+}
+
+static void close_listeners(mcp_http_server *hs)
+{
+    while (hs->nlfd != 0) {
+        mcp__sock_close(hs->lfd[--hs->nlfd]);
+    }
+}
+
+static bool listed_before(const struct addrinfo *res, const struct addrinfo *ai)
+{
+    for (const struct addrinfo *p = res; p != ai; p = p->ai_next) {
+        if (p->ai_family == ai->ai_family && p->ai_addrlen == ai->ai_addrlen &&
+            memcmp(p->ai_addr, ai->ai_addr, (size_t)ai->ai_addrlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Listens on every address of @p res that this machine has, all on one port:
+ * @p port or, if that is 0, the one the OS picks for the first address. A
+ * port that is taken on another address is an error, or with port 0 a reason
+ * to try with a new one.
+ */
+static mcp_status open_listeners(mcp_http_server *hs, const struct addrinfo *res, uint16_t port)
+{
+    for (int tries = 0; tries < 16; tries++) {
+        bool in_use = false;
+        hs->port = port;
+        for (const struct addrinfo *ai = res;
+             ai != NULL && !in_use && hs->nlfd < MCP__HS_MAX_LISTENERS; ai = ai->ai_next) {
+            if ((ai->ai_family != AF_INET && ai->ai_family != AF_INET6) || listed_before(res, ai)) {
+                continue;
+            }
+            mcp__sock s = listen_on(ai, hs->port, &in_use);
+            if (s != MCP__BAD_SOCK) {
+                hs->lfd[hs->nlfd++] = s;
+                if (hs->port == 0) {
+                    hs->port = sock_port(s);
+                }
+            }
+        }
+        if (!in_use && hs->nlfd != 0) {
+            return MCP_OK;
+        }
+        close_listeners(hs);
+        if (!in_use || port != 0) {
+            break;
+        }
+    }
+    return MCP_ERR_IO;
+}
+
 mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options *options,
                                   mcp_http_server **out)
 {
@@ -773,7 +884,7 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
     }
     hs->srv = srv;
     hs->alloc = alloc;
-    hs->lfd = hs->wake_r = hs->wake_w = MCP__BAD_SOCK;
+    hs->wake_r = hs->wake_w = MCP__BAD_SOCK;
     hs->nworkers = o.workers != 0 ? o.workers : 4;
     hs->max_conns = o.max_connections != 0 ? o.max_connections : 256;
     hs->max_header = o.max_header_bytes != 0 ? o.max_header_bytes : (size_t)16 * 1024;
@@ -826,41 +937,9 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
         struct addrinfo *res = NULL;
         if (getaddrinfo(o.host != NULL ? o.host : "127.0.0.1", port, &hints, &res) != 0) {
             st = MCP_ERR_IO;
-        }
-        for (struct addrinfo *ai = res; st == MCP_OK && ai != NULL; ai = ai->ai_next) {
-            mcp__sock s = mcp__sock_open(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-            if (s == MCP__BAD_SOCK) {
-                continue;
-            }
-            int one = 1;
-#if defined(_WIN32)
-            (void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
-#else
-            (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-#endif
-            if (bind(s, ai->ai_addr, (mcp__socklen)ai->ai_addrlen) == 0 && listen(s, 128) == 0 &&
-                mcp__sock_nonblocking(s)) {
-                hs->lfd = s;
-                break;
-            }
-            mcp__sock_close(s);
-        }
-        if (res != NULL) {
+        } else {
+            st = open_listeners(hs, res, o.port);
             freeaddrinfo(res);
-        }
-        if (st == MCP_OK && hs->lfd == MCP__BAD_SOCK) {
-            st = MCP_ERR_IO;
-        }
-    }
-    if (st == MCP_OK) {
-        struct sockaddr_storage ss;
-        socklen_t sl = (socklen_t)sizeof ss;
-        if (getsockname(hs->lfd, (struct sockaddr *)&ss, &sl) == 0) {
-            if (ss.ss_family == AF_INET) {
-                hs->port = ntohs(((struct sockaddr_in *)&ss)->sin_port);
-            } else if (ss.ss_family == AF_INET6) {
-                hs->port = ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
-            }
         }
     }
     if (st != MCP_OK) {
@@ -890,7 +969,7 @@ void mcp_http_server_destroy(mcp_http_server *hs)
         return;
     }
     MCP__ASSERT(mcp__atomic_load(&hs->running) == 0 && "mcp_http_server_destroy while running");
-    mcp__sock_close(hs->lfd);
+    close_listeners(hs);
     mcp__sock_close(hs->wake_r);
     mcp__sock_close(hs->wake_w);
     mcp_http_endpoint_destroy(hs->ep);
@@ -907,10 +986,10 @@ void mcp_http_server_destroy(mcp_http_server *hs)
     mcp__free(alloc, hs);
 }
 
-static void accept_all(mcp_http_server *hs, uint64_t now)
+static void accept_all(mcp_http_server *hs, mcp__sock lfd, uint64_t now)
 {
     while (hs->nconns < hs->max_conns) {
-        mcp__sock s = mcp__sock_accept(hs->lfd);
+        mcp__sock s = mcp__sock_accept(lfd);
         if (s == MCP__BAD_SOCK) {
             if (mcp__sock_would_block()) {
                 return;
@@ -979,12 +1058,12 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
     if (hs == NULL || !mcp__atomic_cas(&hs->running, 0, 1)) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
-    if (hs->lfd == MCP__BAD_SOCK) {
-        /* Stopped before: the listener is closed. */
+    if (hs->nlfd == 0) {
+        /* Stopped before: the listeners are closed. */
         mcp__atomic_store(&hs->running, 0);
         return MCP_ERR_INVALID_ARGUMENT;
     }
-    mcp__pollfd *pfds = mcp__calloc(hs->alloc, hs->max_conns + 2, sizeof *pfds);
+    mcp__pollfd *pfds = mcp__calloc(hs->alloc, hs->max_conns + 1 + hs->nlfd, sizeof *pfds);
     if (pfds == NULL || !start_workers(hs)) {
         mcp__free(hs->alloc, pfds);
         stop_workers(hs);
@@ -1002,8 +1081,7 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
         if (!stopping && mcp__atomic_load(&hs->stop)) {
             stopping = true;
             drain_deadline = now + hs->drain_timeout;
-            mcp__sock_close(hs->lfd);
-            hs->lfd = MCP__BAD_SOCK;
+            close_listeners(hs);
         }
         if (stopping) {
             mcp_http_endpoint_end_subscriptions(hs->ep); /* also those opened since */
@@ -1047,14 +1125,15 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
         pfds[n].fd = hs->wake_r;
         pfds[n].events = POLLIN;
         pfds[n++].revents = 0;
-        size_t lidx = SIZE_MAX;
         uint64_t wait_until = next_keepalive;
-        if (hs->lfd != MCP__BAD_SOCK && hs->nconns < hs->max_conns) {
+        size_t listeners = 0; /* pfds[1] up to pfds[listeners] */
+        if (hs->nlfd != 0 && hs->nconns < hs->max_conns) {
             if (now >= hs->accept_after) {
-                lidx = n;
-                pfds[n].fd = hs->lfd;
-                pfds[n].events = POLLIN;
-                pfds[n++].revents = 0;
+                for (; listeners < hs->nlfd; listeners++) {
+                    pfds[n].fd = hs->lfd[listeners];
+                    pfds[n].events = POLLIN;
+                    pfds[n++].revents = 0;
+                }
             } else if (hs->accept_after < wait_until) {
                 wait_until = hs->accept_after;
             }
@@ -1142,8 +1221,10 @@ mcp_status mcp_http_server_run(mcp_http_server *hs)
                 conn_parse(hs, c, now);
             }
         }
-        if (lidx != SIZE_MAX && pfds[lidx].revents != 0) {
-            accept_all(hs, now);
+        for (size_t k = 0; k < listeners; k++) {
+            if (pfds[k + 1].revents != 0) {
+                accept_all(hs, hs->lfd[k], now);
+            }
         }
         /* Flush eagerly what is ready. */
         for (size_t i = 0; i < hs->nconns; i++) {

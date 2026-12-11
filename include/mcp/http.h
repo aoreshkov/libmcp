@@ -62,8 +62,8 @@ typedef struct mcp_http_options {
     size_t max_body_bytes; /**< Larger bodies get 413. 0: 4 MiB. */
     /**
      * Sessions of session-based revisions: at most this many at once. When
-     * full, the least recently used idle session is ended to make room, else
-     * `initialize` gets 503. 0: 1024.
+     * full, the least recently used idle session is ended to make room, one
+     * of the same principal if it has any, else `initialize` gets 503. 0: 1024.
      */
     size_t max_sessions;
     /**
@@ -199,15 +199,20 @@ typedef struct mcp_http_server mcp_http_server;
 
 typedef struct mcp_http_server_options {
     uint32_t struct_size;
-    const char *host;             /**< Address to bind. NULL: "127.0.0.1". */
+    /**
+     * Address to bind. NULL: "127.0.0.1". For a name, such as "localhost", every
+     * address it resolves to that this machine has. "::" takes IPv4 connections
+     * too, where the OS can.
+     */
+    const char *host;
     uint16_t port;                /**< 0: an ephemeral port (see mcp_http_server_port()). */
     const char *path;             /**< MCP endpoint path. NULL: "/mcp". */
     const mcp_http_options *http; /**< Adapter options, copied by create. NULL: the defaults. */
     unsigned workers;             /**< Handler threads. 0: 4. */
     size_t max_connections;       /**< Further connections wait in the backlog. 0: 256. */
     size_t max_header_bytes;      /**< Request line and headers. 0: 16 KiB. */
-    uint32_t header_timeout_ms;   /**< To receive a complete request. 0: 10 s. */
-    uint32_t idle_timeout_ms;     /**< Keep-alive idle time. 0: 60 s. */
+    uint32_t header_timeout_ms;   /**< To receive a complete request, also the first. 0: 10 s. */
+    uint32_t idle_timeout_ms;     /**< Keep-alive idle time between requests. 0: 60 s. */
     uint32_t sse_keepalive_ms;    /**< Comment interval on open streams. 0: 15 s. */
     uint32_t drain_timeout_ms;    /**< On stop, wait for in-flight responses. 0: 10 s. */
     bool healthz;                 /**< Answer `GET /healthz` with 200. */

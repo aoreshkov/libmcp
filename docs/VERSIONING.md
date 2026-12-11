@@ -23,6 +23,9 @@ libmcp follows [Semantic Versioning 2.0.0](https://semver.org/).
   only that many bytes.
 - One extensible struct never embeds another by value, which would move the outer struct's later
   fields when the inner one grows. It points to it instead, with NULL meaning the defaults.
+- A struct without `struct_size` (such as `mcp_str`, `mcp_implementation`, `mcp_tool_annotations`,
+  `mcp_trace_context` or `mcp_cache_hint`) may be embedded by value or used in arrays, so from 1.0
+  its layout is frozen until the next major release. New members go into the structs that use it.
 - Enum values are never renumbered; new values are appended.
 - Only `mcp_*` symbols are exported; everything else has hidden visibility.
 

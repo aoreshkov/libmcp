@@ -60,7 +60,10 @@ extern char **environ;
 #  endif
 
 /* MCP_HAVE_SPAWN_CHDIR comes from the build's check; the rest covers builds without it. */
-#  if defined(MCP_HAVE_SPAWN_CHDIR) ||                                                             \
+#  if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) &&                                    \
+      __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 101500
+/* Built for a macOS that may not have it: the SDK declares it all the same. */
+#  elif defined(MCP_HAVE_SPAWN_CHDIR) ||                                                           \
       (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))) ||      \
       defined(__APPLE__)
 #    define MCP__HAVE_SPAWN_CHDIR 1
