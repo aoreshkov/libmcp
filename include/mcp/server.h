@@ -378,12 +378,13 @@ MCP_NODISCARD MCP_API mcp_status mcp_server_remove_prompt(mcp_server *srv, mcp_s
  * For a request, zero or more notifications (progress, log) precede exactly
  * one response flagged #MCP_SINK_FINAL, unless the request was cancelled, in
  * which case nothing more is sent. Notifications and responses from the
- * client produce no messages. Deferred requests send from the thread that
- * calls mcp_call_complete(), so a sink shared across exchanges must be
- * thread-safe.
+ * client produce no messages. A batch is one exchange: its responses come
+ * together, as one array flagged #MCP_SINK_FINAL. Deferred requests send
+ * from the thread that calls mcp_call_complete(), so a sink shared across
+ * exchanges must be thread-safe.
  */
 typedef struct mcp_sink {
-    /** One serialized JSON-RPC message, without a trailing newline. */
+    /** One serialized JSON-RPC message or array of responses, without a trailing newline. */
     mcp_status (*send)(void *ctx, mcp_str message, unsigned flags);
     /** The exchange is over; no further calls for it. Optional. */
     void (*done)(void *ctx);
@@ -393,7 +394,12 @@ typedef struct mcp_sink {
 /** One inbound message and the facts the transport knows about it. */
 typedef struct mcp_inbound {
     uint32_t struct_size;
-    mcp_str message;   /**< One complete JSON-RPC message. */
+    /**
+     * One complete JSON-RPC message. In a session of 2025-03-26, the only
+     * revision with batches, it may be an array of 1 to 100 of them. Their
+     * handlers start in order, and the responses wait for the last one.
+     */
+    mcp_str message;
     mcp_str principal; /**< Authenticated caller id, bound into `requestState`. Empty: none. */
     /**
      * Scope of request ids for `notifications/cancelled`, and of

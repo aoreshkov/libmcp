@@ -157,7 +157,8 @@ static size_t check_output(const mcp__buf *out)
         size_t len = (size_t)(nl - line);
         mcp_json_doc *doc = NULL;
         CHECK(mcp_json_parse(line, len, NULL, NULL, &doc, NULL) == MCP_OK);
-        CHECK(mcp_json_type_of(mcp_json_doc_root(doc)) == MCP_JSON_OBJECT);
+        mcp_json_type type = mcp_json_type_of(mcp_json_doc_root(doc));
+        CHECK(type == MCP_JSON_OBJECT || type == MCP_JSON_ARRAY); /* an answered batch */
         mcp_json_doc_free(doc);
         refusals += len == sizeof refusal - 1 && memcmp(line, refusal, len) == 0;
         off += len + 1;

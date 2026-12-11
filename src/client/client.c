@@ -2825,17 +2825,9 @@ static mcp_status handle_server_request(mcp_client *c, uint64_t exchange, mcp_js
     return MCP_OK;
 }
 
-static mcp_status deliver(mcp_client *c, uint64_t exchange, mcp_str message)
+/* Takes doc, which holds one message. */
+static mcp_status deliver_one(mcp_client *c, uint64_t exchange, mcp_json_doc *doc)
 {
-    mcp_json_doc *doc = NULL;
-    mcp_status st = mcp_json_parse(message.ptr, message.len, &c->limits, c->alloc, &doc, NULL);
-    if (st == MCP_ERR_NO_MEMORY) {
-        return st;
-    }
-    if (st != MCP_OK) {
-        mcp__client_warn(c, "dropped a malformed message", (mcp_str){NULL, 0}, mcp_status_str(st));
-        return MCP_OK;
-    }
     mcp__rpc_msg m;
     mcp__rpc_classify(mcp_json_doc_root(doc), &m);
     switch (m.kind) {
@@ -2877,6 +2869,55 @@ static mcp_status deliver(mcp_client *c, uint64_t exchange, mcp_str message)
     }
     mcp_json_doc_free(doc);
     return MCP_OK;
+}
+
+/* Delivers the messages of a batch in order. Each gets a document of its own to keep. */
+static mcp_status deliver_batch(mcp_client *c, uint64_t exchange, const mcp_json *messages)
+{
+    mcp_json_iter it;
+    const mcp_json *m;
+    if (!mcp_json_arr_iter_init(messages, &it)) {
+        return MCP_OK;
+    }
+    while (!c->closing && (m = mcp_json_arr_iter_next(&it)) != NULL) {
+        char *text = NULL;
+        size_t len = 0;
+        mcp_json_doc *doc = NULL;
+        mcp_status st = mcp_json_write(m, c->alloc, &text, &len);
+        if (st == MCP_OK) {
+            st = mcp__client_reparse(c, (mcp_str){text, len}, &doc);
+            mcp_free(c->alloc, text);
+        }
+        if (st == MCP_OK) {
+            st = deliver_one(c, exchange, doc);
+        }
+        if (st == MCP_ERR_NO_MEMORY) {
+            return st;
+        }
+    }
+    return MCP_OK;
+}
+
+static mcp_status deliver(mcp_client *c, uint64_t exchange, mcp_str message)
+{
+    mcp_json_doc *doc = NULL;
+    mcp_status st = mcp_json_parse(message.ptr, message.len, &c->limits, c->alloc, &doc, NULL);
+    if (st == MCP_ERR_NO_MEMORY) {
+        return st;
+    }
+    if (st != MCP_OK) {
+        mcp__client_warn(c, "dropped a malformed message", (mcp_str){NULL, 0}, mcp_status_str(st));
+        return MCP_OK;
+    }
+    /* Only revision 2025-03-26 has batches; anywhere else an array is an invalid message. */
+    if (mcp_json_size(mcp_json_doc_root(doc)) != 0 &&
+        mcp_json_type_of(mcp_json_doc_root(doc)) == MCP_JSON_ARRAY && c->era == MCP__ERA_LEGACY &&
+        str_is(c->version, MCP_PROTOCOL_2025_03_26)) {
+        st = deliver_batch(c, exchange, mcp_json_doc_root(doc));
+        mcp_json_doc_free(doc);
+        return st;
+    }
+    return deliver_one(c, exchange, doc);
 }
 
 mcp_status mcp_client_deliver(mcp_client *c, uint64_t exchange, mcp_str message)

@@ -1335,6 +1335,302 @@ UTEST(server, legacy_session_keeps_the_capabilities_it_was_told)
     mcp_server_destroy(srv);
 }
 
+/* ---- Batches (2025-03-26) --------------------------------------------------- */
+
+#define INIT_AS(version)                                                                           \
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":"     \
+    "\"" version "\",\"capabilities\":{\"elicitation\":{}},\"clientInfo\":{\"name\":\"c\","        \
+    "\"version\":\"1\"}}}"
+#define PING(id) "{\"jsonrpc\":\"2.0\",\"id\":" #id ",\"method\":\"ping\"}"
+#define PONG(id) "{\"jsonrpc\":\"2.0\",\"id\":" #id ",\"result\":{}}"
+#define RUN(id, tool)                                                                              \
+    "{\"jsonrpc\":\"2.0\",\"id\":" #id ",\"method\":\"tools/call\",\"params\":{\"name\":\"" tool   \
+    "\"}}"
+#define CANCEL(id)                                                                                 \
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":" #id   \
+    "}}"
+
+/* A session of the given revision on a server with a few tools; NULL on failure. */
+static mcp_session *batch_session(mcp_server *srv, const char *init)
+{
+    mcp_session *s = NULL;
+    if (mcp_session_create(srv, &s) != MCP_OK) {
+        return NULL;
+    }
+    capture c = {0};
+    (void)legacy_send(srv, s, &c, init);
+    cap_reset(&c);
+    return s;
+}
+
+static mcp_server *batch_server(void)
+{
+    static mcp_status progress[6];
+    mcp_server *srv = new_server(NULL);
+    if (srv == NULL || add_tool(srv, "text", h_text, NULL) != MCP_OK ||
+        add_tool(srv, "pending", h_pending, NULL) != MCP_OK ||
+        add_tool(srv, "ask", h_ask, NULL) != MCP_OK ||
+        add_tool(srv, "progress", h_progress, progress) != MCP_OK ||
+        mcp_server_start(srv) != MCP_OK) {
+        mcp_server_destroy(srv);
+        return NULL;
+    }
+    return srv;
+}
+
+UTEST(server, batch_is_answered_with_one_array)
+{
+    mcp_server *srv = batch_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_session *s = batch_session(srv, INIT_AS("2025-03-26"));
+    ASSERT_TRUE(mcp_session_is_active(s));
+    capture c = {0};
+    ASSERT_EQ(MCP_OK,
+              legacy_send(srv, s, &c,
+                          "[" PING(2) ",{\"jsonrpc\":\"2.0\",\"method\":\"notifications/"
+                                      "initialized\"}," RUN(3, "text") ",7," PING("x") "]"));
+    ASSERT_EQ((size_t)1, c.count);
+    EXPECT_EQ((size_t)1, c.done);
+    EXPECT_EQ(MCP_SINK_FINAL, c.flags[0]);
+    EXPECT_STREQ("[" PONG(2) ",{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":"
+                             "\"text\",\"text\":\"ok\"}]}},{\"jsonrpc\":\"2.0\",\"error\":{"
+                             "\"code\":-32600,\"message\":\"Invalid Request: message must be a "
+                             "JSON object\"}}," PONG("x") "]",
+                 c.msgs[0]);
+    cap_reset(&c);
+    /* One request: an array still. */
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c, "[" PING(4) "]"));
+    ASSERT_EQ((size_t)1, c.count);
+    EXPECT_STREQ("[" PONG(4) "]", c.msgs[0]);
+    cap_reset(&c);
+    /* An error in it is not an error of the batch: no HTTP error status. */
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c, "[[]]"));
+    ASSERT_EQ((size_t)1, c.count);
+    EXPECT_EQ(MCP_SINK_FINAL, c.flags[0]);
+    EXPECT_TRUE(strncmp(c.msgs[0], "[{", 2) == 0);
+    EXPECT_TRUE(strstr(c.msgs[0], "-32600") != NULL);
+    cap_reset(&c);
+    /* Nothing to answer. */
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c,
+                                  "[" CANCEL(9) ",{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}]"));
+    EXPECT_EQ((size_t)0, c.count);
+    EXPECT_EQ((size_t)1, c.done);
+    cap_reset(&c);
+    mcp_session_destroy(s);
+    mcp_server_destroy(srv);
+}
+
+UTEST(server, batch_is_refused_where_there_are_none)
+{
+    mcp_server *srv = batch_server();
+    ASSERT_TRUE(srv != NULL);
+    capture c = {0};
+    /* Other revisions, and a session that is not initialized. */
+    static const char *const inits[] = {INIT_AS("2025-06-18"), INIT_AS("2025-11-25"), PING(1)};
+    for (size_t i = 0; i < sizeof inits / sizeof inits[0]; i++) {
+        mcp_session *s = batch_session(srv, inits[i]);
+        ASSERT_TRUE(s != NULL);
+        ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c, "[" INIT_AS("2025-03-26") "]"));
+        EXPECT_EQ(i < 2, mcp_session_is_active(s));
+        ASSERT_EQ((size_t)1, c.count);
+        EXPECT_TRUE(strstr(c.msgs[0], "batch requests are not supported") != NULL);
+        EXPECT_EQ(MCP_SINK_FINAL | MCP_SINK_REJECTED, c.flags[0]);
+        cap_reset(&c);
+        mcp_session_destroy(s);
+    }
+    ASSERT_EQ(MCP_OK, dispatch(srv, &c, "[" PING(1) "]"));
+    EXPECT_TRUE(strstr(cap_last(&c), "batch requests are not supported") != NULL);
+    cap_reset(&c);
+
+    mcp_session *s = batch_session(srv, INIT_AS("2025-03-26"));
+    ASSERT_TRUE(s != NULL);
+    /* initialize must not be in a batch; the session is initialized already. */
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c, "[" INIT_AS("2025-03-26") "]"));
+    EXPECT_TRUE(strstr(cap_last(&c), "-32600") != NULL);
+    cap_reset(&c);
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c, "[]"));
+    ASSERT_EQ((size_t)1, c.count);
+    EXPECT_TRUE(c.msgs[0][0] == '{');
+    EXPECT_TRUE(strstr(c.msgs[0], "the batch is empty") != NULL);
+    EXPECT_EQ(MCP_SINK_FINAL | MCP_SINK_REJECTED, c.flags[0]);
+    cap_reset(&c);
+    /* 100 messages are taken, 101 are not. */
+    for (size_t n = 100; n <= 101; n++) {
+        static char big[8192];
+        size_t len = 0;
+        for (size_t i = 0; i < n; i++) {
+            len +=
+                (size_t)snprintf(big + len, sizeof big - len, "%c%s", i == 0 ? '[' : ',', PING(5));
+        }
+        (void)snprintf(big + len, sizeof big - len, "]");
+        ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c, big));
+        ASSERT_EQ((size_t)1, c.count);
+        EXPECT_EQ(n == 101, strstr(c.msgs[0], "too many messages in the batch") != NULL);
+        EXPECT_EQ(n == 100, strstr(c.msgs[0], PONG(5)) != NULL);
+        cap_reset(&c);
+    }
+    mcp_session_destroy(s);
+    mcp_server_destroy(srv);
+}
+
+UTEST(server, batch_waits_for_its_last_request)
+{
+    mcp_server *srv = batch_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_session *s = batch_session(srv, INIT_AS("2025-03-26"));
+    ASSERT_TRUE(s != NULL);
+    capture c = {0};
+    ASSERT_EQ(MCP_PENDING, legacy_send(srv, s, &c, "[" RUN(2, "pending") "," PING(3) "]"));
+    EXPECT_EQ((size_t)0, c.count);
+    EXPECT_EQ((size_t)0, c.done);
+    mcp_call_complete(g_pending, MCP_OK);
+    ASSERT_EQ((size_t)1, c.count);
+    EXPECT_EQ((size_t)1, c.done);
+    EXPECT_STREQ("[" PONG(3) ",{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[]}}]",
+                 c.msgs[0]);
+    cap_reset(&c);
+    /* A request cancelled meanwhile is left out, also when nothing else is left. */
+    ASSERT_EQ(MCP_PENDING, legacy_send(srv, s, &c, "[" RUN(4, "pending") "," PING(5) "]"));
+    capture other = {0};
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s, &other, CANCEL(4)));
+    mcp_call_complete(g_pending, MCP_OK);
+    ASSERT_EQ((size_t)1, c.count);
+    EXPECT_STREQ("[" PONG(5) "]", c.msgs[0]);
+    cap_reset(&c);
+    ASSERT_EQ(MCP_PENDING, legacy_send(srv, s, &c, "[" RUN(6, "pending") "," CANCEL(6) "]"));
+    mcp_call_complete(g_pending, MCP_OK);
+    EXPECT_EQ((size_t)0, c.count);
+    EXPECT_EQ((size_t)1, c.done);
+    cap_reset(&c);
+
+    /* Notifications and input requests go out at once, before the array. */
+    ASSERT_EQ(MCP_PENDING,
+              legacy_send(srv, s, &c,
+                          "[{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{"
+                          "\"name\":\"progress\",\"_meta\":{\"progressToken\":\"p\"}}}," RUN(
+                              8, "ask") "]"));
+    ASSERT_GE(c.count, (size_t)2);
+    for (size_t i = 0; i < c.count; i++) {
+        EXPECT_EQ(0u, c.flags[i]);
+        EXPECT_TRUE(c.msgs[i][0] == '{');
+    }
+    EXPECT_TRUE(strstr(c.msgs[0], "notifications/progress") != NULL);
+    EXPECT_TRUE(strstr(cap_last(&c), "elicitation/create") != NULL);
+    size_t before = c.count;
+    /* The answer may come in a batch too. */
+    ASSERT_EQ(MCP_OK, legacy_send(srv, s, &other,
+                                  "[{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1,"
+                                  "\"message\":\"refused\"}}]"));
+    EXPECT_EQ((size_t)0, other.count);
+    ASSERT_EQ(before + 1, c.count);
+    EXPECT_EQ((size_t)1, c.done);
+    EXPECT_EQ(MCP_SINK_FINAL, c.flags[before]);
+    EXPECT_TRUE(strncmp(c.msgs[before], "[{\"jsonrpc\":\"2.0\",\"id\":7,\"result\"", 32) == 0);
+    EXPECT_TRUE(strstr(c.msgs[before], "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\"") != NULL);
+    cap_reset(&c);
+    cap_reset(&other);
+    mcp_session_destroy(s);
+    mcp_server_destroy(srv);
+}
+
+UTEST(server, batch_oom_sweep)
+{
+    long completed = 0;
+    for (long fail = 0; fail < 100000; fail++) {
+        test_alloc ta;
+        test_alloc_init(&ta, fail);
+        mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
+        o.allocator = &ta.base;
+        o.info.name = MCP_STR("t");
+        o.info.version = MCP_STR("1");
+        mcp_server *srv = NULL;
+        if (mcp_server_create(&o, &srv) == MCP_OK) {
+            mcp_session *s = NULL;
+            if (add_tool(srv, "text", h_text, NULL) == MCP_OK && mcp_server_start(srv) == MCP_OK) {
+                s = batch_session(srv, INIT_AS("2025-03-26"));
+            }
+            if (s != NULL && mcp_session_is_active(s)) {
+                capture c = {0};
+                mcp_status st =
+                    legacy_send(srv, s, &c, "[" PING(2) "," RUN(3, "text") "," PING(4) "]");
+                if (st == MCP_ERR_NO_MEMORY) {
+                    ASSERT_EQ((size_t)0, c.count + c.done);
+                } else {
+                    /* Every response gets out, in the array or on its own. */
+                    ASSERT_EQ(MCP_OK, st);
+                    ASSERT_EQ((size_t)1, c.done);
+                    size_t answers = 0;
+                    for (size_t i = 0; i < c.count; i++) {
+                        for (const char *p = c.msgs[i]; (p = strstr(p, "\"jsonrpc\"")) != NULL;
+                             p++) {
+                            answers++;
+                        }
+                    }
+                    ASSERT_GE(answers, ta.failures != 0 ? (size_t)1 : (size_t)3);
+                    ASSERT_LE(answers, (size_t)3);
+                }
+                cap_reset(&c);
+            }
+            mcp_session_destroy(s);
+            mcp_server_destroy(srv);
+        }
+        ASSERT_EQ(0, ta.live);
+        if (ta.failures == 0) {
+            completed = fail;
+            break;
+        }
+    }
+    ASSERT_GT(completed, 10);
+}
+
+#if !defined(_WIN32)
+UTEST(server, batch_completes_from_threads)
+{
+    mcp_server *srv = new_server(NULL);
+    ASSERT_TRUE(srv != NULL);
+    ASSERT_EQ(MCP_OK, add_tool(srv, "bg", h_collect, NULL));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    mcp_session *s = batch_session(srv, INIT_AS("2025-03-26"));
+    ASSERT_TRUE(s != NULL);
+    char body[1024];
+    size_t len = 0;
+    for (int i = 0; i < THREADS; i++) {
+        len += (size_t)snprintf(body + len, sizeof body - len,
+                                "%c{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/call\","
+                                "\"params\":{\"name\":\"bg\"}}",
+                                i == 0 ? '[' : ',', i + 2);
+    }
+    (void)snprintf(body + len, sizeof body - len, "]");
+    locked_capture lc;
+    memset(&lc, 0, sizeof lc);
+    pthread_mutex_init(&lc.lock, NULL);
+    mcp_inbound in = MCP_INBOUND_INIT;
+    in.message = mcp_str_from_cstr(body);
+    in.session = s;
+    mcp_sink sink = {locked_send, locked_done, &lc};
+    g_call_count = 0;
+    ASSERT_EQ(MCP_PENDING, mcp_server_dispatch(srv, &in, &sink));
+    ASSERT_EQ((size_t)THREADS, g_call_count);
+    pthread_t th[THREADS];
+    for (int i = 0; i < THREADS; i++) {
+        ASSERT_EQ(0, pthread_create(&th[i], NULL, complete_thread, g_calls[i]));
+    }
+    for (int i = 0; i < THREADS; i++) {
+        pthread_join(th[i], NULL);
+    }
+    ASSERT_EQ((size_t)1, lc.c.done);
+    ASSERT_EQ((size_t)1, lc.c.count);
+    mcp_json_doc *doc = NULL;
+    ASSERT_EQ(MCP_OK, mcp_json_parse(lc.c.msgs[0], strlen(lc.c.msgs[0]), NULL, NULL, &doc, NULL));
+    EXPECT_EQ((size_t)THREADS, mcp_json_size(mcp_json_doc_root(doc)));
+    mcp_json_doc_free(doc);
+    cap_reset(&lc.c);
+    pthread_mutex_destroy(&lc.lock);
+    mcp_session_destroy(s);
+    mcp_server_destroy(srv);
+}
+#endif
+
 /* Records the subscribe_check calls; refuses everything outside "x://pub". */
 typedef struct sub_seen {
     int calls;

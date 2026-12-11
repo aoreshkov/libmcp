@@ -83,7 +83,8 @@ typedef mcp_status (*mcp_auth_verify_fn)(void *user, mcp_str token, mcp_auth_gra
  * The scopes an operation needs beyond
  * ::mcp_auth_resource_options.required_scopes. @p method is the JSON-RPC
  * method and @p name the tool or prompt name or the resource URI (empty for
- * other methods, for responses and for session streams). Set @p *scopes to an
+ * other methods, for responses and for session streams). Called for each
+ * message of a batch, which needs the scopes of all of them. Set @p *scopes to an
  * array that stays valid until the endpoint is destroyed (or to NULL), and
  * @p *count to its length. Any status other than #MCP_OK answers `500`.
  */

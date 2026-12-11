@@ -152,6 +152,7 @@ typedef struct mcp_client_transport {
  * Hands one inbound JSON-RPC message to the engine. @p exchange is the
  * exchange it arrived on, or 0 when the transport cannot tell (stdio): the
  * engine then correlates by JSON-RPC id, progress token and subscription id.
+ * In a session of 2025-03-26, @p message may be a batch (an array of messages).
  * Malformed or unexpected messages are dropped (and reported through
  * `on_warning`); the return value only reports #MCP_ERR_NO_MEMORY or
  * #MCP_ERR_INVALID_ARGUMENT.

@@ -1,15 +1,19 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * JSON-RPC 2.0 message classification and envelopes (internal), restricted to
- * the MCP profile: ids are strings or integers, params and results are objects,
- * and there is no batching. The one null id accepted is that of an error
- * response to a message whose id could not be read.
+ * the MCP profile: ids are strings or integers, and params and results are
+ * objects. The one null id accepted is that of an error response to a message
+ * whose id could not be read. A batch is not a message: only revision
+ * 2025-03-26 has them, and the engines split them up first.
  */
 #ifndef MCP_JSONRPC_H
 #define MCP_JSONRPC_H
 
 #include "internal.h"
 #include "mcp/json.h"
+
+/* The most messages a batch from a client may hold. */
+#define MCP__BATCH_MAX 100
 
 typedef enum mcp__rpc_kind {
     MCP__RPC_INVALID = 0,

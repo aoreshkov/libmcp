@@ -468,6 +468,84 @@ static bool open_session(mcp_http_endpoint *ep, char *sid)
     return handle(ep, &b, &r) == 202;
 }
 
+#define INIT_BATCHES                                                                               \
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":"     \
+    "\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}"
+#define LEGACY_CALL(id, name)                                                                      \
+    "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"method\":\"tools/call\",\"params\":{\"name\":\"" name    \
+    "\",\"_meta\":{\"progressToken\":\"p\"}}}"
+
+/* A POST of 2025-03-26, which has no MCP-Protocol-Version header. */
+static int post_0326(mcp_http_endpoint *ep, const char *body, const char *sid, const char *authz,
+                     resp *r)
+{
+    req_builder b;
+    rb_legacy(&b, body, NULL);
+    if (sid != NULL) {
+        rb_hdr(&b, "Mcp-Session-Id", sid);
+    }
+    if (authz != NULL) {
+        rb_hdr(&b, "Authorization", authz);
+    }
+    resp_init(r);
+    return handle(ep, &b, r);
+}
+
+UTEST(http_adapter, batches)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_endpoint *ep = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, NULL, &ep));
+    static const char pings[] = "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"},"
+                                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}]";
+    resp r;
+    char sid[33];
+    /* initialize must not be in one, and no session starts. */
+    EXPECT_EQ(400, post_0326(ep, "[" INIT_BATCHES "]", NULL, NULL, &r));
+    EXPECT_EQ((size_t)0, mcp_http_endpoint_session_count(ep));
+    ASSERT_EQ(200, post_0326(ep, INIT_BATCHES, NULL, NULL, &r));
+    ASSERT_TRUE(session_of(&r, sid));
+    EXPECT_EQ(202, post_0326(ep,
+                             "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},"
+                             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/whatever\"}]",
+                             sid, NULL, &r));
+    EXPECT_EQ((size_t)0, r.len);
+    EXPECT_EQ(200, post_0326(ep, pings, sid, NULL, &r));
+    EXPECT_TRUE(strstr(r.headers, "Content-Type: application/json") != NULL);
+    EXPECT_STREQ("[{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}},"
+                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}]",
+                 r.body);
+    EXPECT_EQ(1, r.ended);
+    /* Errors travel as HTTP 200, unless the batch itself is refused. */
+    EXPECT_EQ(200, post_0326(ep, "[{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope\"},5]", sid,
+                             NULL, &r));
+    EXPECT_TRUE(strstr(r.body, "-32601") != NULL);
+    EXPECT_EQ(400, post_0326(ep, "[]", sid, NULL, &r));
+    /* With progress, a stream whose last event is the array. */
+    EXPECT_EQ(200, post_0326(ep, "[" LEGACY_CALL("5", "progress") "," LEGACY_CALL("6", "text") "]",
+                             sid, NULL, &r));
+    EXPECT_TRUE(strstr(r.headers, "Content-Type: text/event-stream") != NULL);
+    EXPECT_TRUE(strncmp(r.body, "event: message\ndata: {", 22) == 0);
+    EXPECT_TRUE(strstr(r.body, "event: message\ndata: [{\"jsonrpc\":\"2.0\",\"id\":5,") != NULL);
+    EXPECT_EQ(1, r.ended);
+    req_builder b;
+    rb_legacy(&b, pings, sid); /* MCP-Protocol-Version: 2025-11-25 */
+    resp_init(&r);
+    EXPECT_EQ(400, handle(ep, &b, &r));
+    EXPECT_TRUE(strstr(r.body, "does not match the session") != NULL);
+    EXPECT_TRUE(r.body[0] == '{');
+
+    /* Another revision refuses them. */
+    ASSERT_TRUE(open_session(ep, sid));
+    rb_legacy(&b, pings, sid);
+    resp_init(&r);
+    EXPECT_EQ(400, handle(ep, &b, &r));
+    EXPECT_TRUE(strstr(r.body, "batch requests are not supported") != NULL);
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
 UTEST(http_adapter, legacy_sessions)
 {
     mcp_server *srv = make_server();
@@ -1457,6 +1535,11 @@ static mcp_status op_scopes(void *ctx, mcp_str method, mcp_str name, const mcp_s
 {
     (void)ctx;
     static const mcp_str tools[] = {MCP_STR_INIT("mcp:tools")};
+    static const mcp_str prompts[] = {MCP_STR_INIT("mcp:prompts")};
+    if (mcp_str_eq(method, MCP_STR("prompts/get"))) {
+        *scopes = prompts;
+        *count = 1;
+    }
     if (mcp_str_eq(method, MCP_STR("tools/call")) && mcp_str_eq(name, MCP_STR("text"))) {
         *scopes = tools;
         *count = 1;
@@ -1643,6 +1726,65 @@ UTEST(http_auth, challenges_and_grants)
     resp_init(&r);
     EXPECT_EQ(MCP_OK, mcp_http_endpoint_metadata(ep, &b.req, &res));
     EXPECT_EQ(404, r.status);
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+UTEST(http_auth, batches_need_the_scopes_of_everything_in_them)
+{
+    mcp_server *srv = make_auth_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_auth_resource_options a = auth_options();
+    mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
+    o.auth = &a;
+    mcp_http_endpoint *ep = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &ep));
+    static const char *const refused[] = {
+        "[" LEGACY_CALL("2", "text") "]",
+        "[" LEGACY_CALL("2", "whoami") "," LEGACY_CALL("3", "text") "]",
+        "[" LEGACY_CALL("2", "text") "," LEGACY_CALL("3", "whoami") "]",
+        "[1,{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}," LEGACY_CALL(
+            "3", "text") "]",
+    };
+    static const char both[] = "[" LEGACY_CALL("2", "whoami") "," LEGACY_CALL("3", "text") "]";
+    resp r;
+    char sid[33];
+    ASSERT_EQ(200, post_0326(ep, INIT_BATCHES, NULL, "Bearer bob", &r)); /* mcp:read only */
+    ASSERT_TRUE(session_of(&r, sid));
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        EXPECT_EQ(403, post_0326(ep, refused[i], sid, "Bearer bob", &r));
+        EXPECT_TRUE(strstr(r.headers, "error=\"insufficient_scope\", "
+                                      "scope=\"mcp:read mcp:tools\"") != NULL);
+        EXPECT_TRUE(strstr(r.body, "\"result\"") == NULL);
+    }
+    /* The challenge names the scopes of all of them, once each. */
+    EXPECT_EQ(
+        403,
+        post_0326(
+            ep,
+            "[" LEGACY_CALL(
+                "2", "text") ",{\"jsonrpc\":\"2.0\",\"id\":3,"
+                             "\"method\":\"prompts/get\",\"params\":{\"name\":\"p\"}}," LEGACY_CALL(
+                                 "4", "text") "]",
+            sid, "Bearer bob", &r));
+    EXPECT_TRUE(strstr(r.headers, "scope=\"mcp:read mcp:tools mcp:prompts\"") != NULL);
+    EXPECT_EQ(200, post_0326(ep, "[" LEGACY_CALL("2", "whoami") "]", sid, "Bearer bob", &r));
+    EXPECT_TRUE(strstr(r.body, "bob|0|0") != NULL);
+    /* More messages than a batch may hold: the scopes are not looked at, and nothing runs. */
+    static char big[16384];
+    size_t len = 0;
+    for (int i = 0; i < 101; i++) {
+        len += (size_t)snprintf(big + len, sizeof big - len, "%c%s", i == 0 ? '[' : ',',
+                                LEGACY_CALL("2", "text"));
+    }
+    (void)snprintf(big + len, sizeof big - len, "]");
+    EXPECT_EQ(400, post_0326(ep, big, sid, "Bearer bob", &r));
+    EXPECT_TRUE(strstr(r.body, "\"result\"") == NULL);
+
+    ASSERT_EQ(200, post_0326(ep, INIT_BATCHES, NULL, "Bearer good", &r));
+    ASSERT_TRUE(session_of(&r, sid));
+    EXPECT_EQ(200, post_0326(ep, both, sid, "Bearer good", &r));
+    EXPECT_TRUE(strstr(r.body, "alice|1|0") != NULL);
     mcp_http_endpoint_destroy(ep);
     mcp_server_destroy(srv);
 }
