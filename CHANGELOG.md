@@ -40,6 +40,7 @@ Migration notes for code written against earlier snapshots of `main`:
   then closed once. Messages the server has not read are queued up to 32 MiB; past that, sends
   fail with `MCP_ERR_LIMIT_EXCEEDED`. When the server stops reading its stdin, sends fail with
   `MCP_ERR_IO` but its output is still read until it ends, so answers it already wrote arrive.
+  On macOS such a send no longer ends the process with `SIGPIPE`.
   The `cwd` option works wherever the C library has `posix_spawn_file_actions_addchdir_np`
   (now found by the build, so also musl and FreeBSD); elsewhere it is `MCP_ERR_UNSUPPORTED`.
 - `mcp_stdio_serve()` answers every line longer than `max_line_bytes` with -32600, also one that

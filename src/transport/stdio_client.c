@@ -909,9 +909,21 @@ static bool set_flags(int fd, bool nonblock)
     return true;
 }
 
+/* Turns SIGPIPE off for writes to fd where the system can (macOS, NetBSD). */
+static void no_sigpipe(int fd)
+{
+#  if defined(F_SETNOSIGPIPE)
+    (void)fcntl(fd, F_SETNOSIGPIPE, 1); /* on failure write_nosigpipe() still tries */
+#  else
+    (void)fd;
+#  endif
+}
+
 /*
  * Writes without letting SIGPIPE kill the process if the server is gone:
- * SIGPIPE is blocked for the write and a signal it raised is consumed.
+ * SIGPIPE is blocked for the write and a signal it raised is consumed. That
+ * is enough where the signal goes to the writing thread; where it goes to the
+ * process (macOS), another thread could take it, so no_sigpipe() is used too.
  */
 static ssize_t write_nosigpipe(int fd, const void *buf, size_t len)
 {
@@ -1194,6 +1206,8 @@ static mcp_status init_platform(stdio_tr *t, const mcp_stdio_client_options *o)
     if (st != MCP_OK) {
         mcp__buf_dispose(&t->in);
         mcp__buf_dispose(&t->out);
+    } else {
+        no_sigpipe(t->wfd);
     }
     return st;
 }
