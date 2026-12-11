@@ -204,12 +204,14 @@ UTEST(json, duplicate_keys)
     ASSERT_EQ(MCP_OK, parse_status("{\"a\":1,\"A\":2,\"ab\":3}"));
 
     /* Larger objects take the sort-based path. */
-    char big[512];
-    int o = snprintf(big, sizeof big, "{");
+    char big[512] = "{";
     for (int i = 0; i < 20; i++) {
-        o += snprintf(big + o, sizeof big - (size_t)o, "%s\"k%d\":%d", i ? "," : "", i, i);
+        char member[32];
+        snprintf(member, sizeof member, "%s\"k%d\":%d", i ? "," : "", i, i);
+        ASSERT_LT(strlen(big) + strlen(member) + 1, sizeof big);
+        strcat(big, member);
     }
-    snprintf(big + o, sizeof big - (size_t)o, "}");
+    strcat(big, "}");
     ASSERT_EQ(MCP_OK, parse_status(big));
     big[strlen(big) - 1] = '\0';
     strcat(big, ",\"k7\":0}");

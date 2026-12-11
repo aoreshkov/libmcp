@@ -11,6 +11,20 @@ static mcp__uritemplate *compile(const char *t)
     return mcp__uritemplate_compile(NULL, mcp_str_from_cstr(t), &ut) == MCP_OK ? ut : NULL;
 }
 
+/* Appends s and a terminator; false when they do not fit. */
+static bool append(char *out, size_t cap, size_t *used, mcp_str s)
+{
+    if (s.len >= cap - *used) {
+        return false;
+    }
+    if (s.len != 0) { /* s.ptr may be NULL */
+        memcpy(out + *used, s.ptr, s.len);
+    }
+    *used += s.len;
+    out[*used] = '\0';
+    return true;
+}
+
 /* Matches uri against tmpl; writes "name=value;" for each defined variable. */
 static bool match_str(const char *tmpl, const char *uri, char *out, size_t cap)
 {
@@ -26,9 +40,8 @@ static bool match_str(const char *tmpl, const char *uri, char *out, size_t cap)
         if (!vars[i].defined) {
             continue;
         }
-        int n = snprintf(out + used, cap - used, "%.*s=%.*s;", (int)vars[i].name.len,
-                         vars[i].name.ptr, (int)vars[i].value.len, vars[i].value.ptr);
-        used += (size_t)n;
+        ok = append(out, cap, &used, vars[i].name) && append(out, cap, &used, MCP_STR("=")) &&
+             append(out, cap, &used, vars[i].value) && append(out, cap, &used, MCP_STR(";"));
     }
     mcp__uritemplate_free(t);
     return ok;

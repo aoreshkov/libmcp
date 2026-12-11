@@ -32,10 +32,10 @@ static void tclose(tsock s)
 }
 #else
 #  include <arpa/inet.h>
+#  include <fcntl.h>
 #  include <netinet/in.h>
 #  include <signal.h>
 #  include <sys/socket.h>
-#  include <sys/stat.h>
 #  include <unistd.h>
 typedef int tsock;
 #  define TBAD (-1)
@@ -512,11 +512,12 @@ UTEST(oauth_loopback, launches_xdg_open)
     (void)snprintf(script, sizeof script, "%s/xdg-open", dir);
     (void)snprintf(opened, sizeof opened, "%s/opened", dir);
     (void)snprintf(tmp, sizeof tmp, "%s/opened.tmp", dir);
-    FILE *f = fopen(script, "w");
+    int fd = open(script, O_WRONLY | O_CREAT | O_EXCL, 0700);
+    ASSERT_GE(fd, 0);
+    FILE *f = fdopen(fd, "w");
     ASSERT_TRUE(f != NULL);
     (void)fprintf(f, "#!/bin/sh\nprintf '%%s' \"$1\" > '%s' && mv '%s' '%s'\n", tmp, tmp, opened);
     (void)fclose(f);
-    ASSERT_EQ(0, chmod(script, 0700));
 
     const char *old = getenv("PATH");
     char *saved = old != NULL ? strdup(old) : NULL;

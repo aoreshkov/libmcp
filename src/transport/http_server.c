@@ -935,7 +935,9 @@ mcp_status mcp_http_server_create(mcp_server *srv, const mcp_http_server_options
         hints.ai_socktype = SOCK_STREAM;
         hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
         struct addrinfo *res = NULL;
-        if (getaddrinfo(o.host != NULL ? o.host : "127.0.0.1", port, &hints, &res) != 0) {
+        const char *host = o.host != NULL ? o.host : "127.0.0.1";
+        int gai = getaddrinfo(host, port, &hints, &res);
+        if (gai != 0) {
             st = MCP_ERR_IO;
         } else {
             st = open_listeners(hs, res, o.port);
