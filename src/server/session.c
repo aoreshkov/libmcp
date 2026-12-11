@@ -129,10 +129,10 @@ void mcp_session_destroy(mcp_session *s)
     mcp_server *srv = s->srv;
     mcp__spin_lock(&s->lock);
     s->closed = true;
-    s->notify = (mcp_sink){NULL, NULL, NULL};
     mcp_call *chain = cancel_locked(s, NULL);
     mcp__spin_unlock(&s->lock);
     resume_chain(chain);
+    mcp_session_set_sink(s, NULL);
 
     bool linked = false;
     mcp__spin_lock(&srv->sessions_lock);
@@ -162,12 +162,21 @@ void mcp_session_set_sink(mcp_session *s, const mcp_sink *sink)
         return;
     }
     mcp__spin_lock(&s->lock);
-    if (sink != NULL && sink->send != NULL && !s->closed) {
-        s->notify = *sink;
-    } else {
-        s->notify = (mcp_sink){NULL, NULL, NULL};
+    unsigned old = s->notify_at;
+    while (mcp__atomic_load(&s->notify_users[1 - old]) != 0) {
+        /* Another thread is replacing the sink too, and waits for its senders. */
+        mcp__spin_unlock(&s->lock);
+        mcp__cpu_relax();
+        mcp__spin_lock(&s->lock);
+        old = s->notify_at;
     }
+    bool set = sink != NULL && sink->send != NULL && !s->closed;
+    s->notify[1 - old] = set ? *sink : (mcp_sink){NULL, NULL, NULL};
+    s->notify_at = 1 - old;
     mcp__spin_unlock(&s->lock);
+    while (mcp__atomic_load(&s->notify_users[old]) != 0) {
+        mcp__cpu_relax(); /* the engine cannot sleep */
+    }
 }
 
 bool mcp_session_is_active(const mcp_session *s)
@@ -659,24 +668,24 @@ static mcp_status notification_text(mcp_server *srv, mcp_str method, const mcp_j
     return st;
 }
 
-static void send_text_locked(mcp_session *s, mcp_str text)
+/* Sends on the session's unsolicited channel, if it has one; with a uri, only if the session
+   subscribed to it. Not under the lock: the sink may block. */
+static void send_text(mcp_session *s, mcp_str text, const mcp_str *uri)
 {
-    if (s->notify.send != NULL && s->active && !s->closed) {
-        (void)s->notify.send(s->notify.ctx, text, 0);
-    }
-}
-
-void mcp__session_notify(mcp_session *s, mcp_str method, const mcp_json *params)
-{
-    char *text = NULL;
-    size_t len = 0;
-    if (notification_text(s->srv, method, params, &text, &len) != MCP_OK) {
-        return;
-    }
+    size_t at = 0;
     mcp__spin_lock(&s->lock);
-    send_text_locked(s, (mcp_str){text, len});
+    unsigned slot = s->notify_at;
+    mcp_sink sink = s->notify[slot];
+    bool send = sink.send != NULL && s->active && !s->closed &&
+                (uri == NULL || watches_locked(s, *uri, &at));
+    if (send) {
+        mcp__atomic_add(&s->notify_users[slot], 1);
+    }
     mcp__spin_unlock(&s->lock);
-    mcp_free(s->srv->alloc, text);
+    if (send) {
+        (void)sink.send(sink.ctx, text, 0);
+        mcp__atomic_add(&s->notify_users[slot], -1);
+    }
 }
 
 /* References to every active session, for sending outside the server lock. */
@@ -730,9 +739,7 @@ mcp_status mcp__sessions_list_changed(mcp_server *srv, unsigned lists)
         mcp_status st =
             notification_text(srv, mcp_str_from_cstr(kinds[i].method), NULL, &text, &len);
         for (size_t k = 0; st == MCP_OK && k < n; k++) {
-            mcp__spin_lock(&v[k]->lock);
-            send_text_locked(v[k], (mcp_str){text, len});
-            mcp__spin_unlock(&v[k]->lock);
+            send_text(v[k], (mcp_str){text, len}, NULL);
         }
         mcp_free(srv->alloc, text);
         if (st != MCP_OK) {
@@ -771,12 +778,7 @@ mcp_status mcp__sessions_resource_updated(mcp_server *srv, mcp_str uri)
     }
     for (size_t k = 0; k < n; k++) {
         if (st == MCP_OK) {
-            size_t at = 0;
-            mcp__spin_lock(&v[k]->lock);
-            if (watches_locked(v[k], uri, &at)) {
-                send_text_locked(v[k], (mcp_str){text, len});
-            }
-            mcp__spin_unlock(&v[k]->lock);
+            send_text(v[k], (mcp_str){text, len}, &uri);
         }
         mcp__session_unref(v[k]);
     }

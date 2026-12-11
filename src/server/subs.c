@@ -3,10 +3,11 @@
  * subscriptions/listen: long-lived exchanges that receive list-changed,
  * resource-updated and (Tasks extension) task status notifications.
  *
- * Locking: a subscription's spinlock is held while anything is sent on it and
- * guards `ended`, so nothing follows the final message or `done`. The server
- * list (srv->subs_lock) and the connection list (conn->lock) are only ever
- * taken while holding the subscription lock during setup, never the reverse.
+ * Sinks may block, so nothing is sent under a lock. A thread that sends counts
+ * itself in `busy` first, which it cannot once the subscription has `ended`;
+ * whoever brings `busy` to 0 finishes the exchange, so nothing follows the
+ * final response or `done`. The server list (srv->subs_lock) is taken while
+ * holding the subscription lock during setup, never the reverse.
  */
 #include "jsonrpc.h"
 #include "server_internal.h"
@@ -27,7 +28,8 @@ static void sub_unref(mcp__sub *s)
     mcp__conn_unref(conn);
 }
 
-/* Builds a notification for subscription s; `params` may be NULL. Sends under s->lock. */
+/* Builds a notification for subscription s; `params` may be NULL. Between sub_begin() and
+   sub_end(). */
 static void sub_send(mcp__sub *s, mcp_json_builder *b, mcp_str method, mcp_json_mut *params,
                      unsigned flags)
 {
@@ -46,7 +48,63 @@ static void sub_send(mcp__sub *s, mcp_json_builder *b, mcp_str method, mcp_json_
     }
 }
 
-/* Ends s once: optional final response, unlink everywhere, done, drop the open reference. */
+/* The exchange of an ended subscription is over: final response if graceful, done, and the
+   open reference. */
+static void sub_finish(mcp__sub *s)
+{
+    mcp_server *srv = s->srv;
+    mcp_json_builder *b = NULL;
+    if (s->graceful && mcp_json_builder_create(srv->alloc, &b) == MCP_OK) {
+        mcp_json_mut *res = mcp_json_mut_object(b);
+        mcp_json_mut *meta = mcp_json_mut_object(b);
+        if (mcp_json_mut_obj_put(b, res, MCP_STR("resultType"),
+                                 mcp_json_mut_string(b, MCP_STR(MCP_RESULT_TYPE_COMPLETE))) ==
+                MCP_OK &&
+            mcp_json_mut_obj_put(b, meta, MCP_STR(MCP_META_SUBSCRIPTION_ID),
+                                 mcp_json_mut_copy(b, s->id)) == MCP_OK) {
+            meta = mcp__result_meta(srv, b, meta);
+            if (meta != NULL && mcp_json_mut_obj_put(b, res, MCP_STR("_meta"), meta) == MCP_OK) {
+                mcp__send_and_free(&s->sink, b, mcp__rpc_result(b, s->id, res), MCP_SINK_FINAL,
+                                   srv->alloc);
+            }
+        }
+        mcp_json_builder_free(b);
+    }
+    if (s->listed) {
+        mcp__spin_lock(&srv->subs_lock);
+        srv->sub_count--;
+        mcp__spin_unlock(&srv->subs_lock);
+    }
+    if (s->conn != NULL) {
+        mcp__atomic_add(&s->conn->inflight, -1);
+    }
+    if (s->sink.done != NULL) {
+        s->sink.done(s->sink.ctx);
+    }
+    sub_unref(s);
+}
+
+/* Sending on s starts (false: it has ended, or is about to) and is over. */
+static bool sub_begin(mcp__sub *s)
+{
+    mcp__spin_lock(&s->lock);
+    bool open = !s->ended;
+    if (open) {
+        mcp__atomic_add(&s->busy, 1);
+    }
+    mcp__spin_unlock(&s->lock);
+    return open;
+}
+
+static void sub_end(mcp__sub *s)
+{
+    if (mcp__atomic_add(&s->busy, -1) == 0) {
+        sub_finish(s);
+    }
+}
+
+/* Ends s once: unlinks it everywhere and finishes it, unless another thread is sending on it;
+   then that one does. */
 static void sub_terminate(mcp__sub *s, bool graceful)
 {
     mcp_server *srv = s->srv;
@@ -56,26 +114,7 @@ static void sub_terminate(mcp__sub *s, bool graceful)
         return;
     }
     s->ended = true;
-    if (graceful) {
-        mcp_json_builder *b = NULL;
-        if (mcp_json_builder_create(srv->alloc, &b) == MCP_OK) {
-            mcp_json_mut *res = mcp_json_mut_object(b);
-            mcp_json_mut *meta = mcp_json_mut_object(b);
-            if (mcp_json_mut_obj_put(b, res, MCP_STR("resultType"),
-                                     mcp_json_mut_string(b, MCP_STR(MCP_RESULT_TYPE_COMPLETE))) ==
-                    MCP_OK &&
-                mcp_json_mut_obj_put(b, meta, MCP_STR(MCP_META_SUBSCRIPTION_ID),
-                                     mcp_json_mut_copy(b, s->id)) == MCP_OK) {
-                meta = mcp__result_meta(srv, b, meta);
-                if (meta != NULL &&
-                    mcp_json_mut_obj_put(b, res, MCP_STR("_meta"), meta) == MCP_OK) {
-                    mcp__send_and_free(&s->sink, b, mcp__rpc_result(b, s->id, res), MCP_SINK_FINAL,
-                                       srv->alloc);
-                }
-            }
-            mcp_json_builder_free(b);
-        }
-    }
+    s->graceful = graceful;
     mcp__spin_unlock(&s->lock);
 
     mcp__spin_lock(&srv->subs_lock);
@@ -89,7 +128,6 @@ static void sub_terminate(mcp__sub *s, bool graceful)
             s->next->prev = s->prev;
         }
         s->in_server = false;
-        srv->sub_count--;
         if (s->task_count != 0) {
             mcp__atomic_add(&srv->task_subs, -1);
         }
@@ -111,12 +149,8 @@ static void sub_terminate(mcp__sub *s, bool graceful)
             s->in_conn = false;
         }
         mcp__spin_unlock(&conn->lock);
-        mcp__atomic_add(&conn->inflight, -1);
     }
-    if (s->sink.done != NULL) {
-        s->sink.done(s->sink.ctx);
-    }
-    sub_unref(s);
+    sub_end(s);
 }
 
 void mcp__sub_end_chain(mcp__sub *chain, bool graceful)
@@ -233,6 +267,7 @@ static mcp_status parse_filter(mcp__sub *s, const mcp_json *filter, const mcp_in
                 memcpy(st->id, id.ptr, 32); /* a task id has 32 characters */
                 st->id[32] = '\0';
                 st->version = 0;
+                st->sending = st->again = false;
                 MCP__TRY(mcp_json_mut_arr_push(b, arr, mcp_json_mut_string(b, id)));
             }
             MCP__TRY(mcp_json_mut_obj_put(b, ack, MCP_STR("taskIds"), arr));
@@ -244,21 +279,34 @@ static mcp_status parse_filter(mcp__sub *s, const mcp_json *filter, const mcp_in
 /* Sends the current state of the subscription's i-th task, unless a newer one went out. */
 static void send_task(mcp__sub *s, size_t i)
 {
-    mcp_json_builder *b = NULL;
-    if (mcp_json_builder_create(s->srv->alloc, &b) != MCP_OK) {
+    mcp__sub_task *st = &s->tasks[i];
+    if (!sub_begin(s)) {
         return;
     }
-    mcp_json_mut *params = NULL;
-    uint64_t version = 0;
-    if (mcp__task_render(s->srv, (mcp_str){s->tasks[i].id, 32}, b, &params, &version) == MCP_OK) {
-        mcp__spin_lock(&s->lock);
-        if (!s->ended && version > s->tasks[i].version) {
-            s->tasks[i].version = version;
-            sub_send(s, b, MCP_STR(MCP_NOTIFICATION_TASKS), params, 0);
+    mcp__spin_lock(&s->lock);
+    bool more = !st->sending; /* one thread at a time, or states could pass each other */
+    st->again = !more;
+    st->sending = true;
+    mcp__spin_unlock(&s->lock);
+    while (more) {
+        mcp_json_builder *b = NULL;
+        if (mcp_json_builder_create(s->srv->alloc, &b) == MCP_OK) {
+            mcp_json_mut *params = NULL;
+            uint64_t version = 0;
+            if (mcp__task_render(s->srv, (mcp_str){st->id, 32}, b, &params, &version) == MCP_OK &&
+                version > st->version) {
+                st->version = version;
+                sub_send(s, b, MCP_STR(MCP_NOTIFICATION_TASKS), params, 0);
+            }
+            mcp_json_builder_free(b);
         }
+        mcp__spin_lock(&s->lock);
+        more = st->again && !s->ended;
+        st->again = false;
+        st->sending = more;
         mcp__spin_unlock(&s->lock);
     }
-    mcp_json_builder_free(b);
+    sub_end(s);
 }
 
 mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **doc,
@@ -273,6 +321,7 @@ mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **d
     s->sink = *sink;
     s->id = id;
     mcp__atomic_store(&s->refs, 1);
+    mcp__atomic_store(&s->busy, 2); /* open, and sending the acknowledgement */
     mcp_json_builder *b = NULL;
     mcp_status st = mcp_arena_create(srv->alloc, 512, 0, &s->arena);
     if (st == MCP_OK) {
@@ -292,7 +341,6 @@ mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **d
     s->doc = *doc; /* owns id from here on */
     *doc = NULL;
 
-    mcp__spin_lock(&s->lock);
     if (conn != NULL) {
         mcp__spin_lock(&conn->lock);
         bool open = !conn->closed;
@@ -310,8 +358,6 @@ mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **d
         mcp__spin_unlock(&conn->lock);
         if (!open) {
             /* The connection is going away: the request counts as cancelled. */
-            s->ended = true;
-            mcp__spin_unlock(&s->lock);
             mcp_json_builder_free(b);
             if (sink->done != NULL) {
                 sink->done(sink->ctx);
@@ -327,33 +373,30 @@ mcp_status mcp__sub_open(mcp_server *srv, const mcp_sink *sink, mcp_json_doc **d
         sub_send(s, b, MCP_STR(MCP_NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED), ack_params, 0);
     }
     mcp_json_builder_free(b);
-    mcp__spin_lock(&srv->subs_lock);
-    s->next = srv->subs;
-    if (srv->subs != NULL) {
-        srv->subs->prev = s;
+    mcp__spin_lock(&s->lock);
+    if (!s->ended) { /* not cancelled meanwhile */
+        mcp__spin_lock(&srv->subs_lock);
+        s->next = srv->subs;
+        if (srv->subs != NULL) {
+            srv->subs->prev = s;
+        }
+        srv->subs = s;
+        s->in_server = true;
+        s->listed = true;
+        srv->sub_count++;
+        if (s->task_count != 0) {
+            mcp__atomic_add(&srv->task_subs, 1);
+        }
+        mcp__spin_unlock(&srv->subs_lock);
     }
-    srv->subs = s;
-    s->in_server = true;
-    srv->sub_count++;
-    /* Once visible, a concurrent cancel can end and free the subscription, so
-       the task snapshot below needs its own reference, taken while the
-       subscription is still ours alone. */
-    size_t task_count = s->task_count;
-    if (task_count != 0) {
-        mcp__atomic_add(&srv->task_subs, 1);
-        mcp__atomic_add(&s->refs, 1);
-    }
-    mcp__spin_unlock(&srv->subs_lock);
     mcp__spin_unlock(&s->lock);
     /* Each task's current state, rendered after the subscription became
        visible: a change from now on is sent too, and the versions keep the
        older of two states from following the newer. */
-    if (task_count != 0) {
-        for (size_t i = 0; i < task_count; i++) {
-            send_task(s, i);
-        }
-        sub_unref(s);
+    for (size_t i = 0; i < s->task_count; i++) {
+        send_task(s, i);
     }
+    sub_end(s); /* may free it */
     return MCP_PENDING;
 }
 
@@ -427,11 +470,10 @@ mcp_status mcp_server_notify_list_changed(mcp_server *srv, unsigned lists)
         for (size_t k = 0; k < n; k++) {
             mcp_json_builder *b = NULL;
             if (mcp_json_builder_create(srv->alloc, &b) == MCP_OK) {
-                mcp__spin_lock(&v[k]->lock);
-                if (!v[k]->ended) {
+                if (sub_begin(v[k])) {
                     sub_send(v[k], b, mcp_str_from_cstr(kinds[i].method), NULL, 0);
+                    sub_end(v[k]);
                 }
-                mcp__spin_unlock(&v[k]->lock);
                 mcp_json_builder_free(b);
             } else {
                 st = MCP_ERR_NO_MEMORY;
@@ -471,11 +513,10 @@ mcp_status mcp_server_notify_resource_updated(mcp_server *srv, mcp_str uri)
             mcp_json_mut *params = mcp_json_mut_object(b);
             if (mcp_json_mut_obj_put(b, params, MCP_STR("uri"), mcp_json_mut_string(b, uri)) ==
                 MCP_OK) {
-                mcp__spin_lock(&v[k]->lock);
-                if (!v[k]->ended) {
+                if (sub_begin(v[k])) {
                     sub_send(v[k], b, MCP_STR(MCP_NOTIFICATION_RESOURCES_UPDATED), params, 0);
+                    sub_end(v[k]);
                 }
-                mcp__spin_unlock(&v[k]->lock);
             }
             mcp_json_builder_free(b);
         } else {

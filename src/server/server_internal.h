@@ -109,7 +109,12 @@ struct mcp_session {
     unsigned server_caps;  /* MCP__SCAP_* advertised in the initialize result */
     mcp__atomic log_level; /* logging/setLevel threshold */
     mcp__atomic next_request_id;
-    mcp_sink notify;   /* unsolicited messages; send NULL when unset */
+    /* Unsolicited messages go to notify[notify_at] (send NULL when unset). Senders are
+       counted in its notify_users, under the lock, and send after releasing it; so whoever
+       replaces the sink takes the other slot and waits for this one's senders. */
+    mcp_sink notify[2];
+    mcp__atomic notify_users[2];
+    unsigned notify_at;
     mcp_call *calls;   /* in flight, for notifications/cancelled */
     mcp_call *waiting; /* legacy calls awaiting client responses (wnext chain) */
     char **uris;       /* resources/subscribe, owned copies */
@@ -166,7 +171,9 @@ struct mcp_conn {
 /* A task a subscription follows. */
 typedef struct mcp__sub_task {
     char id[33];
-    uint64_t version; /* of the last state sent; guarded by the subscription's lock */
+    uint64_t version; /* of the last state sent; only the sender uses it */
+    bool sending;     /* a thread is sending its state; guarded by the subscription's lock */
+    bool again;       /* it changed meanwhile: that thread sends once more; likewise */
 } mcp__sub_task;
 
 /* An open subscriptions/listen exchange. */
@@ -182,14 +189,17 @@ struct mcp__sub {
     mcp__sub_task *tasks; /* honored taskIds, in arena */
     size_t task_count;
     unsigned lists;     /* honored ::mcp_list bits */
-    mcp__spinlock lock; /* held while sending; guards ended */
-    mcp__atomic refs;   /* 1 while open, +1 per notifier holding it */
+    mcp__spinlock lock; /* guards ended; never held while sending */
+    mcp__atomic busy;   /* 1 until ended, +1 per thread sending: at 0 the exchange is over */
+    mcp__atomic refs;   /* 1 until the exchange is over, +1 per thread holding it */
     mcp__sub *prev;     /* server list, guarded by srv->subs_lock */
     mcp__sub *next;
     mcp__sub *cprev; /* connection list, guarded by conn->lock */
     mcp__sub *cnext;
-    bool ended;     /* guarded by lock */
+    bool ended;     /* guarded by lock: nobody starts sending any more */
+    bool graceful;  /* set with ended: finish with a response */
     bool in_server; /* guarded by srv->subs_lock */
+    bool listed;    /* counted in srv->sub_count */
     bool in_conn;   /* guarded by conn->lock */
 };
 
@@ -372,8 +382,6 @@ MCP__HIDDEN void mcp__session_abandon(mcp_call *call);
 /* A response from the client to a server-to-client request. */
 MCP__HIDDEN void mcp__session_deliver(mcp_session *s, const mcp_json *id, const mcp_json *result,
                                       const mcp_json *error);
-/* Sends a notification on the session's unsolicited channel, if it has one. */
-MCP__HIDDEN void mcp__session_notify(mcp_session *s, mcp_str method, const mcp_json *params);
 /* Legacy calls: the handler's status after a round; takes over the handler's reference. */
 MCP__HIDDEN void mcp__call_settle(mcp_call *call, mcp_status status);
 /* Legacy: send list_changed / resources/updated to subscribed sessions. */

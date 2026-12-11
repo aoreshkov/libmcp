@@ -466,7 +466,6 @@ static mcp_status sink_send(void *ctx, mcp_str message, unsigned flags)
     mcp_http_exchange *x = ctx;
     mcp_status st = MCP_OK;
     mcp_header hv[MCP__ARRAY_LEN(sse_headers) + 1];
-    /* Before x->mu: the session lock may be held while a session stream's mutex is taken. */
     bool with_session = x->provisional && mcp_session_is_active(x->session);
     mcp__mutex_lock(&x->mu);
     if (x->closed || x->ended) {

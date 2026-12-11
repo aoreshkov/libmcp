@@ -44,6 +44,12 @@ Migration notes for code written against earlier snapshots of `main`:
   request's timeout, or forever without one. Answer the input request, then wait again.
 - A caller that reaches the task limit gets the place of its oldest cancelled task whose handler
   has returned, so `tasks/get` may answer "Task not found" for that one before its TTL has passed.
+- The engine holds no lock while it sends a notification, so a sink that blocks, such as a full
+  stdout pipe, holds up only the thread that sends, where other threads used to wait busily for
+  it. Replacing or destroying a session's sink still waits for calls of it. The sink of a session
+  or of a `subscriptions/listen` request may now be called from several threads at once. Ending a
+  subscription while a thread is sending on it returns at once; that thread then sends the final
+  response and calls `done`.
 - Sessions of 2025-03-26 take JSON-RPC batches, as that revision requires, on both sides. The
   server answers one with a single array, so `mcp_sink.send` may get an array in such a session.
   A batch holds at most 100 messages. `mcp_auth_resource_options.operation_scopes` is called for

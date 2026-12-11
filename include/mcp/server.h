@@ -483,15 +483,18 @@ MCP_API size_t mcp_conn_inflight(const mcp_conn *conn);
 MCP_NODISCARD MCP_API mcp_status mcp_session_create(mcp_server *srv, mcp_session **out);
 /**
  * Ends the session: cancels its calls (those waiting for client responses end
- * at once) and drops its subscriptions. Its memory is released when the last
- * of its calls completes. NULL is a no-op.
+ * at once) and drops its subscriptions and its sink, as mcp_session_set_sink()
+ * does. Its memory is released when the last of its calls completes. NULL is
+ * a no-op.
  */
 MCP_API void mcp_session_destroy(mcp_session *session);
 /**
  * Sets the channel for messages that belong to no request: list_changed and
  * `resources/updated` notifications (stdio output, an HTTP GET stream). Only
- * `send` is used, with flags 0, possibly from any thread. NULL clears it; once
- * this returns, the previous sink is not called again.
+ * `send` is used, with flags 0, possibly from several threads at once. NULL
+ * clears it. Waits for calls of the previous sink in progress, without
+ * sleeping; once this returns, it is not called again. Do not call this from
+ * `send`.
  */
 MCP_API void mcp_session_set_sink(mcp_session *session, const mcp_sink *sink);
 /** True once `initialize` has activated the session. */
@@ -522,7 +525,9 @@ typedef enum mcp_list {
  * cancels it (no further message), or when mcp_server_end_subscriptions()
  * closes it gracefully (a final response). Either way `done` runs last.
  * Notifications are sent synchronously from the thread that calls the
- * functions below, so the sink must be thread-safe and should not block.
+ * functions below, so the sink must be thread-safe: several threads may call
+ * it at once. While one of them sends, ending the subscription does not wait
+ * for it; that thread then sends the final response and calls `done`.
  */
 
 /**
@@ -539,7 +544,7 @@ MCP_API mcp_status mcp_server_notify_list_changed(mcp_server *srv, unsigned list
 MCP_NODISCARD MCP_API mcp_status mcp_server_notify_resource_updated(mcp_server *srv, mcp_str uri);
 /** Ends every subscription with its final response (for shutdown). */
 MCP_API void mcp_server_end_subscriptions(mcp_server *srv);
-/** Number of open subscriptions. */
+/** Number of subscriptions that have not ended. */
 MCP_API size_t mcp_server_subscription_count(mcp_server *srv);
 
 /* ------------------------------------------------------------------------- */
