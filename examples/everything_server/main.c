@@ -610,17 +610,16 @@ static mcp_status t_mrtr_capabilities(mcp_call *call, void *user)
     (void)user;
     /* Through the API, not params.inputResponses: in a legacy session the
        answers arrive as responses to real requests, not in the params. */
-    static const char *const keys[] = {"elicit_input", "sample_input"};
-    char buf[128];
-    size_t n = 0;
-    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
-        if (mcp_call_input_response(call, mcp_str_from_cstr(keys[i])) != NULL) {
-            n += (size_t)snprintf(buf + n, sizeof buf - n, "%s%s",
-                                  n == 0 ? "capabilities-ok: received " : ",", keys[i]);
-        }
+    bool elicited_ok = mcp_call_input_response(call, MCP_STR("elicit_input")) != NULL;
+    bool sampled_ok = mcp_call_input_response(call, MCP_STR("sample_input")) != NULL;
+    if (elicited_ok && sampled_ok) {
+        return text(call, "capabilities-ok: received elicit_input,sample_input");
     }
-    if (n != 0) {
-        return mcp_call_add_text(call, (mcp_str){buf, n});
+    if (elicited_ok) {
+        return text(call, "capabilities-ok: received elicit_input");
+    }
+    if (sampled_ok) {
+        return text(call, "capabilities-ok: received sample_input");
     }
     bool any = false;
     /* Only ask for what the client declared. */

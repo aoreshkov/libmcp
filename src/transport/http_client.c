@@ -1315,7 +1315,8 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
         return MCP_ERR_INVALID_ARGUMENT;
     }
     size_t ul = strlen(o.url);
-    if (!starts_with_ci(o.url, ul, "http://") && !starts_with_ci(o.url, ul, "https://")) {
+    bool http = starts_with_ci(o.url, ul, "http://") || starts_with_ci(o.url, ul, "https://");
+    if (!http) {
         return MCP_ERR_INVALID_ARGUMENT;
     }
     if (o.oauth != NULL && !mcp__oauth_url_secure(o.url)) {
