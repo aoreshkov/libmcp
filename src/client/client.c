@@ -3075,6 +3075,13 @@ mcp_status mcp_client_poll(mcp_client *c, int timeout_ms)
     return st;
 }
 
+/* Only the application can move the request on: it holds an input handle of the round, or
+   is in one of the round's callbacks. */
+static bool needs_input(const mcp_client_request *rq)
+{
+    return rq->state == MCP__RQ_INPUT && (rq->asking || rq->inputs_pending != 0);
+}
+
 mcp_status mcp_client_wait(mcp_client_request *rq)
 {
     if (rq == NULL) {
@@ -3083,7 +3090,16 @@ mcp_status mcp_client_wait(mcp_client_request *rq)
     mcp_client *c = rq->c;
     client_enter(c);
     rq_enter(rq);
+    bool held = false;
     while (rq->state != MCP__RQ_DONE && !c->closing) {
+        if (needs_input(rq)) {
+            expire(c); /* a timeout that has passed still counts */
+            held = needs_input(rq);
+            if (held) {
+                break;
+            }
+            continue;
+        }
         if (c->tr.poll == NULL) {
             mcp_client_request_cancel(rq);
             break;
@@ -3093,7 +3109,7 @@ mcp_status mcp_client_wait(mcp_client_request *rq)
             finish(rq, st);
         }
     }
-    mcp_status st = rq->status != MCP_PENDING ? rq->status : MCP_ERR_CANCELLED;
+    mcp_status st = held || rq->status != MCP_PENDING ? rq->status : MCP_ERR_CANCELLED;
     (void)rq_leave(rq);
     (void)client_leave(c);
     return st;

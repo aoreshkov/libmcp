@@ -84,9 +84,17 @@ typedef struct mcp_task_options {
     uint32_t poll_interval_ms; /**< Suggested polling interval (`pollIntervalMs`). 0: 1000. */
     /**
      * Tasks kept at once, finished or not, across all clients. When full,
-     * mcp_call_create_task() fails with #MCP_ERR_LIMIT_EXCEEDED. 0: 1024.
+     * mcp_call_create_task() fails with #MCP_ERR_LIMIT_EXCEEDED, unless the
+     * caller has a cancelled task whose handler has returned: the oldest of
+     * these is then forgotten before its time. 0: 1024.
      */
     size_t max_tasks;
+    /**
+     * The same limit for the tasks of one principal, so that no caller uses
+     * up @ref max_tasks alone. Callers without authorization count together,
+     * as one. 0: no limit of its own.
+     */
+    size_t max_tasks_per_principal;
 } mcp_task_options;
 
 #define MCP_TASK_OPTIONS_INIT MCP_STRUCT_INIT(mcp_task_options)
@@ -765,8 +773,9 @@ MCP_API bool mcp_call_tasks_available(const mcp_call *call);
  * call is completed exactly as before, and its outcome settles the task.
  * Errors leave the call an ordinary request: #MCP_ERR_UNSUPPORTED if
  * mcp_call_tasks_available() is false, #MCP_ERR_LIMIT_EXCEEDED past
- * mcp_task_options.max_tasks, #MCP_ERR_CANCELLED if the request was
- * cancelled, #MCP_ERR_INVALID_ARGUMENT if the call is already a task.
+ * mcp_task_options.max_tasks or mcp_task_options.max_tasks_per_principal,
+ * #MCP_ERR_CANCELLED if the request was cancelled, #MCP_ERR_INVALID_ARGUMENT
+ * if the call is already a task.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_call_create_task(mcp_call *call);
 

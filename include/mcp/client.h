@@ -579,6 +579,15 @@ MCP_API void mcp_client_request_free(mcp_client_request *request);
  * Drives the transport until the request is done or its timeout expires
  * (then it is cancelled and fails with #MCP_ERR_TIMEOUT). Returns the
  * request's final status.
+ *
+ * Returns #MCP_PENDING, with the request still in flight, if it can only go
+ * on once the application answers an input request of the round: an
+ * ::mcp_client_input_fn returned #MCP_PENDING and the application holds the
+ * handle, or mcp_client_wait() was called from such a callback. Answer it
+ * with mcp_client_input_respond() or mcp_client_input_fail(), then wait
+ * again; to drive other requests in between, use mcp_client_poll(). A held
+ * request from the server (legacy era) does not end the wait: the server may
+ * answer without it.
  */
 MCP_API mcp_status mcp_client_wait(mcp_client_request *request);
 

@@ -886,6 +886,122 @@ UTEST(tasks, ttl_limits_and_connections)
     mcp_server_destroy(srv);
 }
 
+/* A task-capable call of @p t as @p principal: MCP_OK if it became a task (its id in out). */
+static mcp_status new_task(mcp_server *srv, ctl *t, const char *principal, char out[33])
+{
+    capture c = {0};
+    mcp_status st = dispatch_full(srv, NULL, &c, CALL_TASKS("pend"), principal, NULL, 0);
+    if (st == MCP_OK) {
+        st = t->create_st;
+    }
+    if (st == MCP_OK && !last_task_id(&c, out)) {
+        st = MCP_ERR_INTERNAL;
+    }
+    cap_reset(&c);
+    return st;
+}
+
+static bool task_is(mcp_server *srv, const char *id, const char *principal, const char *needle)
+{
+    capture c = {0};
+    bool ok = task_req(srv, &c, "tasks/get", id, NULL, principal, false) == MCP_OK;
+    ok = ok && has(&c, needle);
+    cap_reset(&c);
+    return ok;
+}
+
+static bool cancel_task(mcp_server *srv, const char *id, const char *principal)
+{
+    capture c = {0};
+    bool ok = task_req(srv, &c, "tasks/cancel", id, NULL, principal, false) == MCP_OK;
+    ok = ok && has(&c, "\"result\"");
+    cap_reset(&c);
+    return ok;
+}
+
+UTEST(tasks, limit_per_principal)
+{
+    mcp_task_options to = MCP_TASK_OPTIONS_INIT;
+    to.max_tasks = 5;
+    to.max_tasks_per_principal = 2;
+    mcp_server *srv = task_server(&to);
+    ASSERT_TRUE(srv != NULL);
+    ctl pend = {M_PEND, NULL, MCP_OK, 0, {0}};
+    ASSERT_EQ(MCP_OK, add(srv, "pend", MCP_TASK_OPTIONAL, h_ctl, &pend));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    char id[33];
+    char a1[33];
+    char a2[33];
+    char b1[33];
+    mcp_call *call_a1;
+    mcp_call *call_a2;
+    mcp_call *calls[4];
+    ASSERT_EQ(MCP_OK, new_task(srv, &pend, "alice", a1));
+    call_a1 = pend.call;
+    ASSERT_EQ(MCP_OK, new_task(srv, &pend, "alice", a2));
+    call_a2 = pend.call;
+    EXPECT_EQ(MCP_ERR_LIMIT_EXCEEDED, new_task(srv, &pend, "alice", id));
+
+    /* Others have their own share; a name that only starts alike is another one. */
+    ASSERT_EQ(MCP_OK, new_task(srv, &pend, "bob", b1));
+    calls[0] = pend.call;
+    ASSERT_EQ(MCP_OK, new_task(srv, &pend, "ali", id));
+    calls[1] = pend.call;
+    ASSERT_EQ(MCP_OK, new_task(srv, &pend, NULL, id));
+    calls[2] = pend.call;
+
+    /* A cancelled task keeps its place while its handler runs. */
+    ASSERT_TRUE(cancel_task(srv, a1, "alice"));
+    EXPECT_TRUE(task_is(srv, a1, "alice", "\"status\":\"cancelled\""));
+    EXPECT_EQ(MCP_ERR_LIMIT_EXCEEDED, new_task(srv, &pend, "alice", id));
+    mcp_call_complete(call_a1, MCP_OK);
+    EXPECT_TRUE(task_is(srv, a1, "alice", "\"status\":\"cancelled\"")); /* still there */
+
+    /* Then it gives way to the caller's own next task, also when the server is full, and
+       never to anyone else's. */
+    EXPECT_EQ(5u, mcp_server_task_count(srv));
+    EXPECT_EQ(MCP_ERR_LIMIT_EXCEEDED, new_task(srv, &pend, "carol", id));
+    ASSERT_EQ(MCP_OK, new_task(srv, &pend, "alice", id));
+    calls[3] = pend.call;
+    EXPECT_EQ(5u, mcp_server_task_count(srv));
+    EXPECT_TRUE(task_is(srv, a1, "alice", "Task not found"));
+    EXPECT_TRUE(task_is(srv, a2, "alice", "\"status\":\"working\""));
+    EXPECT_TRUE(task_is(srv, b1, "bob", "\"status\":\"working\""));
+
+    /* A finished task keeps its result, and its place. */
+    mcp_call_complete(call_a2, MCP_OK);
+    EXPECT_TRUE(task_is(srv, a2, "alice", "\"status\":\"completed\""));
+    EXPECT_EQ(MCP_ERR_LIMIT_EXCEEDED, new_task(srv, &pend, "alice", id));
+    for (size_t i = 0; i < 4; i++) {
+        mcp_call_complete(calls[i], MCP_OK);
+    }
+    mcp_server_destroy(srv);
+}
+
+UTEST(tasks, oldest_cancelled_task_gives_way)
+{
+    mcp_task_options to = MCP_TASK_OPTIONS_INIT;
+    to.max_tasks = 2; /* no limit per principal */
+    mcp_server *srv = task_server(&to);
+    ASSERT_TRUE(srv != NULL);
+    ctl pend = {M_PEND, NULL, MCP_OK, 0, {0}};
+    ASSERT_EQ(MCP_OK, add(srv, "pend", MCP_TASK_OPTIONAL, h_ctl, &pend));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    char id[2][33];
+    char next[33];
+    for (size_t i = 0; i < 2; i++) {
+        ASSERT_EQ(MCP_OK, new_task(srv, &pend, "alice", id[i]));
+        ASSERT_TRUE(cancel_task(srv, id[i], "alice"));
+        mcp_call_complete(pend.call, MCP_OK);
+    }
+    ASSERT_EQ(MCP_OK, new_task(srv, &pend, "alice", next));
+    EXPECT_TRUE(task_is(srv, id[0], "alice", "Task not found"));
+    EXPECT_TRUE(task_is(srv, id[1], "alice", "\"status\":\"cancelled\""));
+    EXPECT_EQ(2u, mcp_server_task_count(srv));
+    mcp_call_complete(pend.call, MCP_OK);
+    mcp_server_destroy(srv);
+}
+
 UTEST(tasks, unlimited_ttl_is_null)
 {
     mcp_task_options to = MCP_TASK_OPTIONS_INIT;

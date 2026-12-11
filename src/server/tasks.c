@@ -192,6 +192,40 @@ static void sweep_locked(mcp_server *srv, uint64_t now, release_list *r)
     }
 }
 
+static bool belongs_to(const mcp__task *t, mcp_str principal)
+{
+    return t->principal_len == principal.len &&
+           (principal.len == 0 || memcmp(t->principal, principal.ptr, principal.len) == 0);
+}
+
+/*
+ * Under the lock: true if @p principal may have one more task. At a limit, its
+ * oldest cancelled task gives way; not one whose handler still runs, or calls
+ * that are slow to notice a cancellation could pile up without bound.
+ */
+static bool make_room_locked(mcp_server *srv, mcp_str principal, release_list *r)
+{
+    size_t max_own = srv->task_opts.max_tasks_per_principal;
+    size_t own = 0;
+    mcp__task *spare = NULL;
+    for (mcp__task *t = srv->tasks; t != NULL; t = t->next) {
+        if (belongs_to(t, principal)) {
+            own++;
+            if (t->status == TS_CANCELLED && t->call == NULL) {
+                spare = t; /* the list is newest first: the last one found is the oldest */
+            }
+        }
+    }
+    if (srv->task_count < srv->task_opts.max_tasks && (max_own == 0 || own < max_own)) {
+        return true;
+    }
+    if (spare == NULL) {
+        return false;
+    }
+    unlist_locked(srv, spare, r);
+    return true;
+}
+
 static mcp__task *find_locked(mcp_server *srv, mcp_str id, mcp_str principal)
 {
     if (id.len != 32) {
@@ -200,10 +234,7 @@ static mcp__task *find_locked(mcp_server *srv, mcp_str id, mcp_str principal)
     for (mcp__task *t = srv->tasks; t != NULL; t = t->next) {
         if (memcmp(t->id, id.ptr, 32) == 0) {
             /* Another principal's task does not exist for this caller. */
-            bool same =
-                t->principal_len == principal.len &&
-                (principal.len == 0 || memcmp(t->principal, principal.ptr, principal.len) == 0);
-            return same ? t : NULL;
+            return belongs_to(t, principal) ? t : NULL;
         }
     }
     return NULL;
@@ -498,7 +529,7 @@ mcp_status mcp_call_create_task(mcp_call *call)
     release_list r = {NULL, NULL};
     mcp__spin_lock(&srv->tasks_lock);
     sweep_locked(srv, t->created_ms, &r);
-    if (srv->task_count >= srv->task_opts.max_tasks) {
+    if (!make_room_locked(srv, call->principal, &r)) {
         st = MCP_ERR_LIMIT_EXCEEDED;
     } else {
         mcp__atomic_add(&t->refs, 1); /* the call's */

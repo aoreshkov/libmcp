@@ -486,6 +486,102 @@ UTEST(client, asynchronous_input_response)
     script_free(&s);
 }
 
+/* Waits for the very request whose input it is asked for. */
+static mcp_status g_wait_in_callback;
+static mcp_status on_elicit_wait(mcp_client_input *in, void *user)
+{
+    (void)user;
+    mcp_client_request *rq = mcp_client_input_request(in);
+    g_wait_in_callback = mcp_client_wait(rq);
+    return mcp_client_input_respond(in, MCP_STR("{\"action\":\"decline\"}"));
+}
+
+UTEST(client, wait_returns_when_input_is_held)
+{
+    static const char ask[] =
+        "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{\"e\":"
+        "{\"method\":\"elicitation/create\",\"params\":{}}}}";
+    script s;
+    mcp_client *c = make_client(&s, 0, true);
+    ASSERT_TRUE(c != NULL);
+    g_input_status = MCP_PENDING;
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 0, ask));
+    /* No timeout: this used to block forever. The request stays open. */
+    EXPECT_EQ(MCP_PENDING, mcp_client_wait(rq));
+    EXPECT_EQ(MCP_PENDING, mcp_client_wait(rq));
+    EXPECT_FALSE(mcp_client_request_done(rq));
+    ASSERT_TRUE(g_held != NULL);
+    EXPECT_EQ(rq, mcp_client_input_request(g_held));
+    EXPECT_EQ(MCP_OK, mcp_client_input_respond(g_held, MCP_STR("{\"action\":\"decline\"}")));
+    ASSERT_EQ(2u, s.count);
+    EXPECT_EQ(MCP_OK, reply(&s, 1, "\"result\":{\"resultType\":\"complete\",\"content\":[]}"));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+
+    /* One of two answered: the other is still held. */
+    g_held_count = 0;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, 2,
+                            "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{"
+                            "\"a\":{\"method\":\"elicitation/create\",\"params\":{}},"
+                            "\"b\":{\"method\":\"elicitation/create\",\"params\":{}}}}"));
+    ASSERT_EQ(2u, g_held_count);
+    EXPECT_EQ(MCP_OK, mcp_client_input_respond(g_held_all[0], MCP_STR("{}")));
+    EXPECT_EQ(MCP_PENDING, mcp_client_wait(rq));
+    mcp_client_input_fail(g_held_all[1], MCP_ERR_IO);
+    EXPECT_EQ(MCP_ERR_IO, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+
+    /* A timeout that has passed ends the request. */
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.timeout_ms = 50;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), &o, &rq));
+    EXPECT_EQ(MCP_OK, reply(&s, s.count - 1, ask));
+    EXPECT_EQ(MCP_PENDING, mcp_client_wait(rq));
+    g_now += 50;
+    EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_client_wait(rq));
+    mcp_client_input_fail(g_held, MCP_ERR_CANCELLED);
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
+UTEST(client, wait_in_the_input_callback)
+{
+    script s = {0};
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    tr.attach = s_attach;
+    tr.send = s_send;
+    tr.cancel = s_cancel;
+    tr.poll = s_poll;
+    tr.destroy = s_destroy;
+    tr.ctx = &s;
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("test-client");
+    o.info.version = MCP_STR("1.0");
+    o.now_ms_fn = fake_now;
+    o.versions = modern_only;
+    o.version_count = 1;
+    o.on_elicit = on_elicit_wait;
+    mcp_client *c = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_create(&o, &tr, &c));
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("t"), MCP_STR(""), NULL, &rq));
+    g_wait_in_callback = MCP_OK;
+    EXPECT_EQ(MCP_OK,
+              reply(&s, 0,
+                    "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{\"e\":"
+                    "{\"method\":\"elicitation/create\",\"params\":{}}}}"));
+    EXPECT_EQ(MCP_PENDING, g_wait_in_callback);
+    EXPECT_EQ(2u, s.count); /* answered: the retry went out */
+    EXPECT_EQ(MCP_PENDING, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+    script_free(&s);
+}
+
 static const char two_inputs[] = "\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{"
                                  "\"a\":{\"method\":\"elicitation/create\",\"params\":{}},"
                                  "\"b\":{\"method\":\"elicitation/create\",\"params\":{}}}}";
