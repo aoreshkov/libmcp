@@ -475,6 +475,18 @@ static bool open_session(mcp_http_endpoint *ep, char *sid)
     "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"method\":\"tools/call\",\"params\":{\"name\":\"" name    \
     "\",\"_meta\":{\"progressToken\":\"p\"}}}"
 
+/* Appends text to buf, a string of *len bytes; false if it does not fit. */
+static bool append(char *buf, size_t cap, size_t *len, const char *text)
+{
+    size_t n = strlen(text);
+    if (n >= cap - *len) {
+        return false;
+    }
+    memcpy(buf + *len, text, n + 1);
+    *len += n;
+    return true;
+}
+
 /* A POST of 2025-03-26, which has no MCP-Protocol-Version header. */
 static int post_0326(mcp_http_endpoint *ep, const char *body, const char *sid, const char *authz,
                      resp *r)
@@ -1774,10 +1786,10 @@ UTEST(http_auth, batches_need_the_scopes_of_everything_in_them)
     static char big[16384];
     size_t len = 0;
     for (int i = 0; i < 101; i++) {
-        len += (size_t)snprintf(big + len, sizeof big - len, "%c%s", i == 0 ? '[' : ',',
-                                LEGACY_CALL("2", "text"));
+        ASSERT_TRUE(append(big, sizeof big, &len, i == 0 ? "[" : ","));
+        ASSERT_TRUE(append(big, sizeof big, &len, LEGACY_CALL("2", "text")));
     }
-    (void)snprintf(big + len, sizeof big - len, "]");
+    ASSERT_TRUE(append(big, sizeof big, &len, "]"));
     EXPECT_EQ(400, post_0326(ep, big, sid, "Bearer bob", &r));
     EXPECT_TRUE(strstr(r.body, "\"result\"") == NULL);
 

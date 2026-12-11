@@ -1350,6 +1350,18 @@ UTEST(server, legacy_session_keeps_the_capabilities_it_was_told)
     "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":" #id   \
     "}}"
 
+/* Appends text to buf, a string of *len bytes; false if it does not fit. */
+static bool append(char *buf, size_t cap, size_t *len, const char *text)
+{
+    size_t n = strlen(text);
+    if (n >= cap - *len) {
+        return false;
+    }
+    memcpy(buf + *len, text, n + 1);
+    *len += n;
+    return true;
+}
+
 /* A session of the given revision on a server with a few tools; NULL on failure. */
 static mcp_session *batch_session(mcp_server *srv, const char *init)
 {
@@ -1459,10 +1471,10 @@ UTEST(server, batch_is_refused_where_there_are_none)
         static char big[8192];
         size_t len = 0;
         for (size_t i = 0; i < n; i++) {
-            len +=
-                (size_t)snprintf(big + len, sizeof big - len, "%c%s", i == 0 ? '[' : ',', PING(5));
+            ASSERT_TRUE(append(big, sizeof big, &len, i == 0 ? "[" : ","));
+            ASSERT_TRUE(append(big, sizeof big, &len, PING(5)));
         }
-        (void)snprintf(big + len, sizeof big - len, "]");
+        ASSERT_TRUE(append(big, sizeof big, &len, "]"));
         ASSERT_EQ(MCP_OK, legacy_send(srv, s, &c, big));
         ASSERT_EQ((size_t)1, c.count);
         EXPECT_EQ(n == 101, strstr(c.msgs[0], "too many messages in the batch") != NULL);
@@ -1595,12 +1607,14 @@ UTEST(server, batch_completes_from_threads)
     char body[1024];
     size_t len = 0;
     for (int i = 0; i < THREADS; i++) {
-        len += (size_t)snprintf(body + len, sizeof body - len,
-                                "%c{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/call\","
-                                "\"params\":{\"name\":\"bg\"}}",
-                                i == 0 ? '[' : ',', i + 2);
+        char run[128];
+        (void)snprintf(run, sizeof run,
+                       "%c{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/call\","
+                       "\"params\":{\"name\":\"bg\"}}",
+                       i == 0 ? '[' : ',', i + 2);
+        ASSERT_TRUE(append(body, sizeof body, &len, run));
     }
-    (void)snprintf(body + len, sizeof body - len, "]");
+    ASSERT_TRUE(append(body, sizeof body, &len, "]"));
     locked_capture lc;
     memset(&lc, 0, sizeof lc);
     pthread_mutex_init(&lc.lock, NULL);
