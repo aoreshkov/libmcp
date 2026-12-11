@@ -39,6 +39,11 @@ Migration notes for code written against earlier snapshots of `main`:
 - The client does not cache a response to a request sent before a notification that the result
   changed, and applies its own `limits`, not the default ones, wherever it reads a result again.
 - `mcp_client_create` refuses a transport whose `struct_size` ends before `ctx`.
+- `mcp_client_wait` returns `MCP_PENDING`, with the request still in flight, when the request can
+  only go on once the application answers an input request it holds. It used to block until the
+  request's timeout, or forever without one. Answer the input request, then wait again.
+- A caller that reaches the task limit gets the place of its oldest cancelled task whose handler
+  has returned, so `tasks/get` may answer "Task not found" for that one before its TTL has passed.
 - Sessions of 2025-03-26 take JSON-RPC batches, as that revision requires, on both sides. The
   server answers one with a single array, so `mcp_sink.send` may get an array in such a session.
   A batch holds at most 100 messages. `mcp_auth_resource_options.operation_scopes` is called for
@@ -122,6 +127,8 @@ Migration notes for code written against earlier snapshots of `main`:
 
 ### Added
 
+- `mcp_task_options.max_tasks_per_principal`: how many tasks one caller may have at once, within
+  `max_tasks` (off by default).
 - Examples: `stdio_client`, `http_server` (with OAuth bearer-token protection), `http_client`
   (with OAuth in the browser), `tasks` and `subscriptions`. The self-contained ones run as tests.
 - `mcp_client_complete`: a typed starter for `completion/complete`, for a prompt or resource

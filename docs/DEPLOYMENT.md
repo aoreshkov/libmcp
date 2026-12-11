@@ -210,7 +210,9 @@ sticky sessions. Three things need care:
   Over HTTP these requests carry the task id in the `Mcp-Name` header (and
   the method in `Mcp-Method`), so a balancer that records which instance
   answered a `tools/call` with a task can route on it. Without such routing,
-  serve task-capable tools from a single instance.
+  serve task-capable tools from a single instance. On a server with more than
+  one user, set `mcp_task_options.max_tasks_per_principal`: `max_tasks` (1024)
+  is shared by all callers, and a finished task counts until its TTL passes.
 
 ## Embedding the adapter instead
 
