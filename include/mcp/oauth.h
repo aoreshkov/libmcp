@@ -81,6 +81,7 @@
 
 MCP_BEGIN_DECLS
 
+/** An OAuth 2.1 client: discovers authorization servers, authorizes, and keeps tokens. */
 typedef struct mcp_oauth_client mcp_oauth_client;
 
 /**
@@ -101,6 +102,7 @@ typedef struct mcp_oauth_credentials {
     const char *token_endpoint_auth_method;
 } mcp_oauth_credentials;
 
+/** Initializes an ::mcp_oauth_credentials with its defaults. */
 #define MCP_OAUTH_CREDENTIALS_INIT MCP_STRUCT_INIT(mcp_oauth_credentials)
 
 /**
@@ -121,6 +123,7 @@ typedef struct mcp_oauth_tokens {
     int64_t expires_at;
 } mcp_oauth_tokens;
 
+/** Initializes an ::mcp_oauth_tokens with its defaults. */
 #define MCP_OAUTH_TOKENS_INIT MCP_STRUCT_INIT(mcp_oauth_tokens)
 
 /**
@@ -134,8 +137,9 @@ typedef struct mcp_oauth_tokens {
 typedef mcp_status (*mcp_oauth_authorize_fn)(void *user, const char *url, const char *redirect_uri,
                                              char *out, size_t cap);
 
+/** Options for mcp_oauth_client_create(). */
 typedef struct mcp_oauth_client_options {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< sizeof(mcp_oauth_client_options); set by the INIT macro. */
     /**
      * Required: where the authorization server sends the user back. For a
      * native application a loopback URI such as `http://127.0.0.1:8765/callback`.
@@ -151,7 +155,7 @@ typedef struct mcp_oauth_client_options {
      * each to a struct initialized with #MCP_OAUTH_CREDENTIALS_INIT. Copied.
      */
     const mcp_oauth_credentials *const *credentials;
-    size_t credential_count;
+    size_t credential_count; /**< Number of entries in `credentials`. */
     /**
      * HTTPS URL of this client's Client ID Metadata Document, used as its
      * `client_id` with authorization servers that advertise
@@ -210,6 +214,7 @@ typedef struct mcp_oauth_client_options {
     bool require_iss;
 } mcp_oauth_client_options;
 
+/** Initializes an ::mcp_oauth_client_options with its defaults. */
 #define MCP_OAUTH_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_oauth_client_options)
 
 /**
@@ -284,8 +289,9 @@ MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_set_registration(
  */
 typedef struct mcp_oauth_loopback mcp_oauth_loopback;
 
+/** Options for mcp_oauth_loopback_create(). */
 typedef struct mcp_oauth_loopback_options {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< sizeof(mcp_oauth_loopback_options); set by the INIT macro. */
     /**
      * The port to listen on. 0: one the system chooses. Authorization servers
      * must accept any port in a loopback redirect URI (RFC 8252 §7.3); give a
@@ -305,6 +311,7 @@ typedef struct mcp_oauth_loopback_options {
     void *user; /**< Passed to open_url. */
 } mcp_oauth_loopback_options;
 
+/** Initializes an ::mcp_oauth_loopback_options with its defaults. */
 #define MCP_OAUTH_LOOPBACK_OPTIONS_INIT MCP_STRUCT_INIT(mcp_oauth_loopback_options)
 
 /**

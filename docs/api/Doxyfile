@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+# API reference for the public headers. Run from the repository root:
+#   mkdir -p build/docs && doxygen docs/api/Doxyfile
+# Output: build/docs/html/index.html. Any warning fails the run, including an
+# undocumented public declaration.
+
+PROJECT_NAME           = libmcp
+PROJECT_BRIEF          = "C implementation of the Model Context Protocol"
+OUTPUT_DIRECTORY       = build/docs
+INPUT                  = docs/api/mainpage.md include/mcp
+FILE_PATTERNS          = *.h config.h.in
+# config.h.in: CMake turns #cmakedefine01 into a #define.
+FILTER_PATTERNS        = "*.in=sed -e s/#cmakedefine01/#define/"
+EXTENSION_MAPPING      = in=C
+USE_MDFILE_AS_MAINPAGE = docs/api/mainpage.md
+STRIP_FROM_PATH        = include
+FULL_PATH_NAMES        = YES
+OPTIMIZE_OUTPUT_FOR_C  = YES
+TYPEDEF_HIDES_STRUCT   = YES
+# Internal names (MCP__*, mcp__*) and the generated header's include guard.
+EXCLUDE_SYMBOLS        = MCP__* mcp__* MCP_CONFIG_H
+SORT_MEMBER_DOCS       = NO
+
+# Every public declaration must be documented.
+EXTRACT_ALL            = NO
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_IF_INCOMPLETE_DOC = YES
+WARN_NO_PARAMDOC       = NO
+WARN_AS_ERROR          = FAIL_ON_WARNINGS
+QUIET                  = YES
+
+# The attribute macros expand to nothing, so declarations read as plain C.
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = MCP_API= \
+                         MCP_NODISCARD= \
+                         "MCP_DEPRECATED(msg)=" \
+                         "MCP_DEPRECATED_MEMBER(msg)=" \
+                         MCP_BEGIN_DECLS= \
+                         MCP_END_DECLS=
+
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+HAVE_DOT               = NO
+SEARCHENGINE           = YES

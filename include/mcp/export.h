@@ -8,6 +8,29 @@
 
 #include "mcp/config.h"
 
+/**
+ * @def MCP_API
+ * Marks a public function: exported from a shared library (`dllexport` or
+ * default visibility) and, on Windows, imported by applications.
+ *
+ * @def MCP_NODISCARD
+ * The caller must inspect the returned value.
+ *
+ * @def MCP_DEPRECATED
+ * Marks a function that tracks a deprecated protocol feature; @p msg says how
+ * to migrate.
+ *
+ * @def MCP_DEPRECATED_MEMBER
+ * Marks a struct member that tracks a deprecated protocol feature, in C only:
+ * C++ compilers would warn on every copy of the struct.
+ *
+ * @def MCP_BEGIN_DECLS
+ * Opens `extern "C"` in C++; empty in C.
+ *
+ * @def MCP_END_DECLS
+ * Closes #MCP_BEGIN_DECLS.
+ */
+
 #if defined(_WIN32) || defined(__CYGWIN__)
 #  if MCP_SHARED && !defined(MCP_LINK_INTERNAL)
 #    if defined(MCP_BUILDING_LIBRARY)
@@ -24,7 +47,6 @@
 #  define MCP_API
 #endif
 
-/* MCP_NODISCARD: the caller must inspect the returned value. */
 #if defined(__cplusplus) && __cplusplus >= 201703L
 #  define MCP_NODISCARD [[nodiscard]]
 #elif !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L

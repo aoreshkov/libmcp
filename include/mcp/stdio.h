@@ -19,8 +19,9 @@
 
 MCP_BEGIN_DECLS
 
+/** Options for mcp_stdio_serve(). */
 typedef struct mcp_stdio_options {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< sizeof(mcp_stdio_options); set by the INIT macro. */
     /**
      * Reads up to @p cap bytes into @p buf and stores the count in @p got
      * (0 at end of input). NULL: standard input.
@@ -28,11 +29,12 @@ typedef struct mcp_stdio_options {
     mcp_status (*read_fn)(void *user, void *buf, size_t cap, size_t *got);
     /** Writes all @p len bytes. NULL: standard output. Called under a lock. */
     mcp_status (*write_fn)(void *user, const void *buf, size_t len);
-    void *io_user;
+    void *io_user; /**< Passed to @ref read_fn and @ref write_fn. */
     /** Longest accepted line. 0: 4 MiB. Longer lines are answered with -32600. */
     size_t max_line_bytes;
 } mcp_stdio_options;
 
+/** Initializes an ::mcp_stdio_options with its defaults. */
 #define MCP_STDIO_OPTIONS_INIT MCP_STRUCT_INIT(mcp_stdio_options)
 
 /**
@@ -45,8 +47,9 @@ MCP_NODISCARD MCP_API mcp_status mcp_stdio_serve(mcp_server *srv, const mcp_stdi
 /* Client side: launch a server process                                      */
 /* ------------------------------------------------------------------------- */
 
+/** Options for mcp_stdio_client_transport_create(). */
 typedef struct mcp_stdio_client_options {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< sizeof(mcp_stdio_client_options); set by the INIT macro. */
     /**
      * The server command: a NULL-terminated argument vector of UTF-8
      * strings. A bare argv[0] is looked up in the client's PATH; one with a
@@ -86,9 +89,10 @@ typedef struct mcp_stdio_client_options {
      * destroyed; if creating it fails, they stay the caller's to close.
      */
     int read_fd;
-    int write_fd;
+    int write_fd; /**< See @ref read_fd. */
 } mcp_stdio_client_options;
 
+/** Initializes an ::mcp_stdio_client_options with its defaults. */
 #define MCP_STDIO_CLIENT_OPTIONS_INIT                                                              \
     MCP_STRUCT_INIT2(mcp_stdio_client_options, read_fd, -1, write_fd, -1)
 

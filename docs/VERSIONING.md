@@ -10,7 +10,7 @@ libmcp follows [Semantic Versioning 2.0.0](https://semver.org/).
 ## From 1.0
 
 - **Major**: may break API or ABI. SONAME `libmcp.so.<major>`.
-- **Minor**: adds API in a backward-compatible way; ABI-compatible (CI will check this with libabigail from 1.0).
+- **Minor**: adds API in a backward-compatible way; ABI-compatible.
 - **Patch**: bug and security fixes only.
 
 ## How the ABI stays stable
@@ -28,6 +28,13 @@ libmcp follows [Semantic Versioning 2.0.0](https://semver.org/).
   its layout is frozen until the next major release. New members go into the structs that use it.
 - Enum values are never renumbered; new values are appended.
 - Only `mcp_*` symbols are exported; everything else has hidden visibility.
+
+## How CI checks it
+
+Every pull request compares the shared library's ABI with its base branch using libabigail
+(`scripts/abi_check.sh`, which you can also run locally). Before 1.0 the job only reports changes;
+from 1.0 it fails on an incompatible change unless the major version went up. A new member at the
+end of an option struct is a compatible change.
 
 ## Protocol versions
 

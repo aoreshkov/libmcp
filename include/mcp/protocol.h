@@ -19,6 +19,7 @@ MCP_BEGIN_DECLS
 #define MCP_PROTOCOL_2025_03_26 "2025-03-26" /**< Legacy; the first with Streamable HTTP. */
 /** Legacy, client only: servers on stdio or the deprecated HTTP+SSE transport. */
 #define MCP_PROTOCOL_2024_11_05 "2024-11-05"
+/** The newest revision this library implements. */
 #define MCP_PROTOCOL_LATEST MCP_PROTOCOL_2026_07_28
 /** The newest revision that uses the `initialize` handshake and sessions. */
 #define MCP_PROTOCOL_LATEST_LEGACY MCP_PROTOCOL_2025_11_25
@@ -32,68 +33,114 @@ MCP_API int mcp_protocol_version_era(mcp_str version);
 
 /* ---- JSON-RPC and MCP error codes ------------------------------------------ */
 
+/** JSON-RPC: the message is not valid JSON. */
 #define MCP_RPC_PARSE_ERROR (-32700)
+/** JSON-RPC: not a valid request object. */
 #define MCP_RPC_INVALID_REQUEST (-32600)
+/** JSON-RPC: unknown method. */
 #define MCP_RPC_METHOD_NOT_FOUND (-32601)
+/** JSON-RPC: invalid method parameters. */
 #define MCP_RPC_INVALID_PARAMS (-32602)
+/** JSON-RPC: internal error. */
 #define MCP_RPC_INTERNAL_ERROR (-32603)
+/** An HTTP header disagrees with the request body (2026-07-28). */
 #define MCP_RPC_HEADER_MISMATCH (-32020)
+/** The request needs a client capability that was not declared. */
 #define MCP_RPC_MISSING_CLIENT_CAPABILITY (-32021)
+/** The server does not support the requested protocol version. */
 #define MCP_RPC_UNSUPPORTED_PROTOCOL_VERSION (-32022)
 /** URLElicitationRequiredError (session-based revisions only, 2025-11-25). */
 #define MCP_RPC_URL_ELICITATION_REQUIRED (-32042)
 
 /* ---- Methods --------------------------------------------------------------- */
 
+/** Request: the server's info, capabilities and versions. */
 #define MCP_METHOD_SERVER_DISCOVER "server/discover"
+/** Request: open a stream of change notifications. */
 #define MCP_METHOD_SUBSCRIPTIONS_LISTEN "subscriptions/listen"
+/** Request: list tools. */
 #define MCP_METHOD_TOOLS_LIST "tools/list"
+/** Request: call a tool. */
 #define MCP_METHOD_TOOLS_CALL "tools/call"
+/** Request: list resources. */
 #define MCP_METHOD_RESOURCES_LIST "resources/list"
+/** Request: read a resource. */
 #define MCP_METHOD_RESOURCES_READ "resources/read"
+/** Request: list resource templates. */
 #define MCP_METHOD_RESOURCES_TEMPLATES_LIST "resources/templates/list"
+/** Request: list prompts. */
 #define MCP_METHOD_PROMPTS_LIST "prompts/list"
+/** Request: get a prompt. */
 #define MCP_METHOD_PROMPTS_GET "prompts/get"
+/** Request: complete an argument value. */
 #define MCP_METHOD_COMPLETION_COMPLETE "completion/complete"
 /* Session-based revisions only (2025-11-25 and earlier). */
+/** Request: start a session (session-based revisions only). */
 #define MCP_METHOD_INITIALIZE "initialize"
+/** Request: liveness check (session-based revisions only). */
 #define MCP_METHOD_PING "ping"
+/** Request: set the session's log level (session-based revisions only). */
 #define MCP_METHOD_LOGGING_SET_LEVEL "logging/setLevel"
+/** Request: watch a resource (session-based revisions only). */
 #define MCP_METHOD_RESOURCES_SUBSCRIBE "resources/subscribe"
+/** Request: stop watching a resource (session-based revisions only). */
 #define MCP_METHOD_RESOURCES_UNSUBSCRIBE "resources/unsubscribe"
 
 /* Tasks extension (io.modelcontextprotocol/tasks). */
+/** Request: a task's status and result (Tasks extension). */
 #define MCP_METHOD_TASKS_GET "tasks/get"
+/** Request: answer a task's input requests (Tasks extension). */
 #define MCP_METHOD_TASKS_UPDATE "tasks/update"
+/** Request: cancel a task (Tasks extension). */
 #define MCP_METHOD_TASKS_CANCEL "tasks/cancel"
 /* Input requests, carried inside InputRequiredResult.inputRequests. */
+/** Input request: ask the user for input. */
 #define MCP_METHOD_ELICITATION_CREATE "elicitation/create"
+/** Input request: ask the client's LLM for a message (deprecated feature). */
 #define MCP_METHOD_SAMPLING_CREATE_MESSAGE "sampling/createMessage"
+/** Input request: the client's roots (deprecated feature). */
 #define MCP_METHOD_ROOTS_LIST "roots/list"
 /* Notifications. */
+/** Notification: a request was cancelled. */
 #define MCP_NOTIFICATION_CANCELLED "notifications/cancelled"
+/** Notification: progress of a request. */
 #define MCP_NOTIFICATION_PROGRESS "notifications/progress"
+/** Notification: a log message (deprecated feature). */
 #define MCP_NOTIFICATION_MESSAGE "notifications/message"
+/** Notification: the tool list changed. */
 #define MCP_NOTIFICATION_TOOLS_LIST_CHANGED "notifications/tools/list_changed"
+/** Notification: the prompt list changed. */
 #define MCP_NOTIFICATION_PROMPTS_LIST_CHANGED "notifications/prompts/list_changed"
+/** Notification: the resource list changed. */
 #define MCP_NOTIFICATION_RESOURCES_LIST_CHANGED "notifications/resources/list_changed"
+/** Notification: a watched resource changed. */
 #define MCP_NOTIFICATION_RESOURCES_UPDATED "notifications/resources/updated"
+/** Notification: a `subscriptions/listen` stream is open. */
 #define MCP_NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED "notifications/subscriptions/acknowledged"
 #define MCP_NOTIFICATION_TASKS "notifications/tasks" /**< Tasks extension. */
 /* Session-based revisions only. */
+/** Notification: the client finished `initialize` (session-based revisions only). */
 #define MCP_NOTIFICATION_INITIALIZED "notifications/initialized"
+/** Notification: the client's roots changed (session-based revisions only). */
 #define MCP_NOTIFICATION_ROOTS_LIST_CHANGED "notifications/roots/list_changed"
 /** A URL-mode elicitation finished (2025-11-25). */
 #define MCP_NOTIFICATION_ELICITATION_COMPLETE "notifications/elicitation/complete"
 
 /* ---- `_meta` keys ------------------------------------------------------------ */
 
+/** `_meta` key: the request's protocol version. */
 #define MCP_META_PROTOCOL_VERSION "io.modelcontextprotocol/protocolVersion"
+/** `_meta` key: the client's capabilities. */
 #define MCP_META_CLIENT_CAPABILITIES "io.modelcontextprotocol/clientCapabilities"
+/** `_meta` key: the client's ::mcp_implementation. */
 #define MCP_META_CLIENT_INFO "io.modelcontextprotocol/clientInfo"
+/** `_meta` key: the lowest log level the client wants. */
 #define MCP_META_LOG_LEVEL "io.modelcontextprotocol/logLevel"
+/** `_meta` key: the server's ::mcp_implementation. */
 #define MCP_META_SERVER_INFO "io.modelcontextprotocol/serverInfo"
+/** `_meta` key: the `subscriptions/listen` stream a notification belongs to. */
 #define MCP_META_SUBSCRIPTION_ID "io.modelcontextprotocol/subscriptionId"
+/** `_meta` key: the token that progress notifications refer to. */
 #define MCP_META_PROGRESS_TOKEN "progressToken"
 #define MCP_META_TRACEPARENT "traceparent" /**< W3C Trace Context (OpenTelemetry). */
 #define MCP_META_TRACESTATE "tracestate"   /**< W3C Trace Context (OpenTelemetry). */
@@ -101,7 +148,9 @@ MCP_API int mcp_protocol_version_era(mcp_str version);
 
 /* ---- Result types ------------------------------------------------------------ */
 
+/** `resultType` of a final result. */
 #define MCP_RESULT_TYPE_COMPLETE "complete"
+/** `resultType` of an `InputRequiredResult`. */
 #define MCP_RESULT_TYPE_INPUT_REQUIRED "input_required"
 #define MCP_RESULT_TYPE_TASK "task" /**< `CreateTaskResult` (Tasks extension). */
 
@@ -119,8 +168,9 @@ typedef enum mcp_task_status {
     MCP_TASK_CANCELLED = 5       /**< `cancelled` (terminal). */
 } mcp_task_status;
 
-/* ---- Log levels (RFC 5424 severities, ascending) ------------------------------ */
+/* ---- Log levels ------------------------------------------------------------------ */
 
+/** Log message severity (RFC 5424), in ascending order. */
 typedef enum mcp_log_level {
     MCP_LOG_DEBUG = 0,
     MCP_LOG_INFO = 1,
@@ -139,6 +189,7 @@ MCP_NODISCARD MCP_API mcp_status mcp_log_level_parse(mcp_str name, mcp_log_level
 
 /* ---- Caching (CacheableResult) ------------------------------------------------- */
 
+/** Who may cache a result (`CacheableResult`). */
 typedef enum mcp_cache_scope {
     MCP_CACHE_PRIVATE = 0, /**< Per authorization context. The safe default. */
     MCP_CACHE_PUBLIC = 1   /**< Contains no user-specific data; shared caches may store it. */
@@ -152,6 +203,7 @@ typedef struct mcp_cache_hint {
 
 /* ---- Client capabilities (as declared in a request's `_meta`) ------------------ */
 
+/** Client capabilities, as bits (see mcp_call_client_capabilities()). */
 typedef enum mcp_client_cap {
     MCP_CLIENT_CAP_ELICITATION_FORM = 1u << 0,
     MCP_CLIENT_CAP_ELICITATION_URL = 1u << 1,
@@ -245,8 +297,8 @@ typedef void (*mcp_deprecation_fn)(void *user, mcp_deprecation feature, mcp_str 
 
 /** An HTTP header field: name (compared case-insensitively) and value. */
 typedef struct mcp_header {
-    mcp_str name;
-    mcp_str value;
+    mcp_str name;  /**< Field name. */
+    mcp_str value; /**< Field value. */
 } mcp_header;
 
 MCP_END_DECLS

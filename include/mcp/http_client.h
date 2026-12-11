@@ -28,11 +28,12 @@
 
 MCP_BEGIN_DECLS
 
+/** Options for mcp_http_client_transport_create(). */
 typedef struct mcp_http_client_options {
-    uint32_t struct_size;
-    const char *url; /**< Required: the MCP endpoint, `http://` or `https://` (see `oauth`). */
-    const mcp_header *headers; /**< Extra headers on every POST (e.g. `Authorization`). Copied. */
-    size_t header_count;
+    uint32_t struct_size; /**< sizeof(mcp_http_client_options); set by the INIT macro. */
+    const char *url;      /**< Required: the MCP endpoint, `http://` or `https://` (see `oauth`). */
+    const mcp_header *headers;   /**< Extra headers on every POST (e.g. `Authorization`). Copied. */
+    size_t header_count;         /**< Number of entries in `headers`. */
     uint32_t connect_timeout_ms; /**< 0: 10 s. At most INT32_MAX (about 24.8 days). */
     size_t max_message_bytes;    /**< A JSON body or one SSE event. 0: 16 MiB. */
     const char *ca_file;         /**< CA bundle for HTTPS. NULL: libcurl's default. Copied. */
@@ -41,7 +42,7 @@ typedef struct mcp_http_client_options {
      * further libcurl options (proxy, client certificate, ...). Optional.
      */
     void (*configure)(void *user, void *curl_easy);
-    void *user;
+    void *user; /**< Passed to @ref configure. */
     /**
      * Authorization (mcp/oauth.h): sends its token for this server and
      * authorizes when the server answers 401 or 403. Not owned: it must
@@ -53,6 +54,7 @@ typedef struct mcp_http_client_options {
     mcp_oauth_client *oauth;
 } mcp_http_client_options;
 
+/** Initializes an ::mcp_http_client_options with its defaults. */
 #define MCP_HTTP_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_http_client_options)
 
 /**

@@ -41,8 +41,9 @@ MCP_BEGIN_DECLS
 /* Adapter                                                                   */
 /* ------------------------------------------------------------------------- */
 
+/** Options for mcp_http_endpoint_create(). */
 typedef struct mcp_http_options {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< sizeof(mcp_http_options); set by the INIT macro. */
     /**
      * Accepted `Origin` values (scheme://host[:port], compared
      * case-insensitively). A request whose Origin is present and not listed is
@@ -50,7 +51,7 @@ typedef struct mcp_http_options {
      * [::1], any port). A single "*" accepts any origin.
      */
     const mcp_str *allowed_origins;
-    size_t allowed_origin_count;
+    size_t allowed_origin_count; /**< Number of entries in `allowed_origins`. */
     /**
      * Accepted `Host` values (host[:port]; a host without a port matches any
      * port). Others are refused with 403, which defeats DNS rebinding. NULL:
@@ -58,8 +59,8 @@ typedef struct mcp_http_options {
      * behind a proxy that validates it).
      */
     const mcp_str *allowed_hosts;
-    size_t allowed_host_count;
-    size_t max_body_bytes; /**< Larger bodies get 413. 0: 4 MiB. */
+    size_t allowed_host_count; /**< Number of entries in `allowed_hosts`. */
+    size_t max_body_bytes;     /**< Larger bodies get 413. 0: 4 MiB. */
     /**
      * Sessions of session-based revisions: at most this many at once. When
      * full, the least recently used idle session is ended to make room, one
@@ -79,15 +80,16 @@ typedef struct mcp_http_options {
     const mcp_auth_resource_options *auth;
 } mcp_http_options;
 
+/** Initializes an ::mcp_http_options with its defaults. */
 #define MCP_HTTP_OPTIONS_INIT MCP_STRUCT_INIT(mcp_http_options)
 
 /** One HTTP request, as received. Everything is borrowed for the call. */
 typedef struct mcp_http_request {
-    uint32_t struct_size;
-    mcp_str method; /**< "POST", ... */
-    const mcp_header *headers;
-    size_t header_count;
-    mcp_str body;
+    uint32_t struct_size;      /**< sizeof(mcp_http_request); set by the INIT macro. */
+    mcp_str method;            /**< "POST", ... */
+    const mcp_header *headers; /**< Request header fields. */
+    size_t header_count;       /**< Number of entries in `headers`. */
+    mcp_str body;              /**< Request body. */
     /**
      * Authenticated caller, if the integrator authenticated it. Sessions are
      * bound to it: a request naming a session that another principal started
@@ -96,6 +98,7 @@ typedef struct mcp_http_request {
     mcp_str principal;
 } mcp_http_request;
 
+/** Initializes an ::mcp_http_request with its defaults. */
 #define MCP_HTTP_REQUEST_INIT MCP_STRUCT_INIT(mcp_http_request)
 
 /** Pass as @p body_len to ::mcp_http_responder.start for a streamed body. */
@@ -119,10 +122,12 @@ typedef struct mcp_http_responder {
     mcp_status (*write)(void *ctx, const void *data, size_t len);
     /** The response is complete. Called exactly once, last. */
     void (*end)(void *ctx);
-    void *ctx;
+    void *ctx; /**< Passed to the three callbacks. */
 } mcp_http_responder;
 
+/** Serves one ::mcp_server over Streamable HTTP; framework-neutral. */
 typedef struct mcp_http_endpoint mcp_http_endpoint;
+/** One HTTP request in progress on an endpoint, from mcp_http_handle() until it is closed. */
 typedef struct mcp_http_exchange mcp_http_exchange;
 
 /** Creates an endpoint serving @p srv (already started). @p options may be NULL. */
@@ -195,10 +200,12 @@ MCP_API size_t mcp_http_endpoint_open_count(mcp_http_endpoint *ep);
 /* Built-in HTTP/1.1 server                                                  */
 /* ------------------------------------------------------------------------- */
 
+/** The built-in HTTP/1.1 server. */
 typedef struct mcp_http_server mcp_http_server;
 
+/** Options for the built-in HTTP/1.1 server. */
 typedef struct mcp_http_server_options {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< sizeof(mcp_http_server_options); set by the INIT macro. */
     /**
      * Address to bind. NULL: "127.0.0.1". For a name, such as "localhost", every
      * address it resolves to that this machine has. "::" takes IPv4 connections
@@ -218,6 +225,7 @@ typedef struct mcp_http_server_options {
     bool healthz;                 /**< Answer `GET /healthz` with 200. */
 } mcp_http_server_options;
 
+/** Initializes an ::mcp_http_server_options with its defaults. */
 #define MCP_HTTP_SERVER_OPTIONS_INIT MCP_STRUCT_INIT(mcp_http_server_options)
 
 /** Binds and listens. @p options may be NULL. */

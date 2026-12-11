@@ -74,8 +74,11 @@
 
 MCP_BEGIN_DECLS
 
+/** An MCP client: one connection to a server through a transport. */
 typedef struct mcp_client mcp_client;
+/** A request in flight, from its start function until mcp_client_request_free(). */
 typedef struct mcp_client_request mcp_client_request;
+/** An input request from the server (elicitation, sampling, roots) awaiting an answer. */
 typedef struct mcp_client_input mcp_client_input;
 
 /* ------------------------------------------------------------------------- */
@@ -89,15 +92,15 @@ typedef struct mcp_client_message {
      * message that answers or relates to the request. 0 for notifications.
      */
     uint64_t exchange;
-    mcp_str method;
-    mcp_str body; /**< One serialized JSON-RPC message, without a trailing newline. */
+    mcp_str method; /**< The JSON-RPC method; empty for a response. */
+    mcp_str body;   /**< One serialized JSON-RPC message, without a trailing newline. */
     /**
      * Streamable HTTP request metadata headers (`MCP-Protocol-Version`,
      * `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`). Empty unless the transport
      * declares #MCP_CLIENT_TRANSPORT_HTTP.
      */
     const mcp_header *headers;
-    size_t header_count;
+    size_t header_count; /**< Number of entries in `headers`. */
 } mcp_client_message;
 
 /**
@@ -107,8 +110,9 @@ typedef struct mcp_client_message {
  */
 #define MCP_CLIENT_TRANSPORT_HTTP 1u
 
+/** A client transport: how the engine sends messages and receives the answers. */
 typedef struct mcp_client_transport {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< sizeof(mcp_client_transport); set by the INIT macro. */
     /** Called once by mcp_client_create(), before any other call. Optional. */
     void (*attach)(void *ctx, mcp_client *client);
     /**
@@ -131,7 +135,7 @@ typedef struct mcp_client_transport {
     mcp_status (*poll)(void *ctx, int timeout_ms);
     /** Frees the transport. Called once, by mcp_client_destroy(). */
     void (*destroy)(void *ctx);
-    void *ctx;
+    void *ctx;      /**< Passed to every callback. */
     unsigned flags; /**< #MCP_CLIENT_TRANSPORT_HTTP or 0. */
     /**
      * A legacy-era session was established with @p protocol_version (the
@@ -210,6 +214,7 @@ typedef void (*mcp_client_notification_fn)(mcp_client *client, mcp_client_reques
 /** A diagnostic for the application's log, such as an excluded tool. */
 typedef void (*mcp_client_warning_fn)(void *user, mcp_str message);
 
+/** Options for mcp_client_create(). */
 typedef struct mcp_client_options {
     uint32_t struct_size;           /**< sizeof(mcp_client_options); set by the INIT macro. */
     const mcp_allocator *allocator; /**< NULL: the C library. */
@@ -283,6 +288,7 @@ typedef struct mcp_client_options {
     uint32_t max_input_requests;
 } mcp_client_options;
 
+/** Initializes an ::mcp_client_options with its defaults. */
 #define MCP_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_client_options)
 
 /**
@@ -360,9 +366,10 @@ typedef void (*mcp_client_progress_fn)(mcp_client_request *request, double progr
 typedef void (*mcp_client_task_fn)(mcp_client_request *request, mcp_str task_id,
                                    mcp_task_status status, mcp_str message, void *user);
 
+/** Options for one request. Initialize with #MCP_CLIENT_REQUEST_OPTIONS_INIT. */
 typedef struct mcp_client_request_options {
-    uint32_t struct_size;
-    mcp_client_done_fn on_done;         /**< Optional. */
+    uint32_t struct_size;       /**< sizeof(mcp_client_request_options); set by the INIT macro. */
+    mcp_client_done_fn on_done; /**< Optional. */
     mcp_client_progress_fn on_progress; /**< Set: ask for progress (adds a progress token). */
     /**
      * Notifications about this request: log messages, and for
@@ -376,8 +383,8 @@ typedef struct mcp_client_request_options {
     MCP_DEPRECATED_MEMBER(MCP__MSG_LOGGING)
     bool log;
     MCP_DEPRECATED_MEMBER(MCP__MSG_LOGGING)
-    mcp_log_level log_level;
-    bool bypass_cache; /**< Ignore cached results (the response may still be cached). */
+    mcp_log_level log_level; /**< Lowest level of log messages wanted. Deprecated feature. */
+    bool bypass_cache;       /**< Ignore cached results (the response may still be cached). */
     /**
      * Extra members of the request's `_meta`, as JSON object text, for
      * extensions: sent in both eras and on every round of the request.
@@ -396,6 +403,7 @@ typedef struct mcp_client_request_options {
     mcp_client_task_fn on_task; /**< Optional. Needs mcp_client_options.tasks. */
 } mcp_client_request_options;
 
+/** Initializes an ::mcp_client_request_options with its defaults. */
 #define MCP_CLIENT_REQUEST_OPTIONS_INIT MCP_STRUCT_INIT(mcp_client_request_options)
 
 /**
@@ -409,34 +417,48 @@ MCP_NODISCARD MCP_API mcp_status mcp_client_request_start(mcp_client *client, mc
                                                           const mcp_client_request_options *options,
                                                           mcp_client_request **out);
 
-/* Typed starters. JSON arguments are object text; empty means `{}` or none. */
-
+/**
+ * @name Typed starters
+ * Each starts a request like mcp_client_request_start(). A @p cursor is the
+ * `nextCursor` of the previous page, or empty for the first page. JSON
+ * arguments are object text; empty means `{}` or none.
+ * @{
+ */
+/** `server/discover`: the server's info, capabilities and protocol versions. */
 MCP_NODISCARD MCP_API mcp_status mcp_client_discover(mcp_client *client,
                                                      const mcp_client_request_options *options,
                                                      mcp_client_request **out);
+/** `tools/list`: one page of tools. */
 MCP_NODISCARD MCP_API mcp_status mcp_client_list_tools(mcp_client *client, mcp_str cursor,
                                                        const mcp_client_request_options *options,
                                                        mcp_client_request **out);
+/** `tools/call`: calls the tool @p name with @p arguments. */
 MCP_NODISCARD MCP_API mcp_status mcp_client_call_tool(mcp_client *client, mcp_str name,
                                                       mcp_str arguments,
                                                       const mcp_client_request_options *options,
                                                       mcp_client_request **out);
+/** `resources/list`: one page of resources. */
 MCP_NODISCARD MCP_API mcp_status
 mcp_client_list_resources(mcp_client *client, mcp_str cursor,
                           const mcp_client_request_options *options, mcp_client_request **out);
+/** `resources/templates/list`: one page of resource templates. */
 MCP_NODISCARD MCP_API mcp_status mcp_client_list_resource_templates(
     mcp_client *client, mcp_str cursor, const mcp_client_request_options *options,
     mcp_client_request **out);
+/** `resources/read`: reads the resource at @p uri. */
 MCP_NODISCARD MCP_API mcp_status mcp_client_read_resource(mcp_client *client, mcp_str uri,
                                                           const mcp_client_request_options *options,
                                                           mcp_client_request **out);
+/** `prompts/list`: one page of prompts. */
 MCP_NODISCARD MCP_API mcp_status mcp_client_list_prompts(mcp_client *client, mcp_str cursor,
                                                          const mcp_client_request_options *options,
                                                          mcp_client_request **out);
+/** `prompts/get`: the prompt @p name, filled in with @p arguments. */
 MCP_NODISCARD MCP_API mcp_status mcp_client_get_prompt(mcp_client *client, mcp_str name,
                                                        mcp_str arguments,
                                                        const mcp_client_request_options *options,
                                                        mcp_client_request **out);
+/** @} */
 
 /**
  * `completion/complete`: suggested values for the argument @p arg_name, typed
@@ -472,12 +494,12 @@ MCP_NODISCARD MCP_API mcp_status mcp_client_unsubscribe_resource(
 
 /** What a `subscriptions/listen` request asks for. Initialize with #MCP_LISTEN_FILTER_INIT. */
 typedef struct mcp_listen_filter {
-    uint32_t struct_size;
-    bool tools_list_changed;
-    bool prompts_list_changed;
-    bool resources_list_changed;
+    uint32_t struct_size;         /**< sizeof(mcp_listen_filter); set by the INIT macro. */
+    bool tools_list_changed;      /**< `notifications/tools/list_changed`. */
+    bool prompts_list_changed;    /**< `notifications/prompts/list_changed`. */
+    bool resources_list_changed;  /**< `notifications/resources/list_changed`. */
     const mcp_str *resource_uris; /**< `resourceSubscriptions`. */
-    size_t resource_uri_count;
+    size_t resource_uri_count;    /**< Number of entries in `resource_uris`. */
     /**
      * `taskIds` (Tasks extension): `notifications/tasks` for these tasks.
      * Needs the extension declared (mcp_client_options.tasks or
@@ -485,9 +507,10 @@ typedef struct mcp_listen_filter {
      * subscribes to the tasks it follows itself.
      */
     const mcp_str *task_ids;
-    size_t task_id_count;
+    size_t task_id_count; /**< Number of entries in `task_ids`. */
 } mcp_listen_filter;
 
+/** Initializes an ::mcp_listen_filter with its defaults. */
 #define MCP_LISTEN_FILTER_INIT MCP_STRUCT_INIT(mcp_listen_filter)
 
 /**
@@ -639,6 +662,7 @@ MCP_API void mcp_client_input_fail(mcp_client_input *input, mcp_status status);
 /* In-memory transport                                                       */
 /* ------------------------------------------------------------------------- */
 
+/** An MCP server engine (mcp/server.h). */
 typedef struct mcp_server mcp_server;
 
 /**
