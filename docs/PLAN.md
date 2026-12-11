@@ -116,12 +116,12 @@ The 2026-07-28 revision is the largest change since MCP launched. The SDK should
 The engines never read sockets, spawn threads or sleep. Transports feed them bytes and metadata, and drain their output:
 
 ```c
-/* Server: one inbound message in, a stream of outbound events through a sink.
+/* Server: one inbound message in, a stream of outbound messages through a sink.
    Request-scoped notifications (progress, log) come first; exactly one final
    response comes last. Stateless for modern-era requests. */
 mcp_status mcp_server_dispatch(mcp_server *srv,
-                               const mcp_inbound *in,   /* bytes + transport facts: headers, principal, era hint */
-                               mcp_sink *out);          /* vtable: emit(), end(), is_cancelled() */
+                               const mcp_inbound *in,   /* bytes + transport facts: headers, principal, session */
+                               const mcp_sink *sink);   /* vtable: send(), done() */
 ```
 
 Results:
@@ -129,37 +129,42 @@ Results:
 - users can plug the server into nginx, h2o, libuv, their own epoll loop or an RTOS UART;
 - fuzzing the engine is trivial: bytes in, assertions on bytes out.
 
-The client engine mirrors this: `mcp_client_*` calls produce outbound messages through a transport vtable, and the transport pushes inbound bytes back. A small optional `mcp_loop` (poll, epoll, kqueue, IOCP-lite) and blocking convenience wrappers (`mcp_client_call_tool_sync`) sit on top for simple programs.
+The client engine mirrors this: `mcp_client_*` calls produce outbound messages through a transport vtable, and the transport pushes inbound bytes back. There is no event-loop integration yet (§12): a program drives its client with `mcp_client_poll()`, or blocks in `mcp_client_wait()` until one request has finished.
 
 ### 4.2 Concurrency model
 
-- The `mcp_server` registry is **immutable after `mcp_server_start()`**, or changes only through an RCU-style swap that emits list_changed. `mcp_server_dispatch` is therefore **reentrant and safe to call from any number of threads at once**. That fits the stateless spec.
+- After `mcp_server_start()`, the `mcp_server` registry changes only through an RCU-style swap that emits list_changed. `mcp_server_dispatch` is therefore **reentrant and safe to call from any number of threads at once**. That fits the stateless spec.
 - **Asynchronous handlers:**
-  - a handler may call `mcp_ctx_defer(ctx)` and return `MCP_PENDING`;
-  - it later calls `mcp_ctx_complete(...)` from any thread;
+  - a handler may return `MCP_PENDING` and keep its `mcp_call`;
+  - it later calls `mcp_call_complete(call, status)` from any thread;
   - this enables thread pools and async I/O without the SDK owning threads.
-- Cancellation: `mcp_ctx_is_cancelled()`. It is fed by `notifications/cancelled` on stdio and by stream closure on HTTP.
+- Cancellation: `mcp_call_is_cancelled()`. It is fed by `notifications/cancelled` on stdio and by stream closure on HTTP.
 - `mcp_client` objects are **not** internally synchronised. Document "one thread at a time per client", as libcurl does with easy handles.
-- Atomics come from `<stdatomic.h>`, with an MSVC shim. There are no global mutable variables. `mcp_global_init()` is not needed.
+- Atomics come from compiler intrinsics (`src/core/atomic.h`), because MSVC's C11 atomics are still experimental. There are no global mutable variables, so there is no global init function.
 
 ### 4.3 MRTR and the legacy adapter (the subtle part)
 
 A handler asks for input by returning `MCP_INPUT_REQUIRED` after filling input requests and optional state:
 
 ```c
-static mcp_status book_flight(mcp_call_ctx *ctx, const mcp_json *args,
-                              mcp_tool_result *out, void *user)
+static mcp_status book_flight(mcp_call *call, void *user)
 {
-    const mcp_json *ok = mcp_ctx_input_response(ctx, MCP_STR("confirm"));
-    if (!ok) {
-        if (!mcp_ctx_client_has(ctx, MCP_CAP_ELICITATION_FORM))
-            return mcp_tool_result_error_text(out, MCP_STR("confirmation required but client cannot elicit"));
-        MCP_TRY(mcp_ctx_request_elicit_form(ctx, MCP_STR("confirm"),
-                                           MCP_STR("Book this flight?"), confirm_schema));
-        MCP_TRY(mcp_ctx_set_state(ctx, quote_bytes, quote_len));   /* sealed by the engine */
-        return MCP_INPUT_REQUIRED;
+    const mcp_json *confirmed = mcp_call_input_response(call, MCP_STR("confirm"));
+    if (confirmed == NULL) {
+        if (!mcp_call_client_has(call, MCP_CLIENT_CAP_ELICITATION_FORM)) {
+            mcp_status st = mcp_call_set_tool_error(call, true);
+            return st != MCP_OK ? st
+                                : mcp_call_add_text(call, MCP_STR("this client cannot ask its user"));
+        }
+        mcp_json_mut *schema = mcp_json_mut_parse(mcp_call_builder(call), MCP_STR(CONFIRM_SCHEMA));
+        mcp_status st = mcp_call_request_elicitation(call, MCP_STR("confirm"),
+                                                     MCP_STR("Book this flight?"), schema);
+        if (st == MCP_OK) {
+            st = mcp_call_set_state(call, &quote, sizeof quote); /* sealed by the engine */
+        }
+        return st == MCP_OK ? MCP_INPUT_REQUIRED : st;
     }
-    /* ok holds the client's ElicitResult; mcp_ctx_state() returns the verified, unsealed bytes */
+    /* confirmed is the client's ElicitResult; mcp_call_state() gives the verified, unsealed quote */
     ...
 }
 ```
@@ -178,41 +183,45 @@ static mcp_status book_flight(mcp_call_ctx *ctx, const mcp_json *args,
 
 - **Naming:** prefix `mcp_`. Types are `mcp_thing`, macros `MCP_THING`. Internal symbols use `mcp__`, are hidden and are never exported.
 - **Handles and option structs:**
-  - opaque handles with `create`/`destroy` pairs; `destroy(NULL)` is a no-op;
+  - opaque handles with `create`/`destroy` pairs (or `free`); `destroy(NULL)` is a no-op;
   - option structs are initialised with macros (`MCP_SERVER_OPTIONS_INIT`) and carry a leading `uint32_t struct_size`, so fields can be added without an ABI break.
 - **Errors and strings:**
-  - functions return `mcp_status` (an enum, `MCP_NODISCARD`);
-  - rich detail comes from `mcp_error` (code, message, optional JSON data) through `mcp_last_error(handle)`, which is per handle and not thread-local;
-  - strings are `mcp_str {const char *ptr; size_t len;}`, always UTF-8 and validated on input; NUL-terminated variants are convenience only.
+  - functions return `mcp_status` (an enum, mostly `MCP_NODISCARD`); there is no "last error" to query;
+  - JSON-RPC errors have their own calls: a handler sets one (code, message, optional JSON data) with `mcp_call_fail()`, and a client reads the one it got with `mcp_client_request_error()`;
+  - strings are `mcp_str {const char *ptr; size_t len;}`, always UTF-8 and validated on input, and not NUL-terminated; `mcp_str_from_cstr()` and `MCP_STR()` make one from a C string.
 - **Memory and ownership:**
-  - an `mcp_allocator {malloc, realloc, free, ctx}` is injected at create time, defaulting to libc;
+  - an `mcp_allocator {alloc_fn, realloc_fn, free_fn, ctx}` is injected at create time, defaulting to libc;
   - per-request arenas: everything a handler receives is borrowed for the duration of the call, and everything it builds goes into a request arena, so handlers do no manual frees;
-  - every pointer parameter's ownership (borrowed or transferred) is documented in the header and annotated (`MCP_BORROWED`, `MCP_TAKES`).
+  - every pointer parameter's ownership (borrowed or transferred) is documented in the header.
 - **JSON:** an opaque `mcp_json` facade (read: get/iterate; write: builder in an arena). Users never see yyjson types, so the backend can be replaced.
 - **Callbacks:** every callback takes a `void *user`.
 - **Deprecation:** `MCP_DEPRECATED("msg")` on deprecated spec features (roots, sampling, logging), plus a run-time `on_deprecation` hook. This helps meet the Tier 1 "surface deprecations" obligation.
-- **Version and features:** `MCP_VERSION_{MAJOR,MINOR,PATCH}`, `mcp_version()`, `MCP_SPEC_LATEST "2026-07-28"`. Feature macros (`MCP_HAS_HTTP_CLIENT`, …) are generated into `mcp/config.h`.
+- **Version and features:** `MCP_VERSION_{MAJOR,MINOR,PATCH}` and `MCP_VERSION_STRING` for the headers, `mcp_version_string()` and `mcp_version_number()` for the library at run time, and `MCP_PROTOCOL_LATEST` (`"2026-07-28"`) for the spec. The version and feature macros (`MCP_HAS_HTTP_CLIENT`, `MCP_SHARED`) are generated into `mcp/config.h`.
 
 Server sketch:
 
 ```c
+/* Error checks left out: each call returns an mcp_status. */
 mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-o.info = (mcp_implementation){ MCP_STR("weather"), MCP_STR("1.2.0") };
-o.supported_versions = MCP_VERSIONS_MODERN_AND_LEGACY;     /* {"2026-07-28","2025-11-25"} */
-o.state_key = key32;                                       /* AEAD key for requestState */
+o.info.name = MCP_STR("weather");
+o.info.version = MCP_STR("1.2.0");
+o.state_keys = keys;                         /* mcp_state_key ring for requestState; NULL: a random key */
+o.state_key_count = 1;
+o.list_cache = (mcp_cache_hint){.ttl_ms = 60000, .scope = MCP_CACHE_PUBLIC};
 
 mcp_server *srv;
-MCP_TRY(mcp_server_create(&o, &srv));
+mcp_server_create(&o, &srv);                 /* serves every supported revision unless o.versions says otherwise */
 
 mcp_tool_def t = MCP_TOOL_DEF_INIT;
 t.name = MCP_STR("get_forecast");
-t.input_schema = MCP_JSON_LIT("{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"x-mcp-header\":\"City\"}},\"required\":[\"city\"]}");
-t.cache = (mcp_cache_hint){ .ttl_ms = 60000, .scope = MCP_CACHE_PUBLIC };
-t.fn = get_forecast; t.user = app;
-MCP_TRY(mcp_server_add_tool(srv, &t));
+t.input_schema = MCP_STR("{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"x-mcp-header\":\"City\"}},\"required\":[\"city\"]}");
+t.fn = get_forecast;
+t.user = app;
+mcp_server_add_tool(srv, &t);
 
-MCP_TRY(mcp_server_start(srv));
-return mcp_stdio_serve(srv, NULL);           /* or mcp_http_serve(srv, &http_opts) (built-in HTTP/1.1) */
+mcp_server_start(srv);
+mcp_stdio_serve(srv, NULL);                  /* or mcp_http_serve(srv, &http_options) (built-in HTTP/1.1) */
+mcp_server_destroy(srv);
 ```
 
 ---

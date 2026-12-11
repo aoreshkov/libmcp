@@ -205,8 +205,9 @@ MCP_NODISCARD MCP_API mcp_status mcp_arena_create(const mcp_allocator *alloc, si
 MCP_API void mcp_arena_destroy(mcp_arena *arena);
 
 /**
- * Allocates @p size bytes aligned to @p align (a power of two, or 0 for
- * maximal alignment). Returns NULL on exhaustion, on overflow, or if @p size is 0.
+ * Allocates @p size bytes aligned to @p align: a power of two no greater than
+ * `alignof(max_align_t)`, or 0 for that maximum. Returns NULL on exhaustion, on
+ * overflow, on any other @p align, or if @p size is 0.
  */
 MCP_API void *mcp_arena_alloc(mcp_arena *arena, size_t size, size_t align);
 

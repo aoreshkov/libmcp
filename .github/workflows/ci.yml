@@ -41,6 +41,23 @@ jobs:
       - run: cmake --build --preset ${{ matrix.preset }}
       - run: ctest --preset ${{ matrix.preset }}
 
+  linux-32bit:
+    name: linux gcc 32-bit (i686)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CFLAGS: -m32
+      CXXFLAGS: -m32
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-multilib g++-multilib
+      # Without the HTTP client: the runner has no 32-bit libcurl.
+      - run: cmake --preset dev -DMCP_WITH_CURL=OFF
+      - run: cmake --build --preset dev
+      - run: ctest --preset dev
+
   sanitizers:
     name: ${{ matrix.preset }} (${{ matrix.cc }})
     runs-on: ubuntu-24.04
@@ -147,8 +164,10 @@ jobs:
       - run: cmake --preset dev
       - run: cmake --build --preset dev
       - run: ctest --preset dev
-      # Build only: the DLL's import/export attributes must agree in every target.
+      # The DLL's import/export attributes must agree in every target, and an
+      # installed DLL must work for a consumer.
       - run: cmake --preset shared && cmake --build --preset shared
+      - run: ctest --preset shared -R install_consumer
 
   interop-ts:
     name: interop (TypeScript SDK client, stdio)

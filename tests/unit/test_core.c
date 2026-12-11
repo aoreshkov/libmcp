@@ -95,7 +95,9 @@ UTEST(arena, rejects_bad_requests)
     mcp_arena *a = NULL;
     ASSERT_EQ(MCP_OK, mcp_arena_create(NULL, 0, 0, &a));
     ASSERT_TRUE(mcp_arena_alloc(a, 0, 0) == NULL);
-    ASSERT_TRUE(mcp_arena_alloc(a, 8, 3) == NULL);        /* not a power of two */
+    ASSERT_TRUE(mcp_arena_alloc(a, 8, 3) == NULL);                  /* not a power of two */
+    ASSERT_TRUE(mcp_arena_alloc(a, 8, TEST_MAX_ALIGN * 2) == NULL); /* over the maximum */
+    ASSERT_TRUE(mcp_arena_alloc(a, 8, TEST_MAX_ALIGN) != NULL);
     ASSERT_TRUE(mcp_arena_alloc(a, SIZE_MAX, 1) == NULL); /* overflow */
     ASSERT_TRUE(mcp_arena_alloc(a, SIZE_MAX - 8, 8) == NULL);
     ASSERT_TRUE(mcp_arena_alloc(NULL, 8, 0) == NULL);

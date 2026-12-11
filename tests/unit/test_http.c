@@ -26,6 +26,7 @@
 
 #if !defined(_WIN32)
 #  include <arpa/inet.h>
+#  include <errno.h>
 #  include <fcntl.h>
 #  include <netinet/in.h>
 #  include <poll.h>
@@ -819,6 +820,10 @@ static void tclose(tsock s)
 {
     closesocket(s);
 }
+static bool trecv_timed_out(void)
+{
+    return WSAGetLastError() == WSAETIMEDOUT;
+}
 #else
 typedef int tsock;
 #  define TBAD (-1)
@@ -826,14 +831,25 @@ static void tclose(tsock s)
 {
     close(s);
 }
+static bool trecv_timed_out(void)
+{
+    return errno == EAGAIN; /* EWOULDBLOCK is the same on every system here */
+}
 #endif
 
+/* Connects to the server under test. Reads on the socket give up after 30 s. */
 static tsock tconnect(uint16_t port)
 {
     tsock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == TBAD) {
         return TBAD;
     }
+#if defined(_WIN32)
+    DWORD tv = 30000;
+#else
+    struct timeval tv = {30, 0};
+#endif
+    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
@@ -860,13 +876,22 @@ static bool tsend(tsock s, const char *data)
     return true;
 }
 
-/* Reads until `until` appears (or EOF/limit). Returns bytes read. */
+/*
+ * Reads until `until` appears (or EOF/limit). Returns bytes read: 0, with an empty buf, if the
+ * server went silent before that, so that the caller's checks fail.
+ */
 static size_t trecv_until(tsock s, char *buf, size_t cap, const char *until)
 {
     size_t len = 0;
     buf[0] = '\0';
     while (len + 1 < cap && (until == NULL || strstr(buf, until) == NULL)) {
         long n = (long)recv(s, buf + len, (int)(cap - 1 - len), 0);
+        if (n < 0 && trecv_timed_out()) {
+            (void)fprintf(stderr, "no data for 30 s, waiting for %s; got: %s\n",
+                          until != NULL ? until : "the end", buf);
+            buf[0] = '\0';
+            return 0;
+        }
         if (n <= 0) {
             break;
         }
