@@ -182,15 +182,21 @@ struct mcp_client {
     size_t auth_len;
     mcp__atomic deprecations; /* mcp_deprecation bits already reported */
     bool destroying;          /* sends nothing more, not even tasks/cancel */
+    unsigned busy; /* public calls in progress that may run callbacks: destroy is deferred */
+    bool closing;  /* destroyed by a callback: freed when the outermost call returns */
 };
 
 MCP__HIDDEN uint64_t mcp__client_now(const mcp_client *c);
+
+/* Parses JSON the client wrote itself from a message that passed c->limits. */
+MCP__HIDDEN mcp_status mcp__client_reparse(const mcp_client *c, mcp_str text, mcp_json_doc **out);
 
 /* Cache (cache.c). */
 MCP__HIDDEN bool mcp__cache_method(mcp_str method);
 MCP__HIDDEN const mcp__centry *mcp__cache_get(mcp_client *c, mcp_str key);
 MCP__HIDDEN void mcp__cache_put(mcp_client *c, mcp_str key, mcp_str uri, mcp_str auth,
                                 const mcp_json *result);
+/* Drops matching entries, and keeps the responses of requests in flight out of the cache. */
 MCP__HIDDEN void mcp__cache_invalidate(mcp_client *c, mcp_str method, mcp_str uri);
 MCP__HIDDEN void mcp__cache_dispose(mcp_client *c);
 

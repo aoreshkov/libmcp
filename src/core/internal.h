@@ -124,6 +124,27 @@ static inline void *mcp__calloc(const mcp_allocator *a, size_t count, size_t siz
     return p;
 }
 
+/* @p count elements of @p size bytes, uninitialized; NULL if the size overflows. */
+static inline void *mcp__malloc_n(const mcp_allocator *a, size_t count, size_t size)
+{
+    size_t total;
+    return mcp__mul_overflow(count, size, &total) ? NULL : mcp__malloc(a, total);
+}
+
+/* @p len bytes and a terminating NUL; NULL if the size overflows. */
+static inline char *mcp__malloc_str(const mcp_allocator *a, size_t len)
+{
+    size_t total;
+    return mcp__add_overflow(len, 1, &total) ? NULL : (char *)mcp__malloc(a, total);
+}
+
+/* @p count elements of @p size bytes from @p arena; NULL if the size overflows. */
+static inline void *mcp__arena_alloc_n(mcp_arena *arena, size_t count, size_t size)
+{
+    size_t total;
+    return mcp__mul_overflow(count, size, &total) ? NULL : mcp_arena_alloc(arena, total, 0);
+}
+
 static inline void *mcp__realloc(const mcp_allocator *a, void *ptr, size_t old_size,
                                  size_t new_size)
 {

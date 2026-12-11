@@ -266,6 +266,7 @@ static mcp_status check_object_keys(yyjson_val *obj, walk_scratch *ws)
         if (mcp__mul_overflow(n, sizeof(yyjson_val *), &bytes)) {
             return MCP_ERR_LIMIT_EXCEEDED;
         }
+        /* keys_cap passed the same check when it was set, so its size cannot overflow. */
         yyjson_val **p = (yyjson_val **)mcp__realloc(ws->alloc, (void *)ws->keys,
                                                      ws->keys_cap * sizeof(yyjson_val *), bytes);
         if (p == NULL) {

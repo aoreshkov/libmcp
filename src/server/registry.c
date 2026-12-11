@@ -635,8 +635,8 @@ static mcp_status copy_options(mcp_server *srv, mcp_server_options o)
     static const char *const defaults[] = {MCP_PROTOCOL_2026_07_28, MCP_PROTOCOL_2025_11_25,
                                            MCP_PROTOCOL_2025_06_18, MCP_PROTOCOL_2025_03_26};
     size_t nv = o.version_count != 0 ? o.version_count : MCP__ARRAY_LEN(defaults);
-    srv->versions = mcp_arena_alloc(a, nv * sizeof(mcp_str), 0);
-    srv->legacy_versions = mcp_arena_alloc(a, nv * sizeof(mcp_str), 0);
+    srv->versions = mcp__arena_alloc_n(a, nv, sizeof(mcp_str));
+    srv->legacy_versions = mcp__arena_alloc_n(a, nv, sizeof(mcp_str));
     if (srv->versions == NULL || srv->legacy_versions == NULL) {
         return MCP_ERR_NO_MEMORY;
     }

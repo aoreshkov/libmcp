@@ -82,7 +82,7 @@ const mcp__centry *mcp__cache_get(mcp_client *c, mcp_str key)
 
 static char *dup_bytes(const mcp_allocator *a, mcp_str s)
 {
-    char *p = mcp__malloc(a, s.len + 1);
+    char *p = mcp__malloc_str(a, s.len);
     if (p != NULL) {
         if (s.len != 0) {
             memcpy(p, s.ptr, s.len);
@@ -135,7 +135,7 @@ void mcp__cache_put(mcp_client *c, mcp_str key, mcp_str uri, mcp_str auth, const
             break;
         }
     }
-    while (c->cache_count > c->o.cache_entries) {
+    while (c->cache != NULL && c->cache_count > c->o.cache_entries) {
         mcp__centry *last = c->cache;
         while (last->next != NULL) {
             last = last->next;
@@ -158,6 +158,13 @@ void mcp__cache_invalidate(mcp_client *c, mcp_str method, mcp_str uri)
             drop(c, e);
         }
         e = next;
+    }
+    /* A response to a request already sent may show the state before the change. */
+    for (mcp_client_request *rq = c->live; rq != NULL; rq = rq->next) {
+        if (rq->state == MCP__RQ_SENT && mcp_str_eq(rq->method, method) &&
+            (uri.len == 0 || mcp_str_eq(rq->name, uri))) {
+            rq->cacheable = false;
+        }
     }
 }
 

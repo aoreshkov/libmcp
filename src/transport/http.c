@@ -100,7 +100,7 @@ static mcp_status copy_list(mcp_arena *a, const mcp_str *in, size_t n, mcp_str *
     if (n == 0) {
         return MCP_OK;
     }
-    *out = mcp_arena_alloc(a, n * sizeof(mcp_str), 0);
+    *out = mcp__arena_alloc_n(a, n, sizeof(mcp_str));
     if (*out == NULL) {
         return MCP_ERR_NO_MEMORY;
     }
@@ -617,7 +617,9 @@ static mcp_session *session_provisional(mcp_http_endpoint *ep, mcp_str principal
     if (mcp_session_create(ep->srv, &s) != MCP_OK) {
         return NULL;
     }
-    hsess *r = mcp__calloc(ep->alloc, 1, sizeof *r + principal.len);
+    size_t size;
+    hsess *r =
+        mcp__add_overflow(sizeof *r, principal.len, &size) ? NULL : mcp__calloc(ep->alloc, 1, size);
     if (r == NULL) {
         mcp_session_destroy(s);
         return NULL;

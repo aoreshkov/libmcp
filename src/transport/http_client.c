@@ -601,7 +601,11 @@ static mcp_status auth_headers(hc *t, hx *x)
         st = add_raw(&x->sent, l->data);
     }
     size_t tl = strlen(token);
-    char *line = st == MCP_OK ? mcp__malloc(t->alloc, tl + 23) : NULL;
+    size_t ll = 0;
+    if (st == MCP_OK && mcp__add_overflow(tl, 22, &ll)) {
+        st = MCP_ERR_NO_MEMORY;
+    }
+    char *line = st == MCP_OK ? mcp__malloc_str(t->alloc, ll) : NULL;
     if (line != NULL) {
         memcpy(line, "Authorization: Bearer ", 22);
         memcpy(line + 22, token, tl);
@@ -982,7 +986,7 @@ static mcp_status h_send(void *ctx, const mcp_client_message *msg)
     }
     x->initialize = mcp_str_eq(msg->method, MCP_STR("initialize"));
     mcp_status st = MCP_OK;
-    x->body = mcp__malloc(t->alloc, msg->body.len + 1);
+    x->body = mcp__malloc_str(t->alloc, msg->body.len);
     if (x->body == NULL || memchr(msg->body.ptr, '\0', msg->body.len) != NULL) {
         st = x->body == NULL ? MCP_ERR_NO_MEMORY : MCP_ERR_INVALID_ARGUMENT;
     } else {
@@ -1102,7 +1106,7 @@ static void h_session(void *ctx, mcp_str version)
         }
         return; /* the session ended (expired) */
     }
-    t->version = mcp__malloc(t->alloc, version.len + 1);
+    t->version = mcp__malloc_str(t->alloc, version.len);
     if (t->version == NULL) {
         t->failed = MCP_ERR_NO_MEMORY;
         return;

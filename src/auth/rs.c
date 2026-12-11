@@ -183,7 +183,7 @@ static mcp_status copy_strs(mcp_arena *a, const mcp_str *in, size_t n, bool scop
     if (n == 0) {
         return MCP_OK;
     }
-    *out = mcp_arena_alloc(a, n * sizeof(mcp_str), 0);
+    *out = mcp__arena_alloc_n(a, n, sizeof(mcp_str));
     if (*out == NULL) {
         return MCP_ERR_NO_MEMORY;
     }
@@ -329,7 +329,7 @@ mcp_status mcp__auth_rs_create(const mcp_allocator *alloc, const mcp_auth_resour
         rs->required_n = o.required_scope_count;
     }
     if (st == MCP_OK && o.audience_count != 0) {
-        rs->audiences = mcp_arena_alloc(rs->arena, o.audience_count * sizeof(mcp_str), 0);
+        rs->audiences = mcp__arena_alloc_n(rs->arena, o.audience_count, sizeof(mcp_str));
         st = rs->audiences != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
         for (size_t i = 0; st == MCP_OK && i < o.audience_count; i++) {
             if (o.audiences[i].len == 0 || !mcp_utf8_valid(o.audiences[i])) {
