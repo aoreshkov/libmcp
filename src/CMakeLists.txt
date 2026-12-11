@@ -142,10 +142,16 @@ set_target_properties(mcp PROPERTIES
   SOVERSION ${_mcp_soversion}
   C_VISIBILITY_PRESET hidden)
 if(NOT MSVC)
-  # find_library only says whether libm exists. Link it by name: the full path
-  # it returns would be written into the exported targets of a static install.
-  find_library(MCP_LIBM m)
-  if(MCP_LIBM)
+  # Try to link it: find_library misses the libm of a gcc -m32 build on Debian
+  # and Ubuntu. Link it by name: a full path would be written into the exported
+  # targets of a static install.
+  include(CheckCSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state()
+  list(APPEND CMAKE_REQUIRED_LIBRARIES m)
+  check_c_source_compiles("int main(void) { return 0; }" MCP_HAVE_LIBM)
+  cmake_pop_check_state()
+  if(MCP_HAVE_LIBM)
     target_link_libraries(mcp PRIVATE m)
   endif()
 endif()
@@ -180,8 +186,8 @@ if(MCP_BUILD_TESTS OR MCP_BUILD_FUZZERS)
   if(WIN32)
     target_link_libraries(mcp_testlib PUBLIC bcrypt ws2_32 shell32 ole32)
   endif()
-  if(MCP_LIBM)
-    target_link_libraries(mcp_testlib PUBLIC ${MCP_LIBM})
+  if(MCP_HAVE_LIBM)
+    target_link_libraries(mcp_testlib PUBLIC m)
   endif()
 endif()
 
