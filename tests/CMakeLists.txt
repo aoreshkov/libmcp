@@ -212,6 +212,10 @@ endif()
 if(MCP_INSTALL AND NOT _mcp_sanitizing AND NOT MCP_ENABLE_COVERAGE AND NOT CMAKE_CROSSCOMPILING
    AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}"
    AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}")
+  set(_mcp_gnu_like OFF)
+  if(MCP_IS_GNU_LIKE AND NOT MSVC)
+    set(_mcp_gnu_like ON)
+  endif()
   add_test(NAME install_consumer
     COMMAND "${CMAKE_COMMAND}"
       "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
@@ -223,6 +227,7 @@ if(MCP_INSTALL AND NOT _mcp_sanitizing AND NOT MCP_ENABLE_COVERAGE AND NOT CMAKE
       "-DSHARED=${BUILD_SHARED_LIBS}"
       "-DGENERATOR=${CMAKE_GENERATOR}"
       "-DC_COMPILER=${CMAKE_C_COMPILER}"
+      "-DGNU_LIKE=${_mcp_gnu_like}"
       "-DCONSUMER_DIR=${CMAKE_CURRENT_SOURCE_DIR}/install/consumer"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/install/check_install.cmake")
   set_tests_properties(install_consumer PROPERTIES TIMEOUT 300)

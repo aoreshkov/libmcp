@@ -47,10 +47,34 @@ UTEST(sse, events_at_every_split_point)
                              ": keepalive\n\n"
                              "data: incomplete";
     const char *want = "[message|{\"a\":1}][message|x\ny][message|][other|z]";
-    for (size_t split = 3; split <= sizeof in - 1; split++) {
+    for (size_t split = 0; split <= sizeof in - 1; split++) {
         got g;
         parse_split(in, sizeof in - 1, split, &g);
         EXPECT_STREQ(want, g.text);
+    }
+}
+
+UTEST(sse, a_bom_is_skipped_at_every_split_point)
+{
+    static const char in[] = "\xEF\xBB\xBF"
+                             "data: first\n\n";
+    for (size_t split = 0; split <= sizeof in - 1; split++) {
+        got g;
+        parse_split(in, sizeof in - 1, split, &g);
+        EXPECT_STREQ("[message|first]", g.text);
+    }
+}
+
+/* The start of a BOM that does not become one is data. */
+UTEST(sse, half_a_bom_is_data)
+{
+    static const char in[] = "\xEF\xBB" /* part of the first field's name */
+                             "data: lost\n"
+                             "data: kept\n\n";
+    for (size_t split = 0; split <= sizeof in - 1; split++) {
+        got g;
+        parse_split(in, sizeof in - 1, split, &g);
+        EXPECT_STREQ("[message|kept]", g.text);
     }
 }
 

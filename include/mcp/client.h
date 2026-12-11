@@ -19,6 +19,9 @@
  * timeout) means a legacy one, and the engine falls back to the `initialize`
  * handshake. The outcome is kept for the client's lifetime. Requests started
  * meanwhile wait for it. A client with legacy versions only skips the probe.
+ * If the server answers `initialize` with a version the client does not
+ * support, the waiting requests and all later ones fail with
+ * #MCP_ERR_UNSUPPORTED and are not sent: destroy the client to disconnect.
  *
  * For every request in the modern era the engine
  *  - adds the per-request `_meta` (protocol version, client capabilities,
@@ -528,7 +531,8 @@ MCP_API bool mcp_client_request_done(const mcp_client_request *request);
  * #MCP_PENDING while in flight; then #MCP_OK (a complete result),
  * #MCP_ERR_RPC (a JSON-RPC error), #MCP_ERR_CANCELLED, #MCP_ERR_TIMEOUT,
  * #MCP_ERR_IO (the exchange broke), #MCP_ERR_PROTOCOL (an invalid response),
- * #MCP_ERR_UNSUPPORTED (an input request the client cannot answer),
+ * #MCP_ERR_UNSUPPORTED (an input request the client cannot answer, or no
+ * protocol version in common),
  * #MCP_ERR_LIMIT_EXCEEDED (too many rounds or input requests) or the error of a callback.
  * A request followed as a task ends like this too: a `completed` task with
  * #MCP_OK and its result, a `failed` one with #MCP_ERR_RPC and its error, a

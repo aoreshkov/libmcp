@@ -4,12 +4,15 @@
 /*
  * Blocks form a singly linked list, newest first. Each block's header is
  * followed by its payload. Oversized requests get a dedicated block.
+ *
+ * The payload is aligned by its address, not by its offset: some malloc()s
+ * align to less than max_align_t (8 bytes instead of 16 on 32-bit Windows).
  */
 typedef struct arena_block {
     struct arena_block *next;
     size_t size; /* total bytes obtained from the allocator, header included */
     size_t used; /* payload bytes consumed */
-    alignas(mcp__max_align_t) unsigned char data[];
+    unsigned char data[];
 } arena_block;
 
 struct mcp_arena {
@@ -21,6 +24,12 @@ struct mcp_arena {
 };
 
 #define ARENA_DEFAULT_BLOCK ((size_t)4096)
+
+/* Bytes to skip so that b->data + used is aligned to @p align, a power of two. */
+static size_t arena_padding(const arena_block *b, size_t used, size_t align)
+{
+    return (size_t)(0u - (uintptr_t)(b->data + used)) & (align - 1);
+}
 
 static arena_block *arena_new_block(mcp_arena *a, size_t min_payload)
 {
@@ -99,26 +108,32 @@ void *mcp_arena_alloc(mcp_arena *arena, size_t size, size_t align)
         align = alignof(mcp__max_align_t);
     }
     if ((align & (align - 1)) != 0 || align > alignof(mcp__max_align_t)) {
-        return NULL; /* not a power of two, or stricter than blocks guarantee */
+        return NULL; /* not a power of two, or stricter than any type needs */
     }
 
     arena_block *b = arena->head;
     if (b != NULL) {
         size_t payload_cap = b->size - offsetof(arena_block, data);
-        size_t start = (b->used + (align - 1)) & ~(align - 1);
+        size_t start;
         size_t end;
-        if (start >= b->used && !mcp__add_overflow(start, size, &end) && end <= payload_cap) {
+        if (!mcp__add_overflow(b->used, arena_padding(b, b->used, align), &start) &&
+            !mcp__add_overflow(start, size, &end) && end <= payload_cap) {
             b->used = end;
             return b->data + start;
         }
     }
 
-    b = arena_new_block(arena, size);
+    size_t payload; /* with room for the padding */
+    if (mcp__add_overflow(size, align - 1, &payload)) {
+        return NULL;
+    }
+    b = arena_new_block(arena, payload);
     if (b == NULL) {
         return NULL;
     }
-    b->used = size;
-    return b->data;
+    size_t pad = arena_padding(b, 0, align);
+    b->used = pad + size;
+    return b->data + pad;
 }
 
 mcp_str mcp_arena_strdup(mcp_arena *arena, mcp_str s)

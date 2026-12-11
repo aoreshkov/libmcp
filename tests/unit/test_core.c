@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "mcp/mcp.h"
@@ -104,6 +105,36 @@ UTEST(arena, rejects_bad_requests)
     ASSERT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_arena_create(NULL, 0, 0, NULL));
     mcp_arena_destroy(a);
     mcp_arena_destroy(NULL);
+}
+
+/* Blocks that are 8 bytes off maximal alignment, like malloc's on 32-bit Windows. */
+static void *off8_alloc(void *ctx, size_t size)
+{
+    (void)ctx;
+    char *p = size <= SIZE_MAX - 16 ? malloc(size + 16) : NULL;
+    return p != NULL ? p + 8 : NULL;
+}
+
+static void off8_free(void *ctx, void *ptr)
+{
+    (void)ctx;
+    free((char *)ptr - 8);
+}
+
+UTEST(arena, aligns_in_blocks_that_are_not)
+{
+    mcp_allocator off8 = {off8_alloc, NULL, off8_free, NULL};
+    mcp_arena *a = NULL;
+    ASSERT_EQ(MCP_OK, mcp_arena_create(&off8, 256, 0, &a));
+    for (size_t size = 1; size < 600; size += 7) { /* also larger than a block */
+        for (size_t align = 1; align <= TEST_MAX_ALIGN; align *= 2) {
+            unsigned char *p = mcp_arena_alloc(a, size, align);
+            ASSERT_TRUE(p != NULL);
+            ASSERT_EQ((uintptr_t)0, (uintptr_t)p % align);
+            memset(p, 0xAB, size);
+        }
+    }
+    mcp_arena_destroy(a);
 }
 
 UTEST(arena, max_bytes_cap)

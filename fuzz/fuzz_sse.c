@@ -74,9 +74,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     log parts;
     mcp_status a = run(p, n, n != 0 ? n : 1, &whole);
     mcp_status b = run(p, n, chunk, &parts);
-    /* A leading BOM split across chunks is treated as data: skip the comparison then. */
-    bool bom = n >= 3 && memcmp(p, "\xEF\xBB\xBF", 3) == 0 && chunk < 3;
-    if (!bom && a == MCP_OK && b == MCP_OK) {
+    if (a == MCP_OK && b == MCP_OK) {
         CHECK(whole.events == parts.events);
         CHECK(whole.text.len == parts.text.len);
         CHECK(whole.text.len == 0 || memcmp(whole.text.data, parts.text.data, whole.text.len) == 0);

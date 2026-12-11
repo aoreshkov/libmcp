@@ -412,12 +412,16 @@ UTEST(oauth_loopback, times_out_and_cancels)
     EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
     EXPECT_EQ(2, g_br.opened);
 
-    /* Cancelled from another thread during the wait. */
+    /* Cancelled from another thread during the wait, well before the timeout. */
+    mcp_oauth_loopback_destroy(lb);
+    lb = make_loopback(60000);
+    ASSERT_TRUE(lb != NULL);
+    uri = mcp_oauth_loopback_redirect_uri(lb);
     g_br.mode = BROWSER_CANCEL;
     t0 = mcp__mono_ms();
     EXPECT_EQ(MCP_ERR_CANCELLED, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
     browser_join(&g_br);
-    EXPECT_LT(mcp__mono_ms() - t0, (uint64_t)190);
+    EXPECT_LT(mcp__mono_ms() - t0, (uint64_t)30000);
 
     /* The URL could not be shown: its status is returned. */
     g_br.mode = BROWSER_NONE;

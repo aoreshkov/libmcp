@@ -637,12 +637,18 @@ static mcp_session *session_provisional(mcp_http_endpoint *ep, mcp_str principal
         while (t != NULL && t->next != NULL) {
             t = t->next;
         }
+        /* Its own first, so that no principal can end the others' sessions by opening many. */
         for (; t != NULL; t = t->prev) {
-            if (session_idle(t)) {
+            bool own = mcp_str_eq((mcp_str){t->principal, t->principal_len}, principal);
+            if ((own || victim == NULL) && session_idle(t)) {
                 victim = t;
-                session_unlink_locked(ep, t);
-                break;
+                if (own) {
+                    break;
+                }
             }
+        }
+        if (victim != NULL) {
+            session_unlink_locked(ep, victim);
         }
     }
     bool room = ep->session_count < ep->max_sessions;

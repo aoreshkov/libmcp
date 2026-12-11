@@ -5,8 +5,8 @@
 #   cmake -DROOT=src -P scripts/check_freestanding.cmake
 #
 # Every C source and header under ROOT may include only the headers in
-# _allowed (plus project headers in quotes), and may not call the allocator or
-# stdio directly, except:
+# _allowed (plus project headers in quotes), and may not call the allocator,
+# stdio or the hosted part of string.h directly, except:
 #   - files named platform_*.c / platform_*.h (the platform layer),
 #   - files in _exempt (replaceable backends that wrap third-party code), and
 #   - files in _hosted_paths (the transport drivers, the OAuth client, which
@@ -26,7 +26,7 @@ get_filename_component(ROOT "${ROOT}" ABSOLUTE)
 
 set(_allowed
   float.h limits.h stdalign.h stdarg.h stdbool.h stdckdint.h stddef.h stdint.h
-  string.h # mem*/str* only
+  string.h # the mem*/str* functions a freestanding C23 library has
   intrin.h) # MSVC compiler intrinsics (atomics), no OS calls
 set(_exempt
   core/json_yyjson.c) # JSON backend: includes yyjson.c, math.h, stdio.h, stdlib.h
@@ -42,7 +42,12 @@ set(_hosted_paths
   transport/sys.h
   auth/loopback.c # the loopback redirect listener and the browser launcher
   auth/oauth_client.c) # discovery, registration and token requests on libcurl
-set(_forbidden "malloc|calloc|realloc|free|printf|fprintf|abort|exit")
+# The second line: string.h functions that allocate, or use a locale or global
+# state. A name comes after the longer ones that start with it.
+set(_forbidden "malloc|calloc|realloc|free|printf|fprintf|abort|exit"
+  "strdupa|strdup|strndupa|strndup|strcoll_l|strcoll|strxfrm_l|strxfrm|strtok_r|strtok_s|strtok"
+  "strerror_r|strerror_s|strerror_l|strerror|strsignal|strcasecmp|strncasecmp|_strdup")
+list(JOIN _forbidden "|" _forbidden)
 
 # Removes /* */ and // comments, scanning left to right like a C lexer would
 # (string literals are not special-cased).
@@ -130,14 +135,14 @@ foreach(rel IN LISTS _files)
     endif()
   endforeach()
 
-  # Direct allocator/stdio calls. Calls through a struct member (a->free(...))
+  # Direct calls of _forbidden functions. Calls through a struct member (a->free(...))
   # are allowed: "->_" turns the name into a longer identifier.
   _strip_comments("${text}" code)
   string(REPLACE "->" "->_" code "${code}")
   string(REGEX MATCHALL "[^A-Za-z0-9_](${_forbidden})[ \t\r\n]*\\(" calls " ${code}")
   foreach(c IN LISTS calls)
     string(REGEX MATCH "(${_forbidden})" fn "${c}")
-    list(APPEND _bad "${rel}: direct call to ${fn}() (use the mcp_allocator / platform layer)")
+    list(APPEND _bad "${rel}: direct call to ${fn}() (use mcp_allocator, the platform layer or core/str.c)")
   endforeach()
 endforeach()
 
