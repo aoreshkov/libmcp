@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # API reference for the public headers. Run from the repository root:
-#   doxygen docs/api/Doxyfile
+#   mkdir -p build/docs && doxygen docs/api/Doxyfile
 # Output: build/docs/html/index.html. Any warning fails the run, including an
 # undocumented public declaration.
 

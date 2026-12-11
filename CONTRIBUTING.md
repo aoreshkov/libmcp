@@ -28,7 +28,7 @@ so it can be proposed as an official SDK later.
    CC=clang CXX=clang++ cmake --preset coverage && cmake --build --preset coverage
    scripts/coverage.sh 85
    ```
-   Every public declaration needs a Doxygen comment: `doxygen docs/api/Doxyfile` must finish
+   Every public declaration needs a Doxygen comment: `mkdir -p build/docs && doxygen docs/api/Doxyfile` must finish
    without a warning (CI pins Doxygen 1.15.0). To compare the ABI with `main` as CI does
    (libabigail's `abidiff`): `scripts/abi_check.sh origin/main`.
 4. Add a line under `Unreleased` in [CHANGELOG.md](CHANGELOG.md) for any user-visible change.

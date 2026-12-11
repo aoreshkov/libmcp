@@ -268,7 +268,9 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/doxygen-$DOXYGEN_VERSION/bin" >> "$GITHUB_PATH"
       - name: Doxygen (fails on any warning, including an undocumented declaration)
-        run: doxygen docs/api/Doxyfile
+        run: |
+          mkdir -p build/docs
+          doxygen docs/api/Doxyfile
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: api-docs
