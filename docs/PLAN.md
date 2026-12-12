@@ -1,6 +1,6 @@
 # MCP C SDK: Implementation Plan
 
-Status: draft v2, 2026-12-05 (owner decisions recorded in §11, last 2026-12-08). Progress (§12) updated 2026-12-12: P0–P4 verified in CI (P2's 24 CPU-hours of HTTP fuzzing reached 2026-12-12, with no findings); P5 implemented (the independent auth review remains); two whole-project reviews done and fixed; P6 mostly done (Tasks extension, OpenTelemetry trace context, deprecation reporting, API review, per-feature examples, API reference and ABI check, external event loops, SSE stream replay; a user guide remains); P7 not started.
+Status: draft v2, 2026-12-05 (owner decisions recorded in §11, last 2026-12-08). Progress (§12) updated 2026-12-12: P0–P4 verified in CI (P2's 24 CPU-hours of HTTP fuzzing reached 2026-12-12, with no findings); P5 implemented (the independent auth review remains); two whole-project reviews done and fixed; P6 done except hosting the API reference and recording the ABI baseline at the first release (Tasks extension, OpenTelemetry trace context, deprecation reporting, API review, per-feature examples, API reference and ABI check, external event loops, SSE stream replay, a user guide); P7 not started.
 Project: repo `libmcp` (github.com/aoreshkov/libmcp), library `libmcp`, CMake package `mcp`, licence Apache-2.0. Community implementation and candidate official SDK
 Target spec: **MCP 2026-07-28** (current), with dual-era support for **2025-11-25** (legacy)
 Target quality bar: **SEP-1730 Tier 2 at 1.0, then Tier 1**
@@ -536,7 +536,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 - **Deferred**:
   - The 2024-11-05 HTTP+SSE client fallback (no requirement set tests it).
   - `mcp_loop` / fd export for external event loops (blocking `mcp_client_wait` / `mcp_client_poll` remain the integration points). The fd export was done in P6 (#36).
-  - Server-side resumability of legacy SSE streams (event replay). Done in P6 (#37) for response streams.
+  - Server-side resumability of legacy SSE streams (event replay). Done in P6: response streams in #37, the session's GET stream in #41.
   - Refresh-and-retry on `-32020`, and the Windows stdio client, still open from P3 (both done 2026-12-07).
 
 ### CI (2026-12-06): every job green, P0 exit criteria met
@@ -581,7 +581,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 - **Fuzzing**: `fuzz_server` and `fuzz_http` reach session paths (#12). New targets: `fuzz_oauth` (#26) and `fuzz_stdio` (#28). That makes nine targets, all in the nightly workflow and run for 2 minutes on every PR.
 - **CodeQL**: the alerts in library and example code are fixed (#33).
 
-### P6 (2026-12-09 to 2026-12-12): mostly done
+### P6 (2026-12-09 to 2026-12-12): done except hosting and the ABI baseline
 
 - **Tasks extension** (`io.modelcontextprotocol/tasks`; #15, #17, #18):
   - Server: `mcp_server_options.tasks` turns it on, and tools opt in with `mcp_tool_def.task_support`.
@@ -615,24 +615,25 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 - **SSE stream replay** (#37; deferred from P4): with `mcp_http_options.sse_replay_bytes` set, a session's SSE response stream gives each event an `id` and keeps its latest events up to that many bytes.
   - A client disconnect parks the stream instead of cancelling the request. A `GET` with the session id and `Last-Event-ID` replays the events after that id, then the stream carries on until the response. Resuming a stream that another connection still carries takes it over.
   - An id whose events are gone, or an unknown stream, gets 400 (404 stays for an expired session). A parked stream that is not resumed within `sse_replay_timeout_ms` (60 s by default) is cancelled.
-  - Off by default. Single-JSON-body responses and the session's own `GET` stream are not resumable.
-  - Tested end to end: the libmcp client resumes through a proxy that cuts the connection.
+  - The session's own `GET` stream (#41) gives its events ids too. The notifications sent while its client is away are kept and replayed to a `GET` with `Last-Event-ID`. A `GET` without it replaces a stream whose client has left; one while the stream is still connected gets 409. A left stream ends after `sse_replay_timeout_ms`, or on DELETE. Each session can hold up to `sse_replay_bytes` for it, so memory grows with `max_sessions` (`docs/DEPLOYMENT.md`).
+  - The HTTP client already reopened the `GET` stream with `Last-Event-ID`. Since #41 it reopens without the id when the server refuses the resumption with a 4xx (other than 404, 405 and 429), instead of retrying the same id.
+  - Off by default. Single-JSON-body responses are not resumable.
+  - Tested end to end: the libmcp client resumes a response stream and the `GET` stream through a proxy that cuts the connection.
+- **User guide** (#40): `docs/guide/`, ten chapters: getting started, servers, input requests, clients, transports, subscriptions and list changes, tasks, authorization, JSON, and operations (threads, memory and limits, scaling out, observability, deprecations, versioning). Every C block is compiled with the tests (`mcp_guide_snippets`, `cmake/McpGuideSnippets.cmake`) under the project's warnings, so the guide cannot drift from the API. `CONTRIBUTING.md` asks for a guide update with every user-visible change. This meets the P6 exit bar, "docs cover every feature with examples".
 - **Examples** (#22): one runnable example per feature area: `stdio_client`, `tasks`, `subscriptions`, `http_server` and `http_client`, next to `hello_stdio_server`, `everything_server` and `everything_client`. The three self-contained ones run as CTest smoke tests.
 - **API reference and ABI check** (#34):
   - `docs/api/Doxyfile` builds the reference from the public headers.
   - Any Doxygen warning, including an undocumented declaration, fails the `api docs` CI job. CI uses Doxygen 1.15.0, pinned by checksum.
   - `scripts/abi_check.sh` compares the shared library with the PR base using libabigail's `abidiff`.
   - The `abi` job only reports before 1.0. From 1.0 it fails an incompatible change without a major version bump (`docs/VERSIONING.md`).
-- **CI**: an MSVC ARM64 cross build (#13). The `ci` workflow has 26 jobs since #34 added the API docs and ABI jobs.
-- **State of `main` on 2026-12-12** (run `48891217455`, `d214900`):
+- **CI**: an MSVC ARM64 cross build (#13). The `ci` workflow has 26 jobs since #34 added the API docs and ABI jobs. A flaky unit test that could die of `SIGPIPE` when the server closed first was fixed in #39 (`MSG_NOSIGNAL`, or `SO_NOSIGPIPE` on macOS).
+- **State of `main` on 2026-12-12** (run `48980173917`, `3e68e87`):
   - Server conformance: all 50 scenarios of 2026-07-28 (196/196 checks) and all 33 of 2025-11-25 (80/80).
   - Client conformance: 50 of 50 scenario runs, auth included.
-  - Coverage (llvm-cov, `src/`): 89.2% of lines (the gate is 85%), 98.4% of functions, 75.2% of branches.
+  - Coverage (llvm-cov, `src/`): 89.3% of lines (the gate is 85%), 98.4% of functions, 75.4% of branches.
 - **Still open in P6**:
-  - A user guide beyond the README and the API reference. The exit bar is "docs cover every feature with examples".
   - Hosting the API reference: CI builds it as an artifact only.
   - Recording the ABI baseline at the first release.
-  - Optional: replay for the session's own `GET` stream, which still reopens without `Last-Event-ID`.
 
 ### Next (as of 2026-12-12)
 
@@ -707,7 +708,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
    - §10 item 9 (ending a subscription): [modelcontextprotocol#3348](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/3348), open. libmcp matches its proposed fix. Optional: a short comment there adding libmcp as another implementation that follows `subscriptions.mdx`.
    - TS SDK ordering of notifications against responses: [typescript-sdk#3018](https://github.com/modelcontextprotocol/typescript-sdk/issues/3018), open, fix PRs #3023 and #2967. Nothing to add.
 6. **SDK Working Group**: decided 2026-12-08, contact now (§11). The owner sends the message.
-7. **P6 remainder**: a user guide, a hosted API reference, and the ABI baseline at the first release. The two items deferred from P4 are done: the fd export for external event loops (#36) and server-side replay of SSE response streams on `Last-Event-ID` (#37). Replay for the session's own `GET` stream is optional.
+7. **P6 remainder**: a hosted API reference, and the ABI baseline at the first release. Done: the user guide (#40), and the two items deferred from P4, the fd export for external event loops (#36) and server-side replay on `Last-Event-ID`, for response streams (#37) and the session's `GET` stream (#41).
 8. **P7 (1.0)**:
    - API freeze.
    - OSS-Fuzz onboarding.
