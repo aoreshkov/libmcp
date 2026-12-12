@@ -145,7 +145,10 @@ Migration notes for code written against earlier snapshots of `main`:
   stream's latest events. A client that loses the connection resumes with a GET carrying
   `Last-Event-ID`: the events after it are replayed, and the stream goes on until the response.
   The request is cancelled only if no resume comes within `sse_replay_timeout_ms` (60 s by
-  default). The session's GET stream is not resumable.
+  default). The session's GET stream is resumable too: the notifications sent while its client
+  is away are kept and replayed, and a GET without `Last-Event-ID` replaces the stream. The HTTP
+  client reopens that stream with `Last-Event-ID`, and without it when the server refuses the
+  resumption with a 4xx.
 - API reference: `doxygen docs/api/Doxyfile` builds it into `build/docs/html`. Every public
   declaration is documented, and CI fails on any Doxygen warning.
 - An ABI check in CI: `scripts/abi_check.sh` compares the shared library with the pull request's

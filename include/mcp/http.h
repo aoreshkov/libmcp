@@ -29,8 +29,8 @@
  * A closed response stream cancels its request, as in the stateless
  * revision, unless stream resumption is on (`sse_replay_bytes`): then the
  * request goes on, and the client can resume the stream with a GET carrying
- * `Last-Event-ID` (2025-03-26 and later). The session's GET stream itself is
- * not resumable.
+ * `Last-Event-ID` (2025-03-26 and later). The session's GET stream is
+ * resumable the same way.
  */
 #ifndef MCP_HTTP_H
 #define MCP_HTTP_H
@@ -92,12 +92,17 @@ typedef struct mcp_http_options {
      * connection still carries ends that connection and takes the stream
      * over. 0: off (a closed stream cancels its request).
      * Responses that are a single JSON body are not resumable.
+     *
+     * The session's GET stream works the same way: while its client is away,
+     * the session's notifications are kept for a resume, and the stream stays
+     * the session's (a GET without `Last-Event-ID` replaces it). So each
+     * session can hold up to this many bytes as well.
      */
     size_t sse_replay_bytes;
     /**
      * With `sse_replay_bytes`: how long a disconnected stream waits to be
-     * resumed. Then its request is cancelled and its events are dropped.
-     * 0: 60 seconds.
+     * resumed. Then its request is cancelled and its events are dropped (the
+     * session's GET stream ends). 0: 60 seconds.
      */
     uint32_t sse_replay_timeout_ms;
 } mcp_http_options;

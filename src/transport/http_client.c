@@ -8,10 +8,12 @@
  * Legacy-era sessions (2025-11-25 and earlier), once the engine reports one:
  * the `Mcp-Session-Id` of the initialize response goes on every later request
  * and a DELETE ends the session on destroy; a GET stream carries the server's
- * own messages and is reopened when it ends (waiting longer after each failure;
- * never after a 405, and after a 404 only for a new session); a response stream
- * that breaks before its response is resumed with a GET and `Last-Event-ID`,
- * after the server's `retry` delay.
+ * own messages and is reopened when it ends, with `Last-Event-ID` once it had
+ * an event with an id (waiting longer after each failure; never after a 405,
+ * and after a 404 only for a new session; after another 4xx, which refuses the
+ * resumption, without the id); a response stream that breaks before its
+ * response is resumed with a GET and `Last-Event-ID`, after the server's
+ * `retry` delay.
  *
  * HTTP+SSE (2024-11-05) servers: when the initialize POST is refused with a
  * 4xx, a GET of the URL is tried. If it opens an event stream whose first event
@@ -88,7 +90,8 @@ typedef struct hx {
     size_t sid_len;
     uint64_t start_at; /* not started yet: start then (monotonic ms) */
     unsigned resumes;
-    bool delivered; /* a message arrived on it */
+    bool delivered;    /* a message arrived on it */
+    bool sent_last_id; /* a GET with Last-Event-ID */
     CURL *easy;
     struct curl_slist *headers;
     struct curl_slist *sent; /* headers plus Authorization, as sent; NULL: headers */
@@ -668,6 +671,7 @@ static mcp_status open_get(hc *t, hx_kind kind, uint64_t exchange, mcp_str last_
     }
     if (st == MCP_OK && last_id.len != 0) {
         st = add_header(t, &x->headers, MCP_STR("Last-Event-ID"), last_id);
+        x->sent_last_id = true;
     }
     if (st == MCP_OK) {
         st = add_common(t, x, false);
@@ -942,6 +946,9 @@ static void finalize(hc *t, hx *x, CURLcode res)
         bool again = !gone && t->version != NULL;
         char last[sizeof x->parser.last_id]; /* x is freed before the GET is opened */
         size_t last_len = x->parser.last_id_len;
+        if (res == CURLE_OK && x->sent_last_id && http >= 400 && http < 500 && http != 429) {
+            last_len = 0; /* the server cannot resume from there: open a new stream */
+        }
         memcpy(last, x->parser.last_id, last_len);
         unlink_hx(t, x);
         hx_free(t, x);

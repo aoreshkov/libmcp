@@ -385,6 +385,7 @@ UTEST(http_client, an_external_loop_drives_the_client)
 }
 
 static char g_note[128];
+static int g_notes; /* notifications seen */
 
 static void on_note(mcp_client *c, mcp_client_request *rq, mcp_str method, const mcp_json *params,
                     void *user)
@@ -394,6 +395,7 @@ static void on_note(mcp_client *c, mcp_client_request *rq, mcp_str method, const
     (void)user;
     (void)snprintf(g_note, sizeof g_note, "%s%.*s", rq != NULL ? "rq:" : "", (int)method.len,
                    method.ptr);
+    g_notes++;
 }
 
 UTEST(http_client, legacy_session_loopback)
@@ -772,6 +774,31 @@ UTEST(http_client, session_stream_resumes_after_last_event_id)
     fake_stop(f);
 }
 
+UTEST(http_client, a_refused_session_stream_resume_opens_a_new_stream)
+{
+    /* The stream ends after event "abc"; the GET resuming from it gets a 400. */
+    fake *f = fake_start_with(1, false, 2, 400, 0, false);
+    ASSERT_TRUE(f != NULL);
+    mcp_client *c = fake_client(f, 2000, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+    for (int i = 0; i < 400 && atomic_load(&f->gets) < 2; i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 5));
+    }
+    EXPECT_STREQ("abc", f->last_event_id);
+    /* The next GET opens a new stream: no Last-Event-ID. */
+    for (int i = 0; i < 1000 && atomic_load(&f->gets) < 3; i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 5));
+    }
+    EXPECT_EQ(3, atomic_load(&f->gets));
+    EXPECT_STREQ("", f->last_event_id);
+    mcp_client_destroy(c);
+    fake_stop(f);
+}
+
 UTEST(http_client, session_404_on_the_stream_starts_a_new_session)
 {
     /* A stream that ends, then the session expires: the GET that reopens it gets a 404. */
@@ -849,6 +876,7 @@ typedef struct proxy {
     atomic_int stop;
     atomic_int armed; /* cut the next connection whose response carries an event id */
     atomic_int cuts;
+    atomic_int resumes; /* requests with Last-Event-ID */
 } proxy;
 
 static bool send_all(int fd, const char *p, size_t n)
@@ -864,14 +892,20 @@ static bool send_all(int fd, const char *p, size_t n)
     return true;
 }
 
-static bool has_event_id(const char *p, size_t n)
+static bool has_bytes(const char *p, size_t n, const char *what)
 {
-    for (size_t i = 0; i + 5 <= n; i++) {
-        if (memcmp(p + i, "\nid: ", 5) == 0) {
+    size_t k = strlen(what);
+    for (size_t i = 0; i + k <= n; i++) {
+        if (memcmp(p + i, what, k) == 0) {
             return true;
         }
     }
     return false;
+}
+
+static bool has_event_id(const char *p, size_t n)
+{
+    return has_bytes(p, n, "\nid: ");
 }
 
 static int connect_upstream(uint16_t port)
@@ -913,6 +947,9 @@ static void run_proxy(void *arg)
             if ((f[1 + 2 * i].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
                 ssize_t m = recv(down[i], buf, sizeof buf, 0);
                 drop[i] = m <= 0 || !send_all(up[i], buf, (size_t)m);
+                if (!drop[i] && has_bytes(buf, (size_t)m, "Last-Event-ID:")) {
+                    atomic_fetch_add(&p->resumes, 1);
+                }
             }
             if (!drop[i] && (f[2 + 2 * i].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
                 ssize_t m = recv(up[i], buf, sizeof buf, 0);
@@ -1052,6 +1089,89 @@ UTEST(http_client, a_broken_stream_is_resumed_from_the_servers_replay)
     EXPECT_EQ(2, g_progress);
     EXPECT_EQ(1, atomic_load(&px.cuts));
     mcp_client_request_free(rq);
+
+    mcp_client_destroy(c);
+    proxy_stop(&px);
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}
+
+/* Adds or removes the tool "late": a tools/list_changed on the session's stream. */
+static bool toggle_tool(mcp_server *srv)
+{
+    if (mcp_server_remove_tool(srv, MCP_STR("late")) == MCP_OK) {
+        return true;
+    }
+    mcp_tool_def t = MCP_TOOL_DEF_INIT;
+    t.name = MCP_STR("late");
+    t.fn = h_plain;
+    return mcp_server_add_tool(srv, &t) == MCP_OK;
+}
+
+UTEST(http_client, a_broken_session_stream_is_resumed_from_the_servers_replay)
+{
+    mcp_server_options sopt = MCP_SERVER_OPTIONS_INIT;
+    sopt.info.name = MCP_STR("srv");
+    sopt.info.version = MCP_STR("1");
+    sopt.list_changed = MCP_LIST_TOOLS;
+    mcp_server *srv = NULL;
+    ASSERT_EQ(MCP_OK, mcp_server_create(&sopt, &srv));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    mcp_http_options ao = MCP_HTTP_OPTIONS_INIT;
+    ao.sse_replay_bytes = 65536;
+    mcp_http_server_options so = MCP_HTTP_SERVER_OPTIONS_INIT;
+    so.workers = 2;
+    so.http = &ao;
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &so, &hs));
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+    proxy px;
+    ASSERT_TRUE(proxy_start(&px, mcp_http_server_port(hs)));
+    char url[64];
+    (void)snprintf(url, sizeof url, "http://127.0.0.1:%u/mcp", (unsigned)px.port);
+
+    mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    ho.url = url;
+    ho.connect_timeout_ms = 2000;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    ASSERT_EQ(MCP_OK, mcp_http_client_transport_create(&ho, &tr));
+    static const mcp_str legacy[] = {{MCP_PROTOCOL_2025_11_25, sizeof MCP_PROTOCOL_2025_11_25 - 1}};
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("http-test");
+    o.info.version = MCP_STR("1");
+    o.on_notification = on_note;
+    o.request_timeout_ms = 10000;
+    o.versions = legacy;
+    o.version_count = 1;
+    mcp_client *c = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_create(&o, &tr, &c));
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq)); /* the session, then its stream */
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+
+    /* The stream breaks after its first event, and the next one is sent while the client
+       is away: the client resumes with Last-Event-ID, and the server replays it. */
+    g_notes = 0;
+    atomic_store(&px.armed, 1);
+    for (int i = 0; i < 400 && g_notes == 0; i++) {
+        if (i % 100 == 20) {
+            ASSERT_TRUE(toggle_tool(srv)); /* once the stream is up */
+        }
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 5));
+    }
+    EXPECT_EQ(1, g_notes);
+    EXPECT_EQ(1, atomic_load(&px.cuts));
+    sleep_ms(50);
+    ASSERT_TRUE(toggle_tool(srv));
+    for (int i = 0; i < 1000 && g_notes < 2; i++) {
+        EXPECT_EQ(MCP_OK, mcp_client_poll(c, 5));
+    }
+    EXPECT_EQ(2, g_notes);
+    EXPECT_GE(atomic_load(&px.resumes), 1);
 
     mcp_client_destroy(c);
     proxy_stop(&px);

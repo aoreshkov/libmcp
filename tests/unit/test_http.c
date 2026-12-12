@@ -825,33 +825,38 @@ UTEST(http_adapter, get_racing_delete_leaves_no_stale_stream)
     ASSERT_TRUE(srv != NULL);
     race_ctx c;
     memset(&c, 0, sizeof c);
-    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, NULL, &c.ep));
-    uint64_t until = mcp__mono_ms() + 2000;
-    for (int i = 0; i < 20000 && mcp__mono_ms() < until; i++) {
-        ASSERT_TRUE(open_session(c.ep, c.sid));
-        c.end_all = (i & 1) != 0;
-        atomic_store(&c.ready, 0);
-        atomic_store(&c.go, 0);
-        mcp__thread g;
-        mcp__thread d;
-        ASSERT_EQ(MCP_OK, mcp__thread_create(&g, race_get, &c));
-        ASSERT_EQ(MCP_OK, mcp__thread_create(&d, race_end, &c));
-        while (atomic_load(&c.ready) != 2) {
+    /* Without stream resumption, then with it: a left stream then waits for a resume. */
+    mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
+    for (int pass = 0; pass < 2; pass++) {
+        o.sse_replay_bytes = pass == 0 ? 0 : 65536;
+        ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, &o, &c.ep));
+        uint64_t until = mcp__mono_ms() + 1000;
+        for (int i = 0; i < 20000 && mcp__mono_ms() < until; i++) {
+            ASSERT_TRUE(open_session(c.ep, c.sid));
+            c.end_all = (i & 1) != 0;
+            atomic_store(&c.ready, 0);
+            atomic_store(&c.go, 0);
+            mcp__thread g;
+            mcp__thread d;
+            ASSERT_EQ(MCP_OK, mcp__thread_create(&g, race_get, &c));
+            ASSERT_EQ(MCP_OK, mcp__thread_create(&d, race_end, &c));
+            while (atomic_load(&c.ready) != 2) {
+            }
+            atomic_store(&c.go, 1);
+            mcp__thread_join(&g);
+            mcp__thread_join(&d);
+            if (c.end_all) {
+                req_builder b;
+                resp r;
+                rb_session(&b, "DELETE", c.sid, NULL, NULL);
+                resp_init(&r);
+                EXPECT_EQ(200, handle(c.ep, &b, &r));
+            }
+            mcp_http_endpoint_keepalive(c.ep); /* walks the open list */
+            ASSERT_EQ((size_t)0, mcp_http_endpoint_open_count(c.ep));
         }
-        atomic_store(&c.go, 1);
-        mcp__thread_join(&g);
-        mcp__thread_join(&d);
-        if (c.end_all) {
-            req_builder b;
-            resp r;
-            rb_session(&b, "DELETE", c.sid, NULL, NULL);
-            resp_init(&r);
-            EXPECT_EQ(200, handle(c.ep, &b, &r));
-        }
-        mcp_http_endpoint_keepalive(c.ep); /* walks the open list */
-        ASSERT_EQ((size_t)0, mcp_http_endpoint_open_count(c.ep));
+        mcp_http_endpoint_destroy(c.ep);
     }
-    mcp_http_endpoint_destroy(c.ep);
     mcp_server_destroy(srv);
 }
 
@@ -1207,6 +1212,239 @@ UTEST(http_adapter, without_replay_a_last_event_id_opens_the_session_stream)
     EXPECT_EQ(200, resume(ep, sid, "1-1", &g, &y));
     ASSERT_TRUE(y != NULL);
     mcp_http_exchange_close(y);
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+/* ---- Resumption of the session's own stream -------------------------------------- */
+
+/* Adds or removes the tool "late": a tools/list_changed for every session. */
+static bool toggle_tool(mcp_server *srv)
+{
+    if (mcp_server_remove_tool(srv, MCP_STR("late")) == MCP_OK) {
+        return true;
+    }
+    mcp_tool_def t = MCP_TOOL_DEF_INIT;
+    t.name = MCP_STR("late");
+    t.fn = h_text;
+    return mcp_server_add_tool(srv, &t) == MCP_OK;
+}
+
+/* Opens the session's stream with a plain GET: the exchange, or NULL (the status is in r). */
+static mcp_http_exchange *open_stream(mcp_http_endpoint *ep, const char *sid, resp *r)
+{
+    req_builder b;
+    rb_session(&b, "GET", sid, "2025-11-25", NULL);
+    resp_init(r);
+    mcp_http_responder res = {r_start, r_write, r_end, r};
+    mcp_http_exchange *x = NULL;
+    return mcp_http_handle(ep, &b.req, &res, &x) == MCP_PENDING ? x : NULL;
+}
+
+/* How many times text occurs in the body of r. */
+static int count_in(resp *r, const char *text)
+{
+    int n = 0;
+    mcp__mutex_lock(&r->mu);
+    for (const char *p = strstr(r->body, text); p != NULL; p = strstr(p + 1, text)) {
+        n++;
+    }
+    mcp__mutex_unlock(&r->mu);
+    return n;
+}
+
+static int delete_session(mcp_http_endpoint *ep, const char *sid)
+{
+    req_builder b;
+    resp r;
+    rb_session(&b, "DELETE", sid, "2025-11-25", NULL);
+    resp_init(&r);
+    return handle(ep, &b, &r);
+}
+
+#define LIST_CHANGED "notifications/tools/list_changed"
+
+UTEST(http_adapter, the_session_stream_resumes_from_its_last_event_id)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_endpoint *ep = replay_endpoint(srv, 65536, 0);
+    ASSERT_TRUE(ep != NULL);
+    char sid[33];
+    ASSERT_TRUE(open_session(ep, sid));
+    resp s;
+    mcp_http_exchange *x = open_stream(ep, sid, &s);
+    ASSERT_TRUE(x != NULL);
+    EXPECT_EQ(200, s.status);
+    ASSERT_TRUE(toggle_tool(srv));
+    unsigned long long no = stream_of(s.body);
+    ASSERT_TRUE(no != 0);
+    char id[64];
+    (void)snprintf(id, sizeof id, "id: %llu-1\nevent: message\ndata: ", no);
+    EXPECT_TRUE(strstr(s.body, id) != NULL);
+    EXPECT_EQ(1, count_in(&s, LIST_CHANGED));
+
+    /* The client goes away: what the session sends meanwhile is kept. */
+    mcp_http_exchange_close(x);
+    ASSERT_TRUE(toggle_tool(srv));
+    EXPECT_EQ(1, count_in(&s, LIST_CHANGED));
+    mcp_http_endpoint_keepalive(ep);
+    EXPECT_EQ(0, count_in(&s, "keepalive"));
+    EXPECT_EQ((size_t)1, mcp_http_endpoint_open_count(ep));
+
+    /* Resumed after event 1: event 2 is replayed, and the stream goes on. */
+    resp g;
+    mcp_http_exchange *y = NULL;
+    char last[64];
+    (void)snprintf(last, sizeof last, "%llu-1", no);
+    EXPECT_EQ(200, resume(ep, sid, last, &g, &y));
+    ASSERT_TRUE(y != NULL);
+    (void)snprintf(id, sizeof id, "id: %llu-2\n", no);
+    EXPECT_TRUE(strstr(g.body, id) != NULL);
+    EXPECT_EQ(1, count_in(&g, LIST_CHANGED));
+    ASSERT_TRUE(toggle_tool(srv));
+    (void)snprintf(id, sizeof id, "id: %llu-3\n", no);
+    EXPECT_TRUE(strstr(g.body, id) != NULL);
+    mcp_http_endpoint_keepalive(ep);
+    EXPECT_EQ(1, count_in(&g, ": keepalive"));
+
+    /* While a resume carries it, a new stream is refused. */
+    resp r;
+    EXPECT_TRUE(open_stream(ep, sid, &r) == NULL);
+    EXPECT_EQ(409, r.status);
+
+    /* A second resume while the first still carries the stream: the first ends. */
+    resp g2;
+    mcp_http_exchange *y2 = NULL;
+    (void)snprintf(last, sizeof last, "%llu-3", no);
+    EXPECT_EQ(200, resume(ep, sid, last, &g2, &y2));
+    ASSERT_TRUE(y2 != NULL);
+    EXPECT_EQ(1, g.ended);
+    EXPECT_TRUE(strstr(g2.body, "data:") == NULL);
+    mcp_http_exchange_close(y);
+    ASSERT_TRUE(toggle_tool(srv));
+    (void)snprintf(id, sizeof id, "id: %llu-4\n", no);
+    EXPECT_TRUE(strstr(g2.body, id) != NULL);
+
+    /* DELETE ends the session, and with it the resume that carries its stream. */
+    EXPECT_EQ(200, delete_session(ep, sid));
+    EXPECT_EQ(1, g2.ended);
+    mcp_http_exchange_close(y2);
+    EXPECT_EQ((size_t)0, mcp_http_endpoint_open_count(ep));
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+UTEST(http_adapter, a_left_session_stream_is_replaced_or_expires)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_endpoint *ep = replay_endpoint(srv, 65536, 20);
+    ASSERT_TRUE(ep != NULL);
+    char sid[33];
+    ASSERT_TRUE(open_session(ep, sid));
+
+    /* A resume while the first connection still carries the stream: that one ends. */
+    resp s;
+    mcp_http_exchange *x = open_stream(ep, sid, &s);
+    ASSERT_TRUE(x != NULL);
+    ASSERT_TRUE(toggle_tool(srv));
+    unsigned long long no = stream_of(s.body);
+    char last[64];
+    (void)snprintf(last, sizeof last, "%llu-1", no);
+    resp g;
+    mcp_http_exchange *y = NULL;
+    EXPECT_EQ(200, resume(ep, sid, last, &g, &y));
+    ASSERT_TRUE(y != NULL);
+    EXPECT_EQ(1, s.ended);
+    mcp_http_exchange_close(x); /* the stream stays: the resume carries it */
+    ASSERT_TRUE(toggle_tool(srv));
+    EXPECT_EQ(1, count_in(&g, LIST_CHANGED));
+    EXPECT_EQ(1, count_in(&s, LIST_CHANGED));
+    mcp_http_exchange_close(y);
+
+    /* A plain GET replaces a stream its client left; the old one cannot be resumed. */
+    resp s2;
+    mcp_http_exchange *x2 = open_stream(ep, sid, &s2);
+    ASSERT_TRUE(x2 != NULL);
+    EXPECT_EQ(200, s2.status);
+    EXPECT_EQ(400, resume(ep, sid, last, &g, &y));
+    ASSERT_TRUE(toggle_tool(srv));
+    EXPECT_EQ(1, count_in(&s2, LIST_CHANGED));
+    unsigned long long no2 = stream_of(s2.body);
+    EXPECT_TRUE(no2 != 0 && no2 != no);
+
+    /* Not resumed in time: the stream ends, and so does the session once idle. */
+    mcp_http_exchange_close(x2);
+    tsleep_ms(40);
+    mcp_http_endpoint_keepalive(ep);
+    (void)snprintf(last, sizeof last, "%llu-1", no2);
+    EXPECT_EQ(400, resume(ep, sid, last, &g, &y));
+    EXPECT_EQ((size_t)0, mcp_http_endpoint_open_count(ep));
+
+    /* One left when the endpoint is destroyed is released. */
+    x = open_stream(ep, sid, &s);
+    ASSERT_TRUE(x != NULL);
+    ASSERT_TRUE(toggle_tool(srv));
+    mcp_http_exchange_close(x);
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+/* Sends list_changed notifications from another thread. */
+static atomic_int g_toggles_done;
+
+static void toggle_many(void *arg)
+{
+    for (int i = 0; i < 400; i++) {
+        if (!toggle_tool(arg)) {
+            break;
+        }
+    }
+    atomic_store(&g_toggles_done, 1);
+}
+
+UTEST(http_adapter, session_stream_resumes_race_a_sender_on_another_thread)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_endpoint *ep = replay_endpoint(srv, (size_t)1 << 20, 0);
+    ASSERT_TRUE(ep != NULL);
+    char sid[33];
+    ASSERT_TRUE(open_session(ep, sid));
+    resp *g = malloc(sizeof *g);
+    ASSERT_TRUE(g != NULL);
+    mcp_http_exchange *x = open_stream(ep, sid, g);
+    ASSERT_TRUE(x != NULL);
+    ASSERT_TRUE(toggle_tool(srv));
+    unsigned long long no = stream_of(g->body);
+    char last[64];
+    (void)snprintf(last, sizeof last, "%llu-1", no);
+    atomic_store(&g_toggles_done, 0);
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, toggle_many, srv));
+    /* Leave and resume while the notifications come. */
+    mcp_http_exchange_close(x);
+    int resumes = 0;
+    while (atomic_load(&g_toggles_done) == 0 || resumes == 0) {
+        mcp_http_exchange *y = NULL;
+        EXPECT_EQ(200, resume(ep, sid, last, g, &y));
+        mcp_http_exchange_close(y);
+        resumes++;
+    }
+    mcp__thread_join(&th);
+    /* All of them were kept: 401 events, the last after event 400. */
+    mcp_http_exchange *y = NULL;
+    (void)snprintf(last, sizeof last, "%llu-400", no);
+    EXPECT_EQ(200, resume(ep, sid, last, g, &y));
+    char id[64];
+    (void)snprintf(id, sizeof id, "id: %llu-401\n", no);
+    EXPECT_TRUE(strstr(g->body, id) != NULL);
+    EXPECT_EQ(1, count_in(g, LIST_CHANGED));
+    mcp_http_exchange_close(y);
+    free(g);
+    EXPECT_EQ(200, delete_session(ep, sid));
+    EXPECT_EQ((size_t)0, mcp_http_endpoint_open_count(ep));
     mcp_http_endpoint_destroy(ep);
     mcp_server_destroy(srv);
 }
