@@ -133,6 +133,10 @@ Migration notes for code written against earlier snapshots of `main`:
 
 ### Added
 
+- `mcp_client_poll_fds`: drives a client from an external event loop. It reports the descriptors
+  the transport waits on (stdio: the pipes, on Windows their event handles; HTTP: libcurl's
+  sockets) and the longest wait before `mcp_client_poll(client, 0)` must run, request timeouts
+  and task polls included. Custom transports opt in with the new `mcp_client_transport.fds`.
 - Stream resumption on the HTTP server, for sessions of 2025-03-26 to 2025-11-25:
   `mcp_http_options.sse_replay_bytes` (off by default) gives SSE events ids and keeps each response
   stream's latest events. A client that loses the connection resumes with a GET carrying

@@ -110,6 +110,24 @@ typedef struct mcp_client_message {
  */
 #define MCP_CLIENT_TRANSPORT_HTTP 1u
 
+/** ::mcp_poll_fd events: wait until the descriptor is readable. */
+#define MCP_POLL_IN 0x1u
+/** ::mcp_poll_fd events: wait until the descriptor is writable. */
+#define MCP_POLL_OUT 0x2u
+/**
+ * ::mcp_poll_fd events (Windows only): `fd` is a waitable `HANDLE` (an event
+ * object), not a socket. Wait for it to be signalled, for example with
+ * `WaitForMultipleObjects()`. Never combined with the other two.
+ */
+#define MCP_POLL_HANDLE 0x4u
+
+/** A descriptor for an external event loop to watch (see mcp_client_poll_fds()). */
+typedef struct mcp_poll_fd {
+    /** POSIX: a file descriptor. Windows: a `SOCKET`, or a `HANDLE` with #MCP_POLL_HANDLE. */
+    intptr_t fd;
+    unsigned events; /**< #MCP_POLL_IN and/or #MCP_POLL_OUT, or #MCP_POLL_HANDLE. */
+} mcp_poll_fd;
+
 /** A client transport: how the engine sends messages and receives the answers. */
 typedef struct mcp_client_transport {
     uint32_t struct_size; /**< sizeof(mcp_client_transport); set by the INIT macro. */
@@ -144,6 +162,15 @@ typedef struct mcp_client_transport {
      * response streams and end the session on destroy. Optional.
      */
     void (*session)(void *ctx, mcp_str protocol_version);
+    /**
+     * For mcp_client_poll_fds(): the descriptors @ref poll would wait on, and
+     * the longest wait before @ref poll must run even if none is ready
+     * (-1: no limit; 0 when it has work to do at once). Writes at most @p cap
+     * entries to @p fds and sets @p count to the number it has, which may be
+     * larger. Must not call back into the client. Optional: without it,
+     * mcp_client_poll_fds() fails with #MCP_ERR_UNSUPPORTED.
+     */
+    mcp_status (*fds)(void *ctx, mcp_poll_fd *fds, size_t cap, size_t *count, int *timeout_ms);
 } mcp_client_transport;
 
 /**
@@ -316,6 +343,33 @@ MCP_API void mcp_client_destroy(mcp_client *client);
  * I/O, delivers it, and expires timed-out requests.
  */
 MCP_NODISCARD MCP_API mcp_status mcp_client_poll(mcp_client *client, int timeout_ms);
+
+/**
+ * Drives the client from an external event loop (epoll, kqueue, libuv,
+ * `WSAPoll()`, ...) instead of a blocking mcp_client_poll() or
+ * mcp_client_wait(). Reports the descriptors the transport waits on and the
+ * longest wait before the client must be driven again: request timeouts and
+ * task polls count too.
+ *
+ * Wait until one of @p fds is ready for one of its events (an error or a
+ * hang-up counts as ready), or until @p timeout_ms has passed (-1: no limit),
+ * then call `mcp_client_poll(client, 0)`. Ask again after every call into the
+ * client: the set changes as requests and streams start and end. The
+ * descriptors belong to the transport: watch them, never read, write or close
+ * them. Callbacks run inside mcp_client_poll() as usual, and an OAuth
+ * authorization (mcp/oauth.h) still blocks it while it runs.
+ *
+ * Writes at most @p cap entries to @p fds (which may be NULL when @p cap is 0)
+ * and sets @p count to the number the client has. If that is more than @p cap,
+ * returns #MCP_ERR_BUFFER_TOO_SMALL: ask again with room for @p count.
+ * The stdio transport reports one or two descriptors (on Windows, event
+ * handles with #MCP_POLL_HANDLE); the HTTP transport one socket per open
+ * connection. The in-memory transport has none and returns
+ * #MCP_ERR_UNSUPPORTED, as does a custom transport without
+ * mcp_client_transport.fds.
+ */
+MCP_NODISCARD MCP_API mcp_status mcp_client_poll_fds(mcp_client *client, mcp_poll_fd *fds,
+                                                     size_t cap, size_t *count, int *timeout_ms);
 
 /**
  * The protocol version the client currently sends. Before the era probe

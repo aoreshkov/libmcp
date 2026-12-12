@@ -3075,6 +3075,35 @@ mcp_status mcp_client_poll(mcp_client *c, int timeout_ms)
     return st;
 }
 
+mcp_status mcp_client_poll_fds(mcp_client *c, mcp_poll_fd *fds, size_t cap, size_t *count,
+                               int *timeout_ms)
+{
+    if (count != NULL) {
+        *count = 0;
+    }
+    if (timeout_ms != NULL) {
+        *timeout_ms = 0;
+    }
+    if (c == NULL || count == NULL || timeout_ms == NULL || (cap != 0 && fds == NULL)) {
+        return MCP_ERR_INVALID_ARGUMENT;
+    }
+    if (c->tr.fds == NULL) {
+        return MCP_ERR_UNSUPPORTED;
+    }
+    size_t n = 0;
+    int wait = -1;
+    mcp_status st = c->tr.fds(c->tr.ctx, fds, cap, &n, &wait);
+    if (st != MCP_OK) {
+        return st;
+    }
+    *count = n;
+    if (n > cap) {
+        return MCP_ERR_BUFFER_TOO_SMALL;
+    }
+    *timeout_ms = next_timeout(c, wait < -1 ? -1 : wait);
+    return MCP_OK;
+}
+
 /* Only the application can move the request on: it holds an input handle of the round, or
    is in one of the round's callbacks. */
 static bool needs_input(const mcp_client_request *rq)
