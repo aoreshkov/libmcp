@@ -20,6 +20,10 @@ Include `mcp/mcp.h` for everything, or a single header:
 | mcp/export.h | Export, attribute and linkage macros |
 | mcp/config.h | Version and build configuration |
 
+The copy at <https://aoreshkov.github.io/libmcp/> documents the development
+version on `main`; the branch and commit appear next to the project name.
+Nothing has been released yet, and the API may change until 1.0.
+
 The conventions every header follows are listed in mcp/core.h. The
 [user guide](https://github.com/aoreshkov/libmcp/blob/main/docs/guide/README.md)
 explains each feature with examples.

@@ -8,9 +8,8 @@
 > [!IMPORTANT]
 > **Status: pre-alpha, no release yet.** Phases P0 to P4 of the [roadmap](docs/PLAN.md#9-phased-roadmap)
 > are done. Authorization (P5) is implemented and awaits a third-party review. P6 is done except
-> hosting the API reference and recording the ABI baseline at the first release. Community
-> implementation of the [Model Context Protocol](https://modelcontextprotocol.io). Not an official
-> MCP SDK.
+> recording the ABI baseline at the first release. Community implementation of the
+> [Model Context Protocol](https://modelcontextprotocol.io). Not an official MCP SDK.
 > APIs will change until 1.0.
 
 libmcp is a portable C library for building MCP servers and clients. It targets
@@ -54,8 +53,9 @@ Conformance with the [MCP conformance suite](https://github.com/modelcontextprot
 ## Documentation
 
 - [User guide](docs/guide/README.md): building servers and clients, one feature at a time.
-- API reference: every public declaration is documented in its header; `doxygen docs/api/Doxyfile`
-  builds the HTML reference into `build/docs`.
+- [API reference](https://aoreshkov.github.io/libmcp/) for `main`: every public declaration is
+  documented in its header. To build it locally into `build/docs/html`:
+  `mkdir -p build/docs && doxygen docs/api/Doxyfile`.
 - [Deploying a libmcp HTTP server](docs/DEPLOYMENT.md) behind a reverse proxy.
 - [Versioning and compatibility](docs/VERSIONING.md).
 

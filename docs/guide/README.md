@@ -1,8 +1,9 @@
 # libmcp user guide
 
 This guide explains how to build MCP servers and clients with libmcp, one
-feature at a time. The [API reference](../api/mainpage.md) (built with
-Doxygen from the headers) lists every function and option. The
+feature at a time. The [API reference](https://aoreshkov.github.io/libmcp/)
+(built with Doxygen from the headers of `main`) lists every function and
+option. The
 [examples](../../examples) are complete programs.
 
 The guide follows the protocol revision **2026-07-28**, where every request

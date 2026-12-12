@@ -252,21 +252,13 @@ jobs:
     name: api docs (doxygen)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    env:
-      # The release tested locally: other versions warn about different things.
-      DOXYGEN_VERSION: "1.15.0"
-      DOXYGEN_SHA256: 0ec2e5b2c3cd82b7106d19cb42d8466450730b8cb7a9e85af712be38bf4523a1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The same pinned release as pages.yml, which publishes the reference from main.
       - name: Install Doxygen (release archive, checksum verified)
-        run: |
-          archive="$RUNNER_TEMP/doxygen.tar.gz"
-          curl -fsSL -o "$archive" "https://github.com/doxygen/doxygen/releases/download/Release_${DOXYGEN_VERSION//./_}/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz"
-          echo "$DOXYGEN_SHA256  $archive" | sha256sum -c -
-          tar -xzf "$archive" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/doxygen-$DOXYGEN_VERSION/bin" >> "$GITHUB_PATH"
+        run: .github/scripts/install-doxygen.sh
       - name: Doxygen (fails on any warning, including an undocumented declaration)
         run: |
           mkdir -p build/docs
