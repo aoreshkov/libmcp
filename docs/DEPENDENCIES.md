@@ -31,5 +31,30 @@
    supported distribution release) is checked at configure time and tested in CI next to the
    bundled release. yyjson 0.13.0 fixed an uninitialised read in its number parser (upstream
    commit `1e4b0d8`, reachable from untrusted input), so a distribution with an older yyjson
-   should carry that one-line fix. Monocypher stays bundled: libkamak needs its 4.x interface,
-   which most distributions do not ship.
+   should carry that one-line fix. Monocypher stays bundled; see
+   [Why Monocypher is bundled](#why-monocypher-is-bundled).
+
+## Why Monocypher is bundled
+
+Unlike yyjson (rule 6), Monocypher has no option to use an installed copy. The reasons, as of
+December 2026:
+
+- **Upstream intends it.** Monocypher's README says: "The easiest way to use Monocypher is to
+  include `src/monocypher.h` and `src/monocypher.c` directly into your project." Debian Policy
+  §4.13 allows such convenience copies when "the included package is explicitly intended to be
+  used in this way".
+- **Not every distribution could use an installed copy.** libkamak needs the 4.x interface
+  (`crypto_aead_lock`, `crypto_blake2b_init`). Debian unstable, Ubuntu 27.04, FreeBSD, Guix, Nix
+  and Void ship 4.0.3, but Fedora, EPEL and pkgsrc ship only 3.x, whose interface is different.
+  An option would still need the bundled copy as the default.
+- **It stays out of the link domain.** Every external symbol is renamed to `kamak__crypto_*`, so
+  an application that links its own Monocypher, of any version, never clashes with libkamak's
+  copy. The copy is unmodified, at the upstream 4.0.3 tag (`third_party/README.md`).
+- **It is small and contained.** libkamak calls six functions (AEAD lock and unlock, BLAKE2b
+  init, update and final, wipe), all in `src/core/crypto_monocypher.c` behind
+  `src/core/crypto.h`. Nothing else sees Monocypher's types or names.
+- **Security fixes reach users through a libkamak release**, within the 7 days of rule 3.
+
+An option to use an installed Monocypher 4.x can be added when distributions packaging libkamak
+ask for one. The backend already sits behind one file, so it would follow the pattern of
+`KAMAK_USE_SYSTEM_YYJSON`.

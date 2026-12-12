@@ -15,6 +15,7 @@ Rules:
   [docs/DEPENDENCIES.md](../docs/DEPENDENCIES.md)).
 - Monocypher is compiled into `src/core/crypto_monocypher.c` with every external symbol renamed
   to `kamak__crypto_*` by `src/core/monocypher_prefix.h`, regenerated with
-  `cmake -P scripts/gen_monocypher_prefix.cmake` after an update.
+  `cmake -P scripts/gen_monocypher_prefix.cmake` after an update. Why it stays bundled is in
+  [docs/DEPENDENCIES.md](../docs/DEPENDENCIES.md#why-monocypher-is-bundled).
 - Updates follow [docs/DEPENDENCIES.md](../docs/DEPENDENCIES.md): bump in a dedicated PR,
   update this table and `NOTICE`, and run the full sanitizer and fuzz matrix.
