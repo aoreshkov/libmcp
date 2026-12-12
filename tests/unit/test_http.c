@@ -1237,6 +1237,26 @@ static bool trecv_timed_out(void)
 }
 #endif
 
+/*
+ * A send to a connection the server has closed must fail, not raise SIGPIPE and end the
+ * whole test run: MSG_NOSIGNAL on send where it exists (Linux, BSDs), SO_NOSIGPIPE on the
+ * socket elsewhere (macOS).
+ */
+#if defined(MSG_NOSIGNAL)
+#  define TSEND_FLAGS MSG_NOSIGNAL
+#else
+#  define TSEND_FLAGS 0
+#endif
+static void tnosigpipe(tsock s)
+{
+#if defined(SO_NOSIGPIPE)
+    int one = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#else
+    (void)s;
+#endif
+}
+
 /* Connects to the server under test. Reads on the socket give up after 30 s. */
 static tsock tconnect(uint16_t port)
 {
@@ -1244,6 +1264,7 @@ static tsock tconnect(uint16_t port)
     if (s == TBAD) {
         return TBAD;
     }
+    tnosigpipe(s);
 #if defined(_WIN32)
     DWORD tv = 30000;
 #else
@@ -1266,7 +1287,7 @@ static bool tsend(tsock s, const char *data)
 {
     size_t len = strlen(data);
     while (len != 0) {
-        long n = (long)send(s, data, (int)len, 0);
+        long n = (long)send(s, data, (int)len, TSEND_FLAGS);
         if (n <= 0) {
             return false;
         }
@@ -1492,6 +1513,7 @@ static tsock tconnect6(uint16_t port, bool *no_ipv6)
     if (s == TBAD) {
         return TBAD;
     }
+    tnosigpipe(s);
     tsock probe = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
     if (probe != TBAD) {
         *no_ipv6 = bind(probe, (struct sockaddr *)&a, sizeof a) != 0;
