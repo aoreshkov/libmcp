@@ -2,20 +2,26 @@
 /*
  * JSON facade backed by yyjson.
  *
- * yyjson is compiled into this translation unit with `yyjson_api` defined as
- * `static`, so none of its symbols escape libkamak. This avoids clashes when an
- * application links its own copy of yyjson, in both static and shared builds.
+ * The bundled yyjson is compiled into this translation unit with `yyjson_api`
+ * defined as `static`, so none of its symbols escape libkamak. This avoids
+ * clashes when an application links its own copy of yyjson, in both static and
+ * shared builds. With KAMAK_SYSTEM_YYJSON (the KAMAK_USE_SYSTEM_YYJSON build
+ * option, for distributions), libkamak links an installed yyjson instead.
  *
  * This file is the replaceable JSON backend and is therefore exempt from the
  * freestanding check (scripts/check_freestanding.cmake).
  */
 
-/* yyjson configuration: strict RFC 8259 only, no file I/O, no extras. */
-#define YYJSON_DISABLE_NON_STANDARD 1
-#define YYJSON_DISABLE_UTILS 1
-#define YYJSON_DISABLE_FILE 1
-#define YYJSON_DISABLE_INCR_READER 1
-#define yyjson_api static
+#if !defined(KAMAK_SYSTEM_YYJSON)
+/* yyjson configuration: strict RFC 8259 only, no file I/O, no extras. An
+ * installed yyjson keeps its own configuration: libkamak passes no reader or
+ * writer flag that relaxes RFC 8259, so the non-standard parts stay unused. */
+#  define YYJSON_DISABLE_NON_STANDARD 1
+#  define YYJSON_DISABLE_UTILS 1
+#  define YYJSON_DISABLE_FILE 1
+#  define YYJSON_DISABLE_INCR_READER 1
+#  define yyjson_api static
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #  pragma GCC diagnostic push
@@ -42,12 +48,21 @@
 #  pragma warning(push, 0)
 #endif
 
-#include "yyjson.c" /* NOLINT(bugprone-suspicious-include): single-TU vendoring keeps yyjson symbols internal */
+#if defined(KAMAK_SYSTEM_YYJSON)
+#  include <yyjson.h>
+#else
+#  include "yyjson.c" /* NOLINT(bugprone-suspicious-include): single-TU vendoring keeps yyjson symbols internal */
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #  pragma GCC diagnostic pop
 #elif defined(_MSC_VER)
 #  pragma warning(pop)
+#endif
+
+/* The oldest yyjson release the backend is tested with (CMakeLists.txt checks it too). */
+#if !defined(YYJSON_VERSION_HEX) || YYJSON_VERSION_HEX < 0x000A00
+#  error "libkamak needs yyjson 0.10.0 or later"
 #endif
 
 #include <math.h>

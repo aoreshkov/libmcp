@@ -36,6 +36,7 @@ Developer Command Prompt. The build options are:
 |---|---|---|
 | `KAMAK_WITH_CURL` | `AUTO` | The Streamable HTTP client and the OAuth client, on libcurl. `AUTO` builds them if libcurl is found, `ON` requires it, `OFF` leaves them out: their functions then return `KAMAK_ERR_UNSUPPORTED`, and `KAMAK_HAS_HTTP_CLIENT` (in `kamak/config.h`) is 0. |
 | `BUILD_SHARED_LIBS` | `OFF` | A shared library instead of a static one. |
+| `KAMAK_USE_SYSTEM_YYJSON` | `OFF` | Build against an installed yyjson (0.10.0 or later, through its CMake package or pkg-config) instead of the bundled copy. For distributions; the bundled copy is compiled with internal linkage, so it never clashes with an application's own yyjson. |
 | `KAMAK_BUILD_TESTS`, `KAMAK_BUILD_EXAMPLES`, `KAMAK_INSTALL` | on at top level | Off when libkamak is a subproject. |
 | `KAMAK_ENABLE_HARDENING` | `ON` | Compiler and linker hardening flags. |
 | `KAMAK_WARNINGS_AS_ERRORS` | `OFF` | `-Werror` or `/WX`. |

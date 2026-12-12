@@ -47,7 +47,8 @@ set(KAMAK_TRANSPORT_SOURCES
   transport/stdio_client.c
   transport/http_client.c) # a stub returning KAMAK_ERR_UNSUPPORTED without libcurl
 
-# Replaceable JSON backend (vendored yyjson, compiled with internal linkage).
+# Replaceable JSON backend: the bundled yyjson, compiled into it with internal
+# linkage, or an installed yyjson (KAMAK_USE_SYSTEM_YYJSON).
 set(KAMAK_BACKEND_SOURCES
   core/json_yyjson.c)
 
@@ -68,9 +69,14 @@ target_include_directories(kamak_objects
 # Vendored sources are only visible to the translation unit that wraps them.
 set_source_files_properties(core/crypto_monocypher.c PROPERTIES
   INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/monocypher")
-# yyjson.h is only visible to the backend translation unit.
-set_source_files_properties(core/json_yyjson.c PROPERTIES
-  INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/yyjson")
+if(KAMAK_USE_SYSTEM_YYJSON)
+  set_source_files_properties(core/json_yyjson.c PROPERTIES COMPILE_DEFINITIONS KAMAK_SYSTEM_YYJSON=1)
+  target_link_libraries(kamak_objects PRIVATE yyjson::yyjson) # include directories only
+else()
+  # The bundled yyjson.h is only visible to the backend translation unit.
+  set_source_files_properties(core/json_yyjson.c PROPERTIES
+    INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/yyjson")
+endif()
 target_compile_definitions(kamak_objects PRIVATE KAMAK_BUILDING_LIBRARY)
 # pipe2(O_CLOEXEC) closes the window in which a spawn on another thread could
 # inherit the stdio client's pipes. glibc and the BSDs hide it under the
@@ -160,6 +166,9 @@ target_link_libraries(kamak PRIVATE Threads::Threads)
 if(KAMAK_HAS_HTTP_CLIENT)
   target_link_libraries(kamak PRIVATE CURL::libcurl)
 endif()
+if(KAMAK_USE_SYSTEM_YYJSON)
+  target_link_libraries(kamak PRIVATE yyjson::yyjson)
+endif()
 if(WIN32)
   target_link_libraries(kamak PRIVATE bcrypt ws2_32 shell32 ole32) # random, sockets, browser
 endif()
@@ -182,6 +191,9 @@ if(KAMAK_BUILD_TESTS OR KAMAK_BUILD_FUZZERS)
   target_link_libraries(kamak_testlib PUBLIC Threads::Threads)
   if(KAMAK_HAS_HTTP_CLIENT)
     target_link_libraries(kamak_testlib PUBLIC CURL::libcurl)
+  endif()
+  if(KAMAK_USE_SYSTEM_YYJSON)
+    target_link_libraries(kamak_testlib PUBLIC yyjson::yyjson)
   endif()
   if(WIN32)
     target_link_libraries(kamak_testlib PUBLIC bcrypt ws2_32 shell32 ole32)

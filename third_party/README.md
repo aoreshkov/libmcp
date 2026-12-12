@@ -11,6 +11,8 @@ Rules:
 - Files are copied unmodified. Configuration happens through macros in the including file
   (see `src/core/json_yyjson.c`), never by editing vendored sources.
 - yyjson is compiled with internal linkage, so it never clashes with an application's own copy.
+  Distributions can use an installed yyjson instead (`KAMAK_USE_SYSTEM_YYJSON`, see
+  [docs/DEPENDENCIES.md](../docs/DEPENDENCIES.md)).
 - Monocypher is compiled into `src/core/crypto_monocypher.c` with every external symbol renamed
   to `kamak__crypto_*` by `src/core/monocypher_prefix.h`, regenerated with
   `cmake -P scripts/gen_monocypher_prefix.cmake` after an update.
