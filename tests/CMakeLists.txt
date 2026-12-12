@@ -64,6 +64,34 @@ if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
   target_compile_options(mcp_unit_tests PRIVATE /experimental:c11atomics) # <stdatomic.h>
 endif()
 add_test(NAME unit COMMAND mcp_unit_tests)
+
+# ---- User guide: every C block of docs/guide compiles ---------------------------
+# Each chapter's blocks become one C file (cmake/McpGuideSnippets.cmake), compiled
+# with the project's warnings; errors point at the chapter's lines.
+file(GLOB mcp_guide_chapters CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/docs/guide/*.md")
+set(mcp_guide_sources "")
+foreach(md IN LISTS mcp_guide_chapters)
+  get_filename_component(chapter "${md}" NAME_WE)
+  set(c "${CMAKE_CURRENT_BINARY_DIR}/guide/${chapter}.c")
+  add_custom_command(OUTPUT "${c}"
+    COMMAND "${CMAKE_COMMAND}" -DIN=${md} -DOUT=${c}
+      -P "${PROJECT_SOURCE_DIR}/cmake/McpGuideSnippets.cmake"
+    DEPENDS "${md}" "${PROJECT_SOURCE_DIR}/cmake/McpGuideSnippets.cmake"
+    COMMENT "Extracting the code of docs/guide/${chapter}.md"
+    VERBATIM)
+  list(APPEND mcp_guide_sources "${c}")
+endforeach()
+if(mcp_guide_sources)
+  add_library(mcp_guide_snippets OBJECT ${mcp_guide_sources})
+  target_link_libraries(mcp_guide_snippets PRIVATE mcp::mcp)
+  mcp_target_warnings(mcp_guide_snippets)
+  if(MCP_IS_GNU_LIKE)
+    # A snippet shows a function without the code that would call it.
+    target_compile_options(mcp_guide_snippets PRIVATE -Wno-unused-function)
+  elseif(MSVC)
+    target_compile_options(mcp_guide_snippets PRIVATE /wd4505) # unreferenced static function
+  endif()
+endif()
 set_tests_properties(unit PROPERTIES TIMEOUT 600) # a hang fails sooner than CTest's 25 minutes
 
 # A stdio server the stdio client tests launch.

@@ -31,6 +31,9 @@ so it can be proposed as an official SDK later.
    Every public declaration needs a Doxygen comment: `mkdir -p build/docs && doxygen docs/api/Doxyfile` must finish
    without a warning (CI pins Doxygen 1.15.0). To compare the ABI with `main` as CI does
    (libabigail's `abidiff`): `scripts/abi_check.sh origin/main`.
+   A change that users see also updates the [user guide](docs/guide/README.md). Its C blocks are
+   compiled with the tests (target `mcp_guide_snippets`): each chapter's blocks form one C file,
+   so they hold declarations and definitions only.
 4. Add a line under `Unreleased` in [CHANGELOG.md](CHANGELOG.md) for any user-visible change.
 5. Open a pull request and fill in the template. CI runs the full platform, sanitizer, fuzz,
    static-analysis and format matrix.
