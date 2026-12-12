@@ -91,6 +91,23 @@ static mcp_status s_poll(void *ctx, int timeout_ms)
     return MCP_OK;
 }
 
+/* s_fds reports g_fd_count descriptors (7, 8, ...) and g_fd_wait. */
+static size_t g_fd_count;
+static int g_fd_wait = -1;
+
+static mcp_status s_fds(void *ctx, mcp_poll_fd *fds, size_t cap, size_t *count, int *timeout_ms)
+{
+    (void)ctx;
+    for (size_t i = 0; i < g_fd_count && i < cap; i++) {
+        fds[i] = (mcp_poll_fd){(intptr_t)(7 + i), i == 0 ? MCP_POLL_IN : MCP_POLL_OUT};
+    }
+    *count = g_fd_count;
+    *timeout_ms = g_fd_wait;
+    return MCP_OK;
+}
+
+static bool g_with_fds; /* make_client gives the transport s_fds */
+
 static void s_destroy(void *ctx)
 {
     ((script *)ctx)->destroyed = true;
@@ -207,6 +224,7 @@ static mcp_client *make_client(script *s, unsigned flags, bool elicit)
     tr.poll = s_poll;
     tr.destroy = s_destroy;
     tr.session = s_session;
+    tr.fds = g_with_fds ? s_fds : NULL;
     tr.ctx = s;
     tr.flags = flags;
     mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
@@ -727,6 +745,74 @@ static void on_done_free(mcp_client_request *rq, void *user)
     (void)user;
     g_done_calls++;
     mcp_client_request_free(rq);
+}
+
+UTEST(client, poll_fds_reports_descriptors_and_the_nearest_deadline)
+{
+    script s;
+    mcp_client *c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, false);
+    ASSERT_TRUE(c != NULL);
+    mcp_poll_fd fds[4];
+    size_t n = 9;
+    int wait = 9;
+    /* Without the transport's fds callback. */
+    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_client_poll_fds(c, fds, 4, &n, &wait));
+    EXPECT_EQ((size_t)0, n);
+    EXPECT_EQ(0, wait);
+    mcp_client_destroy(c);
+    script_free(&s);
+
+    g_with_fds = true;
+    g_fd_count = 3;
+    g_fd_wait = -1;
+    c = make_client(&s, MCP_CLIENT_TRANSPORT_HTTP, false);
+    g_with_fds = false;
+    ASSERT_TRUE(c != NULL);
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_poll_fds(NULL, fds, 4, &n, &wait));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_poll_fds(c, NULL, 4, &n, &wait));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_poll_fds(c, fds, 4, NULL, &wait));
+    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_client_poll_fds(c, fds, 4, &n, NULL));
+
+    /* Nothing in flight, and the transport sets no limit. */
+    ASSERT_EQ(MCP_OK, mcp_client_poll_fds(c, fds, 4, &n, &wait));
+    EXPECT_EQ((size_t)3, n);
+    EXPECT_EQ(-1, wait);
+    EXPECT_EQ((intptr_t)7, fds[0].fd);
+    EXPECT_EQ(MCP_POLL_IN, fds[0].events);
+    EXPECT_EQ((intptr_t)9, fds[2].fd);
+    EXPECT_EQ(MCP_POLL_OUT, fds[2].events);
+
+    /* Too little room: the count says how much is needed. */
+    EXPECT_EQ(MCP_ERR_BUFFER_TOO_SMALL, mcp_client_poll_fds(c, fds, 2, &n, &wait));
+    EXPECT_EQ((size_t)3, n);
+    EXPECT_EQ(0, wait);
+    EXPECT_EQ(MCP_ERR_BUFFER_TOO_SMALL, mcp_client_poll_fds(c, NULL, 0, &n, &wait));
+    EXPECT_EQ((size_t)3, n);
+
+    /* A request's deadline, then the transport's own limit when that is nearer. */
+    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    o.timeout_ms = 50;
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_list_prompts(c, MCP_STR(""), &o, &rq));
+    ASSERT_EQ(MCP_OK, mcp_client_poll_fds(c, fds, 4, &n, &wait));
+    EXPECT_EQ(50, wait);
+    g_now += 30;
+    ASSERT_EQ(MCP_OK, mcp_client_poll_fds(c, fds, 4, &n, &wait));
+    EXPECT_EQ(20, wait);
+    g_fd_wait = 5;
+    ASSERT_EQ(MCP_OK, mcp_client_poll_fds(c, fds, 4, &n, &wait));
+    EXPECT_EQ(5, wait);
+    g_fd_wait = -1;
+    g_now += 20; /* the deadline has passed: drive the client at once */
+    ASSERT_EQ(MCP_OK, mcp_client_poll_fds(c, fds, 4, &n, &wait));
+    EXPECT_EQ(0, wait);
+    EXPECT_EQ(MCP_OK, mcp_client_poll(c, 0));
+    EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_client_request_status(rq));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_poll_fds(c, fds, 4, &n, &wait));
+    EXPECT_EQ(-1, wait);
+    mcp_client_destroy(c);
+    script_free(&s);
 }
 
 UTEST(client, exchange_end_timeout_and_free_in_callback)

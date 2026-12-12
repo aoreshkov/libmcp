@@ -307,6 +307,28 @@ static mcp_status t_poll(void *ctx, int timeout_ms)
     return pump_read(t, &got);
 }
 
+static mcp_status t_fds(void *ctx, mcp_poll_fd *fds, size_t cap, size_t *count, int *timeout_ms)
+{
+    stdio_tr *t = ctx;
+    *count = 0;
+    *timeout_ms = -1;
+    if (t->eof || !t->reading || (!t->writing && t->out.len != 0)) {
+        *timeout_ms = 0; /* poll has to report the end, start a read or start a write */
+        return MCP_OK;
+    }
+    mcp_poll_fd want[2];
+    size_t n = 0;
+    want[n++] = (mcp_poll_fd){(intptr_t)t->rev, MCP_POLL_HANDLE};
+    if (t->writing) {
+        want[n++] = (mcp_poll_fd){(intptr_t)t->wev, MCP_POLL_HANDLE};
+    }
+    for (size_t i = 0; i < n && i < cap; i++) {
+        fds[i] = want[i];
+    }
+    *count = n;
+    return MCP_OK;
+}
+
 /* Cancels the operation in flight on h, if any, and waits until it is over. */
 static void cancel_io(HANDLE h, OVERLAPPED *ov, bool *pending)
 {
@@ -1066,6 +1088,32 @@ static mcp_status t_poll(void *ctx, int timeout_ms)
     return MCP_OK;
 }
 
+static mcp_status t_fds(void *ctx, mcp_poll_fd *fds, size_t cap, size_t *count, int *timeout_ms)
+{
+    stdio_tr *t = ctx;
+    *count = 0;
+    *timeout_ms = -1;
+    if (t->eof) {
+        *timeout_ms = 0; /* poll reports the end */
+        return MCP_OK;
+    }
+    mcp_poll_fd want[2];
+    size_t n = 0;
+    want[n++] = (mcp_poll_fd){t->rfd, MCP_POLL_IN};
+    if (t->out.len != 0 && t->wfd >= 0) {
+        if (t->wfd == t->rfd) {
+            want[0].events |= MCP_POLL_OUT; /* descriptor mode with one descriptor */
+        } else {
+            want[n++] = (mcp_poll_fd){t->wfd, MCP_POLL_OUT};
+        }
+    }
+    for (size_t i = 0; i < n && i < cap; i++) {
+        fds[i] = want[i];
+    }
+    *count = n;
+    return MCP_OK;
+}
+
 static bool wait_exit(pid_t pid, uint32_t ms)
 {
     uint64_t end = mcp__os_mono_ms() + ms;
@@ -1284,6 +1332,7 @@ mcp_status mcp_stdio_client_transport_create(const mcp_stdio_client_options *opt
     tr.attach = t_attach;
     tr.send = t_send;
     tr.poll = t_poll;
+    tr.fds = t_fds;
     tr.destroy = t_destroy;
     tr.ctx = t;
     mcp__out_copy(out, &tr, sizeof tr);

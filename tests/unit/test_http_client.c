@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ext_loop.h"
 #include "mcp/client.h"
 #include "mcp/http.h"
 #include "mcp/http_client.h"
@@ -310,6 +311,71 @@ UTEST(http_client, loopback_end_to_end)
         mcp_call_complete(p, MCP_OK);
     }
 
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}
+
+UTEST(http_client, an_external_loop_drives_the_client)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp_http_server_options so = MCP_HTTP_SERVER_OPTIONS_INIT;
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &so, &hs));
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+    char url[64];
+    (void)snprintf(url, sizeof url, "http://127.0.0.1:%u/mcp", (unsigned)mcp_http_server_port(hs));
+    mcp_client *c = connect_to(url, NULL, 0);
+    ASSERT_TRUE(c != NULL);
+
+    /* Nothing in flight: no socket, no deadline. */
+    mcp_poll_fd fds[4];
+    size_t n = 9;
+    int wait = 0;
+    ASSERT_EQ(MCP_OK, mcp_client_poll_fds(c, fds, 4, &n, &wait));
+    EXPECT_EQ((size_t)0, n);
+    EXPECT_EQ(-1, wait);
+
+    ext_loop_stats s = {0};
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, ext_loop_until_done(c, rq, &s, 10000));
+    mcp_client_request_free(rq);
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, ext_loop_until_done(c, rq, &s, 10000));
+    mcp_client_request_free(rq);
+
+    /* Two at once: an SSE response with progress, and a JSON one. */
+    mcp_client_request_options ro = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    ro.on_progress = on_progress;
+    g_progress = 0;
+    mcp_client_request *a = NULL;
+    ASSERT_EQ(MCP_OK,
+              mcp_client_call_tool(c, MCP_STR("echo"), MCP_STR("{\"region\":\"eu\"}"), &ro, &a));
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("plain"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, ext_loop_until_done(c, a, &s, 10000));
+    EXPECT_EQ(MCP_OK, ext_loop_until_done(c, rq, &s, 10000));
+    EXPECT_TRUE(first_text(a, "eu"));
+    EXPECT_TRUE(first_text(rq, "plain"));
+    EXPECT_EQ(1, g_progress);
+    mcp_client_request_free(a);
+    mcp_client_request_free(rq);
+
+    /* A multi round-trip request: the client answers the elicitation in between. */
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("confirm"), MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_OK, ext_loop_until_done(c, rq, &s, 10000));
+    EXPECT_TRUE(first_text(rq, "confirmed"));
+    mcp_client_request_free(rq);
+
+    EXPECT_TRUE(s.max_fds >= 1);
+    EXPECT_TRUE(s.woken >= 1);
+    EXPECT_FALSE(s.saw_handles);
+    /* Woken by sockets, not by spinning: a handful of rounds per request. */
+    EXPECT_TRUE(s.rounds < 200);
+    mcp_client_destroy(c);
     mcp_http_server_stop(hs);
     mcp__thread_join(&th);
     mcp_http_server_destroy(hs);

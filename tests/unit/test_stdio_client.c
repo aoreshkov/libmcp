@@ -22,6 +22,7 @@
 #  include <unistd.h>
 #endif
 
+#include "ext_loop.h"
 #include "mcp/client.h"
 #include "mcp/server.h"
 #include "mcp/stdio.h"
@@ -199,6 +200,53 @@ UTEST(stdio_client, large_messages_both_ways)
     mcp_str t = nth_text(rq, 0);
     EXPECT_EQ((size_t)BIG, t.len);
     EXPECT_TRUE(t.len == BIG && t.ptr[0] == 'x' && t.ptr[BIG - 1] == 'x');
+    mcp_client_request_free(rq);
+    mcp_client_destroy(c);
+}
+
+UTEST(stdio_client, an_external_loop_drives_the_client)
+{
+    static const char *const argv[] = {MCP_TEST_STDIO_PEER, NULL};
+    mcp_client *c = launch(argv);
+    ASSERT_TRUE(c != NULL);
+    ext_loop_stats s = {0};
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &rq));
+    EXPECT_EQ(MCP_OK, ext_loop_until_done(c, rq, &s, 10000));
+    mcp_client_request_free(rq);
+    EXPECT_TRUE(s.max_fds >= 1);
+    EXPECT_TRUE(s.woken >= 1);
+
+    /* A message larger than the pipe buffer: the write side is watched too. */
+    enum { BIG = 300000 };
+    static char args[BIG + 16];
+    static const char head[] = "{\"text\":\"";
+    size_t k = sizeof head - 1;
+    memcpy(args, head, sizeof head);
+    memset(args + k, 'y', BIG);
+    k += BIG;
+    args[k++] = '"';
+    args[k++] = '}';
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("echo"), (mcp_str){args, k}, NULL, &rq));
+    EXPECT_EQ(MCP_OK, ext_loop_until_done(c, rq, &s, 10000));
+    EXPECT_EQ((size_t)BIG, nth_text(rq, 0).len);
+    mcp_client_request_free(rq);
+    EXPECT_EQ((size_t)2, s.max_fds);
+#if defined(_WIN32)
+    EXPECT_TRUE(s.saw_handles);
+#endif
+
+    mcp_client_destroy(c);
+
+    /* The server's exit wakes the loop, and the poll reports it. */
+    static const char *const quits[] = {MCP_TEST_STDIO_PEER, "exit-after-line", NULL};
+    c = launch(quits);
+    ASSERT_TRUE(c != NULL);
+    ext_loop_stats q = {0};
+    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
+    EXPECT_EQ(MCP_ERR_IO, ext_loop_until_done(c, rq, &q, 10000));
+    EXPECT_EQ(MCP_ERR_IO, mcp_client_request_status(rq));
+    EXPECT_TRUE(q.woken >= 1);
     mcp_client_request_free(rq);
     mcp_client_destroy(c);
 }

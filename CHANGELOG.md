@@ -133,6 +133,10 @@ Migration notes for code written against earlier snapshots of `main`:
 
 ### Added
 
+- `mcp_client_poll_fds`: drives a client from an external event loop. It reports the descriptors
+  the transport waits on (stdio: the pipes, on Windows their event handles; HTTP: libcurl's
+  sockets) and the longest wait before `mcp_client_poll(client, 0)` must run, request timeouts
+  and task polls included. Custom transports opt in with the new `mcp_client_transport.fds`.
 - API reference: `doxygen docs/api/Doxyfile` builds it into `build/docs/html`. Every public
   declaration is documented, and CI fails on any Doxygen warning.
 - An ABI check in CI: `scripts/abi_check.sh` compares the shared library with the pull request's

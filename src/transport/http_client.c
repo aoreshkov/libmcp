@@ -1244,6 +1244,109 @@ static mcp_status h_poll(void *ctx, int timeout_ms)
     return st;
 }
 
+/* Milliseconds until the min of a and b, where -1 is no limit. */
+static int min_wait(int a, int b)
+{
+    return a < 0 ? b : b < 0 ? a : a < b ? a : b;
+}
+
+static void put_fd(mcp_poll_fd *fds, size_t cap, size_t *n, curl_socket_t s, unsigned events)
+{
+    if (*n < cap) {
+        fds[*n] = (mcp_poll_fd){(intptr_t)s, events};
+    }
+    (*n)++;
+}
+
+static mcp_status h_fds(void *ctx, mcp_poll_fd *fds, size_t cap, size_t *count, int *timeout_ms)
+{
+    hc *t = ctx;
+    *count = 0;
+    *timeout_ms = -1;
+    /* Work poll does before waiting: queued events, authorizations, held POSTs. */
+    bool now = t->head != NULL || t->failed != MCP_OK;
+    uint64_t at = mcp__os_mono_ms();
+    int timer = -1;
+    for (hx *x = t->xs; x != NULL && !now; x = x->next) {
+        now = x->await_auth || (x->await_endpoint && t->endpoint != NULL);
+        if (x->start_at != 0) {
+            uint64_t d = x->start_at > at ? x->start_at - at : 0;
+            timer = min_wait(timer, d > INT_MAX ? INT_MAX : (int)d);
+        }
+    }
+    if (now) {
+        *timeout_ms = 0;
+        return MCP_OK;
+    }
+    long ct = -1;
+    if (curl_multi_timeout(t->multi, &ct) != CURLM_OK) {
+        ct = 0;
+    }
+    timer = min_wait(timer, ct > INT_MAX ? INT_MAX : (int)ct);
+    size_t n = 0;
+#  if LIBCURL_VERSION_NUM >= 0x080800 && !defined(MCP__CURL_NO_WAITFDS) /* curl_multi_waitfds */
+    unsigned int need = 0;
+    if (curl_multi_waitfds(t->multi, NULL, 0, &need) != CURLM_OK) {
+        return MCP_ERR_IO;
+    }
+    if (need != 0) {
+        struct curl_waitfd *w = mcp__calloc(t->alloc, need, sizeof *w);
+        if (w == NULL) {
+            return MCP_ERR_NO_MEMORY;
+        }
+        unsigned int got = 0;
+        CURLMcode rc = curl_multi_waitfds(t->multi, w, need, &got);
+        for (unsigned int i = 0; rc == CURLM_OK && i < got; i++) {
+            unsigned ev = ((w[i].events & CURL_WAIT_POLLIN) != 0 ? MCP_POLL_IN : 0u) |
+                          ((w[i].events & CURL_WAIT_POLLOUT) != 0 ? MCP_POLL_OUT : 0u);
+            put_fd(fds, cap, &n, w[i].fd, ev != 0 ? ev : MCP_POLL_IN);
+        }
+        mcp__free(t->alloc, w);
+        if (rc != CURLM_OK) {
+            timer = 0; /* the sockets changed meanwhile: poll, then ask again */
+        }
+    }
+#  else
+    fd_set r;
+    fd_set w;
+    fd_set e;
+    FD_ZERO(&r);
+    FD_ZERO(&w);
+    FD_ZERO(&e);
+    int maxfd = -1;
+    if (curl_multi_fdset(t->multi, &r, &w, &e, &maxfd) != CURLM_OK) {
+        return MCP_ERR_IO;
+    }
+#    if defined(_WIN32)
+    (void)maxfd;
+    for (u_int i = 0; i < r.fd_count; i++) {
+        put_fd(fds, cap, &n, r.fd_array[i],
+               FD_ISSET(r.fd_array[i], &w) ? MCP_POLL_IN | MCP_POLL_OUT : MCP_POLL_IN);
+    }
+    for (u_int i = 0; i < w.fd_count; i++) {
+        if (!FD_ISSET(w.fd_array[i], &r)) {
+            put_fd(fds, cap, &n, w.fd_array[i], MCP_POLL_OUT);
+        }
+    }
+#    else
+    for (int fd = 0; fd <= maxfd; fd++) {
+        unsigned ev =
+            (FD_ISSET(fd, &r) ? MCP_POLL_IN : 0u) | (FD_ISSET(fd, &w) ? MCP_POLL_OUT : 0u);
+        if (ev != 0) {
+            put_fd(fds, cap, &n, fd, ev);
+        }
+    }
+#    endif
+    if (n == 0 && t->xs != NULL) {
+        /* No socket yet (or one above FD_SETSIZE): libcurl advises polling again soon. */
+        timer = min_wait(timer, 100);
+    }
+#  endif
+    *count = n;
+    *timeout_ms = timer;
+    return MCP_OK;
+}
+
 /* Ends the legacy session: a DELETE, waited for briefly. */
 static void end_session(hc *t)
 {
@@ -1362,6 +1465,7 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
     tr.send = h_send;
     tr.cancel = h_cancel;
     tr.poll = h_poll;
+    tr.fds = h_fds;
     tr.destroy = h_destroy;
     tr.session = h_session;
     tr.ctx = t;
