@@ -211,7 +211,9 @@ anything from the application:
 request when the connection drops. With `sse_replay_bytes` set, every event
 carries an id and the stream keeps its latest events; the request goes on,
 and the client can reconnect with `Last-Event-ID` to receive what it missed
-and the rest:
+and the rest. The session's `GET` stream works the same way: the
+notifications sent while its client is away are kept for it, and a `GET`
+without `Last-Event-ID` replaces it with a new stream:
 
 ```c
 static void enable_stream_resumption(mcp_http_options *http)
@@ -221,7 +223,9 @@ static void enable_stream_resumption(mcp_http_options *http)
 }
 ```
 
-The libmcp HTTP client resumes such streams by itself.
+The libmcp HTTP client resumes such streams by itself. Each session's `GET`
+stream can hold up to `sse_replay_bytes` too, so budget memory for
+`max_sessions` of them besides the open response streams.
 
 ## Writing a server transport
 
@@ -328,7 +332,8 @@ static mcp_status connect_http(mcp_client_transport *tr, const char *bearer_head
   `on_deprecation` hook reports it.
 - Sessions of the earlier revisions are handled as on the server: the client
   keeps the session id, opens the session's `GET` stream for notifications,
-  resumes broken response streams, and sends `DELETE` when it is destroyed.
+  resumes broken response streams and the `GET` stream, and sends `DELETE`
+  when it is destroyed.
 
 ## The in-memory transport
 
