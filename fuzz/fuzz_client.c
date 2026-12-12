@@ -13,15 +13,15 @@
  * probes with server/discover). Three requests start before the script runs:
  * tools/list, tools/call and subscriptions/listen.
  * Invariants: a finished request has a result exactly when it succeeded and
- * an error object exactly on MCP_ERR_RPC; nothing leaks (ASan).
+ * an error object exactly on KAMAK_ERR_RPC; nothing leaks (ASan).
  */
 /* Fuzzing covers deprecated features too. */
-#define MCP_NO_DEPRECATION_WARNINGS
+#define KAMAK_NO_DEPRECATION_WARNINGS
 
 #include <stdlib.h>
 #include <string.h>
 
-#include "mcp/client.h"
+#include "kamak/client.h"
 
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -33,7 +33,7 @@
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
 typedef struct fz {
-    mcp_client *client;
+    kamak_client *client;
     uint64_t last;
     int sends;
 } fz;
@@ -41,7 +41,7 @@ typedef struct fz {
 static uint64_t g_clock;
 
 /* Statuses are free to be anything here; the invariants are checked at the end. */
-static void ignore(mcp_status st)
+static void ignore(kamak_status st)
 {
     (void)st;
 }
@@ -52,17 +52,17 @@ static uint64_t now(void *user)
     return g_clock;
 }
 
-static void f_attach(void *ctx, mcp_client *c)
+static void f_attach(void *ctx, kamak_client *c)
 {
     ((fz *)ctx)->client = c;
 }
 
-static mcp_status f_send(void *ctx, const mcp_client_message *m)
+static kamak_status f_send(void *ctx, const kamak_client_message *m)
 {
     fz *f = ctx;
     CHECK(m->body.len != 0 && memchr(m->body.ptr, '\n', m->body.len) == NULL);
     for (size_t i = 0; i < m->header_count; i++) {
-        mcp_str v = m->headers[i].value;
+        kamak_str v = m->headers[i].value;
         for (size_t k = 0; k < v.len; k++) {
             unsigned char ch = (unsigned char)v.ptr[k];
             CHECK(ch >= 0x20 && ch < 0x7f); /* encoded header values are visible ASCII */
@@ -71,30 +71,30 @@ static mcp_status f_send(void *ctx, const mcp_client_message *m)
     if (m->exchange != 0) {
         f->last = m->exchange;
     }
-    return ++f->sends > 200 ? MCP_ERR_IO : MCP_OK;
+    return ++f->sends > 200 ? KAMAK_ERR_IO : KAMAK_OK;
 }
 
-static mcp_status f_poll(void *ctx, int timeout_ms)
+static kamak_status f_poll(void *ctx, int timeout_ms)
 {
     (void)ctx;
     (void)timeout_ms;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-static mcp_status answer(mcp_client_input *in, void *user)
+static kamak_status answer(kamak_client_input *in, void *user)
 {
     (void)user;
-    return mcp_client_input_respond(in, MCP_STR("{\"action\":\"accept\",\"content\":{}}"));
+    return kamak_client_input_respond(in, KAMAK_STR("{\"action\":\"accept\",\"content\":{}}"));
 }
 
-static void check_request(const mcp_client_request *rq)
+static void check_request(const kamak_client_request *rq)
 {
-    if (rq == NULL || !mcp_client_request_done(rq)) {
+    if (rq == NULL || !kamak_client_request_done(rq)) {
         return;
     }
-    mcp_status st = mcp_client_request_status(rq);
-    CHECK((mcp_client_request_result(rq) != NULL) == (st == MCP_OK));
-    CHECK((mcp_client_request_error(rq) != NULL) == (st == MCP_ERR_RPC));
+    kamak_status st = kamak_client_request_status(rq);
+    CHECK((kamak_client_request_result(rq) != NULL) == (st == KAMAK_OK));
+    CHECK((kamak_client_request_error(rq) != NULL) == (st == KAMAK_ERR_RPC));
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
@@ -104,41 +104,41 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     fz f = {0};
     g_clock = 1;
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
     tr.attach = f_attach;
     tr.send = f_send;
     tr.poll = f_poll;
     tr.ctx = &f;
-    tr.flags = (data[0] & 1) != 0 ? MCP_CLIENT_TRANSPORT_HTTP : 0;
-    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
-    o.info.name = MCP_STR("fuzz");
-    o.info.version = MCP_STR("1");
+    tr.flags = (data[0] & 1) != 0 ? KAMAK_CLIENT_TRANSPORT_HTTP : 0;
+    kamak_client_options o = KAMAK_CLIENT_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("fuzz");
+    o.info.version = KAMAK_STR("1");
     o.on_elicit = answer;
     o.on_roots = answer;
     o.now_ms_fn = now;
     o.request_timeout_ms = 5000;
-    static const mcp_json_limits limits = {.struct_size = (uint32_t)sizeof limits,
-                                           .max_depth = 32,
-                                           .max_input_bytes = (size_t)4 * 1024 * 1024,
-                                           .max_string_bytes = (size_t)1024 * 1024,
-                                           .max_container_items = 100000};
+    static const kamak_json_limits limits = {.struct_size = (uint32_t)sizeof limits,
+                                             .max_depth = 32,
+                                             .max_input_bytes = (size_t)4 * 1024 * 1024,
+                                             .max_string_bytes = (size_t)1024 * 1024,
+                                             .max_container_items = 100000};
     o.limits = &limits;
-    static const mcp_str legacy[] = {{"2025-11-25", 10}, {"2025-06-18", 10}, {"2025-03-26", 10}};
+    static const kamak_str legacy[] = {{"2025-11-25", 10}, {"2025-06-18", 10}, {"2025-03-26", 10}};
     if ((data[0] & 2) != 0) {
         o.versions = legacy;
         o.version_count = 3;
     }
-    mcp_client *c = NULL;
-    if (mcp_client_create(&o, &tr, &c) != MCP_OK) {
+    kamak_client *c = NULL;
+    if (kamak_client_create(&o, &tr, &c) != KAMAK_OK) {
         return 0;
     }
-    mcp_client_request *rq[4] = {NULL, NULL, NULL, NULL};
-    mcp_listen_filter filter = MCP_LISTEN_FILTER_INIT;
+    kamak_client_request *rq[4] = {NULL, NULL, NULL, NULL};
+    kamak_listen_filter filter = KAMAK_LISTEN_FILTER_INIT;
     filter.tools_list_changed = true;
-    ignore(mcp_client_list_tools(c, MCP_STR(""), NULL, &rq[0]));
-    ignore(mcp_client_call_tool(c, MCP_STR("echo"), MCP_STR("{\"region\":\"x y\",\"n\":3}"), NULL,
-                                &rq[1]));
-    ignore(mcp_client_listen(c, &filter, NULL, &rq[2]));
+    ignore(kamak_client_list_tools(c, KAMAK_STR(""), NULL, &rq[0]));
+    ignore(kamak_client_call_tool(c, KAMAK_STR("echo"), KAMAK_STR("{\"region\":\"x y\",\"n\":3}"),
+                                  NULL, &rq[1]));
+    ignore(kamak_client_listen(c, &filter, NULL, &rq[2]));
 
     const char *p = (const char *)data + 1;
     size_t left = size - 1;
@@ -146,34 +146,34 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         const char *nl = memchr(p, '\n', left);
         size_t len = nl != NULL ? (size_t)(nl - p) : left;
         if (len != 0) {
-            mcp_str rest = {p + 1, len - 1};
+            kamak_str rest = {p + 1, len - 1};
             switch (p[0]) {
             case 'm':
-                ignore(mcp_client_deliver(c, f.last, rest));
+                ignore(kamak_client_deliver(c, f.last, rest));
                 break;
             case '0':
-                ignore(mcp_client_deliver(c, 0, rest));
+                ignore(kamak_client_deliver(c, 0, rest));
                 break;
             case 'e':
-                mcp_client_exchange_end(c, f.last, MCP_OK, 400);
+                kamak_client_exchange_end(c, f.last, KAMAK_OK, 400);
                 break;
             case 'n':
-                mcp_client_exchange_end(c, f.last, MCP_ERR_IO, 404);
+                kamak_client_exchange_end(c, f.last, KAMAK_ERR_IO, 404);
                 break;
             case 'c':
                 if (len > 1) {
-                    mcp_client_request_cancel(rq[(unsigned char)p[1] % 4]);
+                    kamak_client_request_cancel(rq[(unsigned char)p[1] % 4]);
                 }
                 break;
             case 't':
                 g_clock += 1000;
-                ignore(mcp_client_poll(c, 0));
+                ignore(kamak_client_poll(c, 0));
                 break;
             case 's':
                 if (rq[3] == NULL) {
-                    ignore(mcp_client_call_tool(c, MCP_STR("echo"),
-                                                MCP_STR("{\"region\":\"\\u00e9\",\"n\":-1}"), NULL,
-                                                &rq[3]));
+                    ignore(kamak_client_call_tool(c, KAMAK_STR("echo"),
+                                                  KAMAK_STR("{\"region\":\"\\u00e9\",\"n\":-1}"),
+                                                  NULL, &rq[3]));
                 }
                 break;
             default:
@@ -186,8 +186,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     for (size_t i = 0; i < 4; i++) {
         check_request(rq[i]);
-        mcp_client_request_free(rq[i]);
+        kamak_client_request_free(rq[i]);
     }
-    mcp_client_destroy(c);
+    kamak_client_destroy(c);
     return 0;
 }

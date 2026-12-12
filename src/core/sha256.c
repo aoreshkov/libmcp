@@ -59,10 +59,10 @@ static void block(uint32_t h[8], const uint8_t *p)
     h[5] += f;
     h[6] += g;
     h[7] += k;
-    mcp__wipe(w, sizeof w);
+    kamak__wipe(w, sizeof w);
 }
 
-void mcp__sha256(const void *data, size_t len, uint8_t out[MCP__SHA256_BYTES])
+void kamak__sha256(const void *data, size_t len, uint8_t out[KAMAK__SHA256_BYTES])
 {
     uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
                      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
@@ -93,6 +93,6 @@ void mcp__sha256(const void *data, size_t len, uint8_t out[MCP__SHA256_BYTES])
         out[4 * i + 2] = (uint8_t)(h[i] >> 8);
         out[4 * i + 3] = (uint8_t)h[i];
     }
-    mcp__wipe(tail, sizeof tail);
-    mcp__wipe(h, sizeof h);
+    kamak__wipe(tail, sizeof tail);
+    kamak__wipe(h, sizeof h);
 }

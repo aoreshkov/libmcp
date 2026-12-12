@@ -25,16 +25,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (nl == NULL) {
         return 0;
     }
-    mcp_str tmpl = {text, (size_t)(nl - text)};
-    mcp_str uri = {nl + 1, size - tmpl.len - 1};
-    mcp__uritemplate *t = NULL;
-    if (mcp__uritemplate_compile(NULL, tmpl, &t) != MCP_OK) {
+    kamak_str tmpl = {text, (size_t)(nl - text)};
+    kamak_str uri = {nl + 1, size - tmpl.len - 1};
+    kamak__uritemplate *t = NULL;
+    if (kamak__uritemplate_compile(NULL, tmpl, &t) != KAMAK_OK) {
         CHECK(t == NULL);
         return 0;
     }
-    mcp__uri_var vars[MCP__URITEMPLATE_MAX_VARS];
-    if (mcp__uritemplate_match(t, uri, vars)) {
-        for (size_t i = 0; i < mcp__uritemplate_var_count(t); i++) {
+    kamak__uri_var vars[KAMAK__URITEMPLATE_MAX_VARS];
+    if (kamak__uritemplate_match(t, uri, vars)) {
+        for (size_t i = 0; i < kamak__uritemplate_var_count(t); i++) {
             if (!vars[i].defined) {
                 continue;
             }
@@ -43,12 +43,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             char *out = malloc(vars[i].value.len + 1);
             CHECK(out != NULL);
             size_t n = 0;
-            if (mcp__pct_decode(vars[i].value, out, &n) == MCP_OK) {
+            if (kamak__pct_decode(vars[i].value, out, &n) == KAMAK_OK) {
                 CHECK(n <= vars[i].value.len);
             }
             free(out);
         }
     }
-    mcp__uritemplate_free(t);
+    kamak__uritemplate_free(t);
     return 0;
 }

@@ -17,7 +17,7 @@
  * Progress goes to stderr; the exit status is 0 unless the server could not
  * be reached.
  *
- * Over HTTP it authorizes when the server asks (mcp/oauth.h). The suite's
+ * Over HTTP it authorizes when the server asks (kamak/oauth.h). The suite's
  * authorization servers approve at once, so "showing" the authorization URL
  * is a GET whose redirect is taken from the Location header. The client
  * offers the suite's Client ID Metadata Document URL, and uses the
@@ -25,145 +25,145 @@
  * "client_secret", "issuer") when present.
  */
 /* The conformance scenarios include deprecated features (sampling, roots). */
-#define MCP_NO_DEPRECATION_WARNINGS
+#define KAMAK_NO_DEPRECATION_WARNINGS
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "mcp/mcp.h"
+#include "kamak/kamak.h"
 
-#if MCP_HAS_HTTP_CLIENT
+#if KAMAK_HAS_HTTP_CLIENT
 #  include <curl/curl.h>
 #endif
 
 /* ---- Small JSON helpers ------------------------------------------------------ */
 
-static mcp_str str_of(const mcp_json *v)
+static kamak_str str_of(const kamak_json *v)
 {
-    mcp_str s = {NULL, 0};
-    if (mcp_json_get_string(v, &s) != MCP_OK) {
-        s = (mcp_str){NULL, 0};
+    kamak_str s = {NULL, 0};
+    if (kamak_json_get_string(v, &s) != KAMAK_OK) {
+        s = (kamak_str){NULL, 0};
     }
     return s;
 }
 
-static char *write_mut(mcp_json_builder *b, mcp_json_mut *v)
+static char *write_mut(kamak_json_builder *b, kamak_json_mut *v)
 {
     char *text = NULL;
     size_t len = 0;
-    if (mcp_json_mut_write(b, v, NULL, &text, &len) != MCP_OK) {
+    if (kamak_json_mut_write(b, v, NULL, &text, &len) != KAMAK_OK) {
         return NULL;
     }
     return text;
 }
 
 /* A value for a property: its default, else something of the right type. */
-static mcp_json_mut *sample_value(mcp_json_builder *b, const mcp_json *schema)
+static kamak_json_mut *sample_value(kamak_json_builder *b, const kamak_json *schema)
 {
-    const mcp_json *def = mcp_json_obj_get(schema, MCP_STR("default"));
+    const kamak_json *def = kamak_json_obj_get(schema, KAMAK_STR("default"));
     if (def != NULL) {
-        return mcp_json_mut_copy(b, def);
+        return kamak_json_mut_copy(b, def);
     }
-    const mcp_json *en = mcp_json_obj_get(schema, MCP_STR("enum"));
-    if (mcp_json_size(en) != 0) {
-        return mcp_json_mut_copy(b, mcp_json_arr_get(en, 0));
+    const kamak_json *en = kamak_json_obj_get(schema, KAMAK_STR("enum"));
+    if (kamak_json_size(en) != 0) {
+        return kamak_json_mut_copy(b, kamak_json_arr_get(en, 0));
     }
-    mcp_str type = str_of(mcp_json_obj_get(schema, MCP_STR("type")));
-    if (mcp_str_eq(type, MCP_STR("boolean"))) {
-        return mcp_json_mut_bool(b, true);
+    kamak_str type = str_of(kamak_json_obj_get(schema, KAMAK_STR("type")));
+    if (kamak_str_eq(type, KAMAK_STR("boolean"))) {
+        return kamak_json_mut_bool(b, true);
     }
-    if (mcp_str_eq(type, MCP_STR("integer")) || mcp_str_eq(type, MCP_STR("number"))) {
-        return mcp_json_mut_int64(b, 1);
+    if (kamak_str_eq(type, KAMAK_STR("integer")) || kamak_str_eq(type, KAMAK_STR("number"))) {
+        return kamak_json_mut_int64(b, 1);
     }
-    if (mcp_str_eq(type, MCP_STR("array"))) {
-        return mcp_json_mut_array(b);
+    if (kamak_str_eq(type, KAMAK_STR("array"))) {
+        return kamak_json_mut_array(b);
     }
-    if (mcp_str_eq(type, MCP_STR("object"))) {
-        return mcp_json_mut_object(b);
+    if (kamak_str_eq(type, KAMAK_STR("object"))) {
+        return kamak_json_mut_object(b);
     }
-    return mcp_json_mut_string(b, MCP_STR("test"));
+    return kamak_json_mut_string(b, KAMAK_STR("test"));
 }
 
 /* An object with a value for each property (all of them, or just the required ones). */
-static char *sample_object(const mcp_json *schema, bool all)
+static char *sample_object(const kamak_json *schema, bool all)
 {
-    mcp_json_builder *b = NULL;
-    if (mcp_json_builder_create(NULL, &b) != MCP_OK) {
+    kamak_json_builder *b = NULL;
+    if (kamak_json_builder_create(NULL, &b) != KAMAK_OK) {
         return NULL;
     }
-    mcp_json_mut *obj = mcp_json_mut_object(b);
-    const mcp_json *props = mcp_json_obj_get(schema, MCP_STR("properties"));
-    const mcp_json *required = mcp_json_obj_get(schema, MCP_STR("required"));
-    mcp_json_iter it;
-    const mcp_json *p;
-    mcp_str name;
-    if (mcp_json_obj_iter_init(props, &it)) {
-        while ((p = mcp_json_obj_iter_next(&it, &name)) != NULL) {
+    kamak_json_mut *obj = kamak_json_mut_object(b);
+    const kamak_json *props = kamak_json_obj_get(schema, KAMAK_STR("properties"));
+    const kamak_json *required = kamak_json_obj_get(schema, KAMAK_STR("required"));
+    kamak_json_iter it;
+    const kamak_json *p;
+    kamak_str name;
+    if (kamak_json_obj_iter_init(props, &it)) {
+        while ((p = kamak_json_obj_iter_next(&it, &name)) != NULL) {
             bool want = all;
-            mcp_json_iter ri;
-            const mcp_json *r;
-            if (!want && mcp_json_arr_iter_init(required, &ri)) {
-                while ((r = mcp_json_arr_iter_next(&ri)) != NULL) {
-                    want = want || mcp_str_eq(str_of(r), name);
+            kamak_json_iter ri;
+            const kamak_json *r;
+            if (!want && kamak_json_arr_iter_init(required, &ri)) {
+                while ((r = kamak_json_arr_iter_next(&ri)) != NULL) {
+                    want = want || kamak_str_eq(str_of(r), name);
                 }
             }
-            if (want && mcp_json_mut_obj_put(b, obj, name, sample_value(b, p)) != MCP_OK) {
+            if (want && kamak_json_mut_obj_put(b, obj, name, sample_value(b, p)) != KAMAK_OK) {
                 break;
             }
         }
     }
     char *text = write_mut(b, obj);
-    mcp_json_builder_free(b);
+    kamak_json_builder_free(b);
     return text;
 }
 
 /* ---- Input requests ------------------------------------------------------------ */
 
-static mcp_status on_elicit(mcp_client_input *in, void *user)
+static kamak_status on_elicit(kamak_client_input *in, void *user)
 {
     (void)user;
-    const mcp_json *schema =
-        mcp_json_obj_get(mcp_client_input_params(in), MCP_STR("requestedSchema"));
+    const kamak_json *schema =
+        kamak_json_obj_get(kamak_client_input_params(in), KAMAK_STR("requestedSchema"));
     char *content = sample_object(schema, true);
     if (content == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     size_t n = strlen(content) + 64;
     char *result = malloc(n);
-    mcp_status st = MCP_ERR_NO_MEMORY;
+    kamak_status st = KAMAK_ERR_NO_MEMORY;
     if (result != NULL) {
         snprintf(result, n, "{\"action\":\"accept\",\"content\":%s}", content);
-        st = mcp_client_input_respond(in, mcp_str_from_cstr(result));
+        st = kamak_client_input_respond(in, kamak_str_from_cstr(result));
     }
     fprintf(stderr, "elicitation answered: %s\n", content);
     free(result);
-    mcp_free(NULL, content);
+    kamak_free(NULL, content);
     return st;
 }
 
-static mcp_status on_sample(mcp_client_input *in, void *user)
+static kamak_status on_sample(kamak_client_input *in, void *user)
 {
     (void)user;
-    return mcp_client_input_respond(
-        in, MCP_STR("{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":"
-                    "\"This is a canned answer.\"},\"model\":\"libmcp-everything-client\","
-                    "\"stopReason\":\"endTurn\"}"));
+    return kamak_client_input_respond(
+        in, KAMAK_STR("{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":"
+                      "\"This is a canned answer.\"},\"model\":\"libkamak-everything-client\","
+                      "\"stopReason\":\"endTurn\"}"));
 }
 
-static mcp_status on_roots(mcp_client_input *in, void *user)
+static kamak_status on_roots(kamak_client_input *in, void *user)
 {
     (void)user;
-    return mcp_client_input_respond(in, MCP_STR("{\"roots\":[]}"));
+    return kamak_client_input_respond(in, KAMAK_STR("{\"roots\":[]}"));
 }
 
-static void on_warning(void *user, mcp_str message)
+static void on_warning(void *user, kamak_str message)
 {
     (void)user;
     fprintf(stderr, "warning: %.*s\n", (int)message.len, message.ptr);
 }
 
-static void on_progress(mcp_client_request *rq, double progress, double total, mcp_str message,
+static void on_progress(kamak_client_request *rq, double progress, double total, kamak_str message,
                         void *user)
 {
     (void)rq;
@@ -173,150 +173,154 @@ static void on_progress(mcp_client_request *rq, double progress, double total, m
 
 /* ---- Requests -------------------------------------------------------------------- */
 
-static mcp_status report(mcp_client_request *rq, const char *what)
+static kamak_status report(kamak_client_request *rq, const char *what)
 {
-    mcp_status st = mcp_client_wait(rq);
-    if (st == MCP_ERR_RPC) {
-        mcp_str msg = str_of(mcp_json_obj_get(mcp_client_request_error(rq), MCP_STR("message")));
+    kamak_status st = kamak_client_wait(rq);
+    if (st == KAMAK_ERR_RPC) {
+        kamak_str msg =
+            str_of(kamak_json_obj_get(kamak_client_request_error(rq), KAMAK_STR("message")));
         fprintf(stderr, "%s: error %lld: %.*s\n", what,
-                (long long)mcp_client_request_error_code(rq), (int)msg.len, msg.ptr);
+                (long long)kamak_client_request_error_code(rq), (int)msg.len, msg.ptr);
     } else {
-        fprintf(stderr, "%s: %s\n", what, mcp_status_str(st));
+        fprintf(stderr, "%s: %s\n", what, kamak_status_str(st));
     }
     return st;
 }
 
-static void call_tool(mcp_client *c, mcp_str name, mcp_str args)
+static void call_tool(kamak_client *c, kamak_str name, kamak_str args)
 {
-    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    kamak_client_request_options o = KAMAK_CLIENT_REQUEST_OPTIONS_INIT;
     o.on_progress = on_progress;
-    mcp_client_request *rq = NULL;
+    kamak_client_request *rq = NULL;
     char what[256];
     snprintf(what, sizeof what, "tools/call %.*s", (int)name.len, name.ptr);
-    if (mcp_client_call_tool(c, name, args, &o, &rq) == MCP_OK) {
+    if (kamak_client_call_tool(c, name, args, &o, &rq) == KAMAK_OK) {
         (void)report(rq, what);
     }
-    mcp_client_request_free(rq);
+    kamak_client_request_free(rq);
 }
 
 /* Lists every page of tools, then calls each tool (or the scripted calls). */
-static void exercise_tools(mcp_client *c, const mcp_json *scripted)
+static void exercise_tools(kamak_client *c, const kamak_json *scripted)
 {
-    mcp_json_iter it;
+    kamak_json_iter it;
     char cursor[512] = "";
     for (int page = 0; page < 100; page++) {
-        mcp_client_request *rq = NULL;
-        if (mcp_client_list_tools(c, mcp_str_from_cstr(cursor), NULL, &rq) != MCP_OK ||
-            report(rq, "tools/list") != MCP_OK) {
-            mcp_client_request_free(rq);
+        kamak_client_request *rq = NULL;
+        if (kamak_client_list_tools(c, kamak_str_from_cstr(cursor), NULL, &rq) != KAMAK_OK ||
+            report(rq, "tools/list") != KAMAK_OK) {
+            kamak_client_request_free(rq);
             break;
         }
-        const mcp_json *res = mcp_client_request_result(rq);
-        const mcp_json *tool;
+        const kamak_json *res = kamak_client_request_result(rq);
+        const kamak_json *tool;
         if (scripted == NULL &&
-            mcp_json_arr_iter_init(mcp_json_obj_get(res, MCP_STR("tools")), &it)) {
-            while ((tool = mcp_json_arr_iter_next(&it)) != NULL) {
-                char *args = sample_object(mcp_json_obj_get(tool, MCP_STR("inputSchema")), false);
-                call_tool(c, str_of(mcp_json_obj_get(tool, MCP_STR("name"))),
-                          mcp_str_from_cstr(args != NULL ? args : "{}"));
-                mcp_free(NULL, args);
+            kamak_json_arr_iter_init(kamak_json_obj_get(res, KAMAK_STR("tools")), &it)) {
+            while ((tool = kamak_json_arr_iter_next(&it)) != NULL) {
+                char *args =
+                    sample_object(kamak_json_obj_get(tool, KAMAK_STR("inputSchema")), false);
+                call_tool(c, str_of(kamak_json_obj_get(tool, KAMAK_STR("name"))),
+                          kamak_str_from_cstr(args != NULL ? args : "{}"));
+                kamak_free(NULL, args);
             }
         }
-        mcp_str next = str_of(mcp_json_obj_get(res, MCP_STR("nextCursor")));
+        kamak_str next = str_of(kamak_json_obj_get(res, KAMAK_STR("nextCursor")));
         bool more = next.len != 0 && next.len < sizeof cursor;
         if (more) {
             memcpy(cursor, next.ptr, next.len);
             cursor[next.len] = '\0';
         }
-        mcp_client_request_free(rq);
+        kamak_client_request_free(rq);
         if (!more) {
             break;
         }
     }
     /* Scripted calls come after the listing: their Mcp-Param-* headers need the schemas. */
-    const mcp_json *call;
-    if (mcp_json_arr_iter_init(scripted, &it)) {
-        while ((call = mcp_json_arr_iter_next(&it)) != NULL) {
+    const kamak_json *call;
+    if (kamak_json_arr_iter_init(scripted, &it)) {
+        while ((call = kamak_json_arr_iter_next(&it)) != NULL) {
             char *args = NULL;
             size_t len = 0;
-            const mcp_json *a = mcp_json_obj_get(call, MCP_STR("arguments"));
-            if (a != NULL && mcp_json_write(a, NULL, &args, &len) != MCP_OK) {
+            const kamak_json *a = kamak_json_obj_get(call, KAMAK_STR("arguments"));
+            if (a != NULL && kamak_json_write(a, NULL, &args, &len) != KAMAK_OK) {
                 continue;
             }
-            call_tool(c, str_of(mcp_json_obj_get(call, MCP_STR("name"))), (mcp_str){args, len});
-            mcp_free(NULL, args);
+            call_tool(c, str_of(kamak_json_obj_get(call, KAMAK_STR("name"))),
+                      (kamak_str){args, len});
+            kamak_free(NULL, args);
         }
     }
 }
 
-static void exercise_resources(mcp_client *c)
+static void exercise_resources(kamak_client *c)
 {
-    mcp_client_request *rq = NULL;
-    if (mcp_client_list_resources(c, MCP_STR(""), NULL, &rq) == MCP_OK &&
-        report(rq, "resources/list") == MCP_OK) {
-        mcp_json_iter it;
-        const mcp_json *r;
-        if (mcp_json_arr_iter_init(
-                mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("resources")), &it)) {
-            while ((r = mcp_json_arr_iter_next(&it)) != NULL) {
-                mcp_client_request *read = NULL;
-                if (mcp_client_read_resource(c, str_of(mcp_json_obj_get(r, MCP_STR("uri"))), NULL,
-                                             &read) == MCP_OK) {
+    kamak_client_request *rq = NULL;
+    if (kamak_client_list_resources(c, KAMAK_STR(""), NULL, &rq) == KAMAK_OK &&
+        report(rq, "resources/list") == KAMAK_OK) {
+        kamak_json_iter it;
+        const kamak_json *r;
+        if (kamak_json_arr_iter_init(
+                kamak_json_obj_get(kamak_client_request_result(rq), KAMAK_STR("resources")), &it)) {
+            while ((r = kamak_json_arr_iter_next(&it)) != NULL) {
+                kamak_client_request *read = NULL;
+                if (kamak_client_read_resource(c, str_of(kamak_json_obj_get(r, KAMAK_STR("uri"))),
+                                               NULL, &read) == KAMAK_OK) {
                     (void)report(read, "resources/read");
                 }
-                mcp_client_request_free(read);
+                kamak_client_request_free(read);
             }
         }
     }
-    mcp_client_request_free(rq);
+    kamak_client_request_free(rq);
 }
 
-static void exercise_prompts(mcp_client *c)
+static void exercise_prompts(kamak_client *c)
 {
-    mcp_client_request *rq = NULL;
-    if (mcp_client_list_prompts(c, MCP_STR(""), NULL, &rq) == MCP_OK &&
-        report(rq, "prompts/list") == MCP_OK) {
-        mcp_json_iter it;
-        const mcp_json *p;
-        if (mcp_json_arr_iter_init(
-                mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("prompts")), &it)) {
-            while ((p = mcp_json_arr_iter_next(&it)) != NULL) {
+    kamak_client_request *rq = NULL;
+    if (kamak_client_list_prompts(c, KAMAK_STR(""), NULL, &rq) == KAMAK_OK &&
+        report(rq, "prompts/list") == KAMAK_OK) {
+        kamak_json_iter it;
+        const kamak_json *p;
+        if (kamak_json_arr_iter_init(
+                kamak_json_obj_get(kamak_client_request_result(rq), KAMAK_STR("prompts")), &it)) {
+            while ((p = kamak_json_arr_iter_next(&it)) != NULL) {
                 /* Arguments: every declared argument gets a value. */
-                mcp_json_builder *b = NULL;
+                kamak_json_builder *b = NULL;
                 char *args = NULL;
-                if (mcp_json_builder_create(NULL, &b) == MCP_OK) {
-                    mcp_json_mut *obj = mcp_json_mut_object(b);
-                    mcp_json_iter ai;
-                    const mcp_json *a;
-                    if (mcp_json_arr_iter_init(mcp_json_obj_get(p, MCP_STR("arguments")), &ai)) {
-                        while ((a = mcp_json_arr_iter_next(&ai)) != NULL) {
-                            if (mcp_json_mut_obj_put(
-                                    b, obj, str_of(mcp_json_obj_get(a, MCP_STR("name"))),
-                                    mcp_json_mut_string(b, MCP_STR("test"))) != MCP_OK) {
+                if (kamak_json_builder_create(NULL, &b) == KAMAK_OK) {
+                    kamak_json_mut *obj = kamak_json_mut_object(b);
+                    kamak_json_iter ai;
+                    const kamak_json *a;
+                    if (kamak_json_arr_iter_init(kamak_json_obj_get(p, KAMAK_STR("arguments")),
+                                                 &ai)) {
+                        while ((a = kamak_json_arr_iter_next(&ai)) != NULL) {
+                            if (kamak_json_mut_obj_put(
+                                    b, obj, str_of(kamak_json_obj_get(a, KAMAK_STR("name"))),
+                                    kamak_json_mut_string(b, KAMAK_STR("test"))) != KAMAK_OK) {
                                 break;
                             }
                         }
                     }
                     args = write_mut(b, obj);
-                    mcp_json_builder_free(b);
+                    kamak_json_builder_free(b);
                 }
-                mcp_client_request *get = NULL;
-                if (mcp_client_get_prompt(c, str_of(mcp_json_obj_get(p, MCP_STR("name"))),
-                                          mcp_str_from_cstr(args != NULL ? args : ""), NULL,
-                                          &get) == MCP_OK) {
+                kamak_client_request *get = NULL;
+                if (kamak_client_get_prompt(c, str_of(kamak_json_obj_get(p, KAMAK_STR("name"))),
+                                            kamak_str_from_cstr(args != NULL ? args : ""), NULL,
+                                            &get) == KAMAK_OK) {
                     (void)report(get, "prompts/get");
                 }
-                mcp_client_request_free(get);
-                mcp_free(NULL, args);
+                kamak_client_request_free(get);
+                kamak_free(NULL, args);
             }
         }
     }
-    mcp_client_request_free(rq);
+    kamak_client_request_free(rq);
 }
 
 /* ---- Authorization ---------------------------------------------------------------- */
 
-#if MCP_HAS_HTTP_CLIENT
+#if KAMAK_HAS_HTTP_CLIENT
 static size_t discard(char *data, size_t size, size_t n, void *user)
 {
     (void)data;
@@ -324,17 +328,17 @@ static size_t discard(char *data, size_t size, size_t n, void *user)
     return size * n;
 }
 
-static mcp_status headless_authorize(void *user, const char *url, const char *redirect_uri,
-                                     char *out, size_t cap)
+static kamak_status headless_authorize(void *user, const char *url, const char *redirect_uri,
+                                       char *out, size_t cap)
 {
     (void)user;
     (void)redirect_uri;
     fprintf(stderr, "authorize: %s\n", url);
     CURL *e = curl_easy_init();
     if (e == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
-    mcp_status st = MCP_ERR_IO;
+    kamak_status st = KAMAK_ERR_IO;
     char *location = NULL;
     if (curl_easy_setopt(e, CURLOPT_URL, url) == CURLE_OK &&
         curl_easy_setopt(e, CURLOPT_FOLLOWLOCATION, 0L) == CURLE_OK &&
@@ -343,8 +347,8 @@ static mcp_status headless_authorize(void *user, const char *url, const char *re
         curl_easy_perform(e) == CURLE_OK &&
         curl_easy_getinfo(e, CURLINFO_REDIRECT_URL, &location) == CURLE_OK && location != NULL) {
         size_t n = strlen(location);
-        st = n < cap ? MCP_OK : MCP_ERR_BUFFER_TOO_SMALL;
-        if (st == MCP_OK) {
+        st = n < cap ? KAMAK_OK : KAMAK_ERR_BUFFER_TOO_SMALL;
+        if (st == KAMAK_OK) {
             memcpy(out, location, n + 1);
         }
     }
@@ -359,9 +363,9 @@ static void on_oauth_log(void *user, const char *message)
 }
 
 /* NUL-terminated copies of a context member (string), or NULL. */
-static char *context_string(const mcp_json_doc *ctx, const char *key)
+static char *context_string(const kamak_json_doc *ctx, const char *key)
 {
-    mcp_str s = str_of(mcp_json_obj_get(mcp_json_doc_root(ctx), mcp_str_from_cstr(key)));
+    kamak_str s = str_of(kamak_json_obj_get(kamak_json_doc_root(ctx), kamak_str_from_cstr(key)));
     if (s.ptr == NULL) {
         return NULL;
     }
@@ -377,9 +381,9 @@ static char *context_string(const mcp_json_doc *ctx, const char *key)
 
 int main(int argc, char **argv)
 {
-    mcp_str pinned = {NULL, 0};
+    kamak_str pinned = {NULL, 0};
     if (argc >= 3 && strcmp(argv[1], "--protocol-version") == 0) {
-        pinned = mcp_str_from_cstr(argv[2]);
+        pinned = kamak_str_from_cstr(argv[2]);
         argv += 2;
         argc -= 2;
     }
@@ -391,38 +395,38 @@ int main(int argc, char **argv)
     const char *scenario = getenv("MCP_CONFORMANCE_SCENARIO");
     const char *context = getenv("MCP_CONFORMANCE_CONTEXT");
     fprintf(stderr, "scenario: %s\n", scenario != NULL ? scenario : "(none)");
-    mcp_json_doc *ctx = NULL;
+    kamak_json_doc *ctx = NULL;
     if (context != NULL &&
-        mcp_json_parse(context, strlen(context), NULL, NULL, &ctx, NULL) != MCP_OK) {
+        kamak_json_parse(context, strlen(context), NULL, NULL, &ctx, NULL) != KAMAK_OK) {
         ctx = NULL;
     }
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    mcp_status st;
-    mcp_oauth_client *oauth = NULL;
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    kamak_status st;
+    kamak_oauth_client *oauth = NULL;
     if (strcmp(argv[1], "--stdio") == 0) {
         if (argc < 3) {
             fprintf(stderr, "--stdio needs a command\n");
             return 2;
         }
-        mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+        kamak_stdio_client_options so = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
         so.argv = (const char *const *)(argv + 2);
-        st = mcp_stdio_client_transport_create(&so, &tr);
+        st = kamak_stdio_client_transport_create(&so, &tr);
     } else {
-        mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
+        kamak_http_client_options ho = KAMAK_HTTP_CLIENT_OPTIONS_INIT;
         ho.url = argv[argc - 1];
-#if MCP_HAS_HTTP_CLIENT
+#if KAMAK_HAS_HTTP_CLIENT
         char *id = context_string(ctx, "client_id");
         char *secret = context_string(ctx, "client_secret");
         char *issuer = context_string(ctx, "issuer");
-        mcp_oauth_credentials pre = MCP_OAUTH_CREDENTIALS_INIT;
+        kamak_oauth_credentials pre = KAMAK_OAUTH_CREDENTIALS_INIT;
         pre.issuer = issuer;
         pre.client_id = id;
         pre.client_secret = secret;
-        const mcp_oauth_credentials *pre_list[] = {&pre};
-        mcp_oauth_client_options oo = MCP_OAUTH_CLIENT_OPTIONS_INIT;
+        const kamak_oauth_credentials *pre_list[] = {&pre};
+        kamak_oauth_client_options oo = KAMAK_OAUTH_CLIENT_OPTIONS_INIT;
         oo.redirect_uri = "http://localhost:3000/callback";
         oo.authorize = headless_authorize;
-        oo.client_name = "libmcp-everything-client";
+        oo.client_name = "libkamak-everything-client";
         oo.client_metadata_url = "https://conformance-test.local/client-metadata.json";
         oo.offline_access = true;
         oo.log = on_oauth_log;
@@ -430,25 +434,25 @@ int main(int argc, char **argv)
             oo.credentials = pre_list;
             oo.credential_count = 1;
         }
-        st = mcp_oauth_client_create(&oo, &oauth);
+        st = kamak_oauth_client_create(&oo, &oauth);
         free(id);
         free(secret);
         free(issuer);
-        if (st != MCP_OK) {
-            fprintf(stderr, "cannot create the OAuth client: %s\n", mcp_status_str(st));
+        if (st != KAMAK_OK) {
+            fprintf(stderr, "cannot create the OAuth client: %s\n", kamak_status_str(st));
             return 1;
         }
         ho.oauth = oauth;
 #endif
-        st = mcp_http_client_transport_create(&ho, &tr);
+        st = kamak_http_client_transport_create(&ho, &tr);
     }
-    if (st != MCP_OK) {
-        fprintf(stderr, "cannot create the transport: %s\n", mcp_status_str(st));
+    if (st != KAMAK_OK) {
+        fprintf(stderr, "cannot create the transport: %s\n", kamak_status_str(st));
         return 1;
     }
-    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
-    o.info.name = MCP_STR("libmcp-everything-client");
-    o.info.version = mcp_str_from_cstr(mcp_version_string());
+    kamak_client_options o = KAMAK_CLIENT_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("libkamak-everything-client");
+    o.info.version = kamak_str_from_cstr(kamak_version_string());
     o.on_elicit = on_elicit;
     o.on_sample = on_sample;
     o.on_roots = on_roots;
@@ -458,47 +462,48 @@ int main(int argc, char **argv)
         o.versions = &pinned;
         o.version_count = 1;
     }
-    mcp_client *c = NULL;
-    if ((st = mcp_client_create(&o, &tr, &c)) != MCP_OK) {
-        fprintf(stderr, "cannot create the client: %s\n", mcp_status_str(st));
+    kamak_client *c = NULL;
+    if ((st = kamak_client_create(&o, &tr, &c)) != KAMAK_OK) {
+        fprintf(stderr, "cannot create the client: %s\n", kamak_status_str(st));
         return 1;
     }
     /*
      * Probe the server: modern servers MUST implement server/discover. For a
-     * legacy server it fails with MCP_ERR_UNSUPPORTED and the engine has run
+     * legacy server it fails with KAMAK_ERR_UNSUPPORTED and the engine has run
      * the initialize handshake instead; either way it knows the capabilities.
      */
-    mcp_client_request *rq = NULL;
-    st = mcp_client_discover(c, NULL, &rq);
-    if (st == MCP_OK) {
+    kamak_client_request *rq = NULL;
+    st = kamak_client_discover(c, NULL, &rq);
+    if (st == KAMAK_OK) {
         st = report(rq, "server/discover");
     }
-    if (st == MCP_ERR_UNSUPPORTED) {
-        mcp_client_request *ping = NULL;
-        st = mcp_client_ping(c, NULL, &ping); /* waits for the handshake */
-        if (st == MCP_OK) {
+    if (st == KAMAK_ERR_UNSUPPORTED) {
+        kamak_client_request *ping = NULL;
+        st = kamak_client_ping(c, NULL, &ping); /* waits for the handshake */
+        if (st == KAMAK_OK) {
             st = report(ping, "ping");
         }
-        mcp_client_request_free(ping);
+        kamak_client_request_free(ping);
     }
-    mcp_str version = mcp_client_protocol_version(c);
+    kamak_str version = kamak_client_protocol_version(c);
     fprintf(stderr, "protocol version: %.*s\n", (int)version.len, version.ptr);
-    const mcp_json *caps = mcp_client_server_capabilities(c);
-    int code = st == MCP_ERR_IO || st == MCP_ERR_TIMEOUT || st == MCP_ERR_UNAUTHORIZED ? 1 : 0;
+    const kamak_json *caps = kamak_client_server_capabilities(c);
+    int code =
+        st == KAMAK_ERR_IO || st == KAMAK_ERR_TIMEOUT || st == KAMAK_ERR_UNAUTHORIZED ? 1 : 0;
     if (code == 0) {
-        if (caps == NULL || mcp_json_obj_get(caps, MCP_STR("tools")) != NULL) {
-            exercise_tools(c, mcp_json_obj_get(mcp_json_doc_root(ctx), MCP_STR("toolCalls")));
+        if (caps == NULL || kamak_json_obj_get(caps, KAMAK_STR("tools")) != NULL) {
+            exercise_tools(c, kamak_json_obj_get(kamak_json_doc_root(ctx), KAMAK_STR("toolCalls")));
         }
-        if (caps == NULL || mcp_json_obj_get(caps, MCP_STR("resources")) != NULL) {
+        if (caps == NULL || kamak_json_obj_get(caps, KAMAK_STR("resources")) != NULL) {
             exercise_resources(c);
         }
-        if (caps == NULL || mcp_json_obj_get(caps, MCP_STR("prompts")) != NULL) {
+        if (caps == NULL || kamak_json_obj_get(caps, KAMAK_STR("prompts")) != NULL) {
             exercise_prompts(c);
         }
     }
-    mcp_client_request_free(rq);
-    mcp_json_doc_free(ctx);
-    mcp_client_destroy(c);
-    mcp_oauth_client_destroy(oauth);
+    kamak_client_request_free(rq);
+    kamak_json_doc_free(ctx);
+    kamak_client_destroy(c);
+    kamak_oauth_client_destroy(oauth);
     return code;
 }

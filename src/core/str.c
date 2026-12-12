@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
 
-mcp_str mcp_str_from_cstr(const char *s)
+kamak_str kamak_str_from_cstr(const char *s)
 {
-    mcp_str r = {NULL, 0};
+    kamak_str r = {NULL, 0};
     if (s != NULL) {
         r.ptr = s;
         r.len = strlen(s);
@@ -11,7 +11,7 @@ mcp_str mcp_str_from_cstr(const char *s)
     return r;
 }
 
-bool mcp_str_eq(mcp_str a, mcp_str b)
+bool kamak_str_eq(kamak_str a, kamak_str b)
 {
     if (a.len != b.len) {
         return false;

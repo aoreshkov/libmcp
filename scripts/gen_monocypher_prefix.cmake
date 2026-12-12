@@ -35,23 +35,23 @@ foreach(name IN LISTS _names)
   string(LENGTH "${name}" len)
   math(EXPR pad "${_width} - ${len}")
   string(REPEAT " " ${pad} spaces)
-  string(APPEND _defines "#define ${name}${spaces} mcp__${name}\n")
+  string(APPEND _defines "#define ${name}${spaces} kamak__${name}\n")
 endforeach()
 
 file(WRITE "${_root}/src/core/monocypher_prefix.h" "\
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * Renames every Monocypher symbol to mcp__crypto_*, so a static libmcp never
+ * Renames every Monocypher symbol to kamak__crypto_*, so a static libkamak never
  * clashes with an application's own copy of Monocypher. Generated from
  * third_party/monocypher/monocypher.h by scripts/gen_monocypher_prefix.cmake.
  */
-#ifndef MCP_MONOCYPHER_PREFIX_H
-#define MCP_MONOCYPHER_PREFIX_H
+#ifndef KAMAK_MONOCYPHER_PREFIX_H
+#define KAMAK_MONOCYPHER_PREFIX_H
 
 /* clang-format off */
 
 ${_defines}
 /* clang-format on */
 
-#endif /* MCP_MONOCYPHER_PREFIX_H */
+#endif /* KAMAK_MONOCYPHER_PREFIX_H */
 ")

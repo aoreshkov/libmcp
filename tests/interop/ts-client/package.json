@@ -1,7 +1,7 @@
 {
-  "name": "libmcp-interop-ts-client",
+  "name": "libkamak-interop-ts-client",
   "private": true,
-  "description": "Drives libmcp's example stdio server with the official TypeScript SDK client (2026-07-28 era).",
+  "description": "Drives libkamak's example stdio server with the official TypeScript SDK client (2026-07-28 era).",
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {

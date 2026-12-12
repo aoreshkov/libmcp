@@ -13,7 +13,7 @@ to the newest 0.y.z release to receive fixes.
 
 **Do not open a public issue.** Use GitHub's
 [private vulnerability reporting](https://docs.github.com/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability)
-(["Report a vulnerability"](https://github.com/aoreshkov/libmcp/security/advisories/new) under the Security tab).
+(["Report a vulnerability"](https://github.com/aoreshkov/libkamak/security/advisories/new) under the Security tab).
 
 Please include affected versions, a description, and a reproducer if possible (fuzz inputs are welcome).
 

@@ -21,11 +21,11 @@
 #include <time.h>
 
 #include "crypto.h"
-#include "mcp/client.h"
-#include "mcp/http.h"
-#include "mcp/http_client.h"
-#include "mcp/oauth.h"
-#include "mcp/server.h"
+#include "kamak/client.h"
+#include "kamak/http.h"
+#include "kamak/http_client.h"
+#include "kamak/oauth.h"
+#include "kamak/server.h"
 #include "oauth_internal.h"
 #include "sys.h"
 #include "utest.h"
@@ -39,16 +39,16 @@
 
 /* ---- Parsers -------------------------------------------------------------------------- */
 
-static bool view_is(mcp_str v, const char *want)
+static bool view_is(kamak_str v, const char *want)
 {
-    return mcp_str_eq(v, mcp_str_from_cstr(want));
+    return kamak_str_eq(v, kamak_str_from_cstr(want));
 }
 
 UTEST(oauth, parses_bearer_challenges)
 {
-    mcp__bearer_challenge ch;
-    mcp__oauth_parse_challenge(
-        MCP_STR("Bearer resource_metadata=\"https://a.example/.well-known/x\", scope=\"a b\""),
+    kamak__bearer_challenge ch;
+    kamak__oauth_parse_challenge(
+        KAMAK_STR("Bearer resource_metadata=\"https://a.example/.well-known/x\", scope=\"a b\""),
         &ch);
     EXPECT_TRUE(ch.found);
     EXPECT_TRUE(view_is(ch.resource_metadata, "https://a.example/.well-known/x"));
@@ -56,28 +56,29 @@ UTEST(oauth, parses_bearer_challenges)
     EXPECT_EQ((size_t)0, ch.error.len);
 
     /* Another scheme first (with token68), case-insensitive names, a token value. */
-    mcp__oauth_parse_challenge(
-        MCP_STR("Basic YWxhZGRpbjpvcGVuc2VzYW1l==, bearer Error=insufficient_scope ,SCOPE=\"x\""),
+    kamak__oauth_parse_challenge(
+        KAMAK_STR("Basic YWxhZGRpbjpvcGVuc2VzYW1l==, bearer Error=insufficient_scope ,SCOPE=\"x\""),
         &ch);
     EXPECT_TRUE(ch.found);
     EXPECT_TRUE(view_is(ch.error, "insufficient_scope"));
     EXPECT_TRUE(view_is(ch.scope, "x"));
 
     /* Parameters of a later challenge are not the Bearer one's. */
-    mcp__oauth_parse_challenge(MCP_STR("Bearer realm=\"r\", DPoP scope=\"other\""), &ch);
+    kamak__oauth_parse_challenge(KAMAK_STR("Bearer realm=\"r\", DPoP scope=\"other\""), &ch);
     EXPECT_TRUE(ch.found);
     EXPECT_EQ((size_t)0, ch.scope.len);
 
     /* An escaped value is ignored; the first occurrence wins. */
-    mcp__oauth_parse_challenge(MCP_STR("Bearer scope=\"a\\\"b\", scope=\"c\", scope=\"d\""), &ch);
+    kamak__oauth_parse_challenge(KAMAK_STR("Bearer scope=\"a\\\"b\", scope=\"c\", scope=\"d\""),
+                                 &ch);
     EXPECT_TRUE(view_is(ch.scope, "c"));
 
-    mcp__oauth_parse_challenge(MCP_STR("Basic realm=\"x\""), &ch);
+    kamak__oauth_parse_challenge(KAMAK_STR("Basic realm=\"x\""), &ch);
     EXPECT_FALSE(ch.found);
-    mcp__oauth_parse_challenge(MCP_STR("Bearer scope=\"unterminated"), &ch);
+    kamak__oauth_parse_challenge(KAMAK_STR("Bearer scope=\"unterminated"), &ch);
     EXPECT_TRUE(ch.found);
     EXPECT_EQ((size_t)0, ch.scope.len);
-    mcp__oauth_parse_challenge(MCP_STR(""), &ch);
+    kamak__oauth_parse_challenge(KAMAK_STR(""), &ch);
     EXPECT_FALSE(ch.found);
 }
 
@@ -104,18 +105,18 @@ UTEST(oauth, resource_must_name_the_server)
         {"mcp", "https://a.example/mcp", false},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-        EXPECT_EQ(cases[i].ok, mcp__oauth_resource_covers(mcp_str_from_cstr(cases[i].resource),
-                                                          mcp_str_from_cstr(cases[i].server)));
+        EXPECT_EQ(cases[i].ok, kamak__oauth_resource_covers(kamak_str_from_cstr(cases[i].resource),
+                                                            kamak_str_from_cstr(cases[i].server)));
     }
 }
 
-#if !MCP_HAS_HTTP_CLIENT
+#if !KAMAK_HAS_HTTP_CLIENT
 
 UTEST(oauth, unavailable_without_libcurl)
 {
-    mcp_oauth_client_options o = MCP_OAUTH_CLIENT_OPTIONS_INIT;
-    mcp_oauth_client *oc = NULL;
-    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_client_create(&o, &oc));
+    kamak_oauth_client_options o = KAMAK_OAUTH_CLIENT_OPTIONS_INIT;
+    kamak_oauth_client *oc = NULL;
+    EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_oauth_client_create(&o, &oc));
 }
 
 #else
@@ -172,8 +173,8 @@ static bool pkce_ok(const char *req)
         return false;
     }
     v += 14;
-    uint8_t h[MCP__SHA256_BYTES];
-    mcp__sha256(v, strcspn(v, "&"), h);
+    uint8_t h[KAMAK__SHA256_BYTES];
+    kamak__sha256(v, strcspn(v, "&"), h);
     char want[48];
     size_t n = 0;
     uint32_t acc = 0;
@@ -331,79 +332,79 @@ static void serve_as(void *arg)
 static atomic_int g_revoked;    /* tok-1 no longer accepted */
 static atomic_int g_refuse_all; /* no token accepted */
 
-static mcp_status verify(void *ctx, mcp_str token, mcp_auth_grant *g)
+static kamak_status verify(void *ctx, kamak_str token, kamak_auth_grant *g)
 {
     (void)ctx;
     const char *scopes = NULL;
     if (atomic_load(&g_refuse_all)) {
         scopes = NULL;
-    } else if (mcp_str_eq(token, MCP_STR("tok-1")) && !atomic_load(&g_revoked)) {
+    } else if (kamak_str_eq(token, KAMAK_STR("tok-1")) && !atomic_load(&g_revoked)) {
         scopes = "mcp:tools";
-    } else if (mcp_str_eq(token, MCP_STR("tok-2"))) {
+    } else if (kamak_str_eq(token, KAMAK_STR("tok-2"))) {
         scopes = "mcp:tools";
-    } else if (mcp_str_eq(token, MCP_STR("tok-3"))) {
+    } else if (kamak_str_eq(token, KAMAK_STR("tok-3"))) {
         scopes = "mcp:tools mcp:admin";
     }
     if (scopes == NULL) {
-        return MCP_ERR_NOT_FOUND;
+        return KAMAK_ERR_NOT_FOUND;
     }
-    if (mcp_auth_grant_set_subject(g, MCP_STR("alice")) != MCP_OK ||
-        mcp_auth_grant_add_audience(g, mcp_str_from_cstr(g_resource)) != MCP_OK ||
-        mcp_auth_grant_add_scopes(g, mcp_str_from_cstr(scopes)) != MCP_OK) {
-        return MCP_ERR_INTERNAL;
+    if (kamak_auth_grant_set_subject(g, KAMAK_STR("alice")) != KAMAK_OK ||
+        kamak_auth_grant_add_audience(g, kamak_str_from_cstr(g_resource)) != KAMAK_OK ||
+        kamak_auth_grant_add_scopes(g, kamak_str_from_cstr(scopes)) != KAMAK_OK) {
+        return KAMAK_ERR_INTERNAL;
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-static mcp_status op_scopes(void *ctx, mcp_str method, mcp_str name, const mcp_str **scopes,
-                            size_t *count)
+static kamak_status op_scopes(void *ctx, kamak_str method, kamak_str name, const kamak_str **scopes,
+                              size_t *count)
 {
     (void)ctx;
-    static const mcp_str admin[] = {MCP_STR_INIT("mcp:admin")};
-    if (mcp_str_eq(method, MCP_STR("tools/call")) && mcp_str_eq(name, MCP_STR("admin"))) {
+    static const kamak_str admin[] = {KAMAK_STR_INIT("mcp:admin")};
+    if (kamak_str_eq(method, KAMAK_STR("tools/call")) && kamak_str_eq(name, KAMAK_STR("admin"))) {
         *scopes = admin;
         *count = 1;
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-static mcp_status h_whoami(mcp_call *call, void *user)
+static kamak_status h_whoami(kamak_call *call, void *user)
 {
     (void)user;
-    return mcp_call_add_text(call, mcp_call_principal(call));
+    return kamak_call_add_text(call, kamak_call_principal(call));
 }
 
-static mcp_status h_admin(mcp_call *call, void *user)
+static kamak_status h_admin(kamak_call *call, void *user)
 {
     (void)user;
-    return mcp_call_add_text(call, mcp_call_has_scope(call, MCP_STR("mcp:admin"))
-                                       ? MCP_STR("admin")
-                                       : MCP_STR("not admin"));
+    return kamak_call_add_text(call, kamak_call_has_scope(call, KAMAK_STR("mcp:admin"))
+                                         ? KAMAK_STR("admin")
+                                         : KAMAK_STR("not admin"));
 }
 
-static mcp_server *make_server(void)
+static kamak_server *make_server(void)
 {
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    o.info.name = MCP_STR("protected");
-    o.info.version = MCP_STR("1");
-    mcp_server *srv = NULL;
-    if (mcp_server_create(&o, &srv) != MCP_OK) {
+    kamak_server_options o = KAMAK_SERVER_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("protected");
+    o.info.version = KAMAK_STR("1");
+    kamak_server *srv = NULL;
+    if (kamak_server_create(&o, &srv) != KAMAK_OK) {
         return NULL;
     }
-    mcp_tool_def t = MCP_TOOL_DEF_INIT;
-    t.name = MCP_STR("whoami");
+    kamak_tool_def t = KAMAK_TOOL_DEF_INIT;
+    t.name = KAMAK_STR("whoami");
     t.fn = h_whoami;
-    mcp_status st = mcp_server_add_tool(srv, &t);
-    t.name = MCP_STR("admin");
+    kamak_status st = kamak_server_add_tool(srv, &t);
+    t.name = KAMAK_STR("admin");
     t.fn = h_admin;
-    if (st == MCP_OK) {
-        st = mcp_server_add_tool(srv, &t);
+    if (st == KAMAK_OK) {
+        st = kamak_server_add_tool(srv, &t);
     }
-    if (st == MCP_OK) {
-        st = mcp_server_start(srv);
+    if (st == KAMAK_OK) {
+        st = kamak_server_start(srv);
     }
-    if (st != MCP_OK) {
-        mcp_server_destroy(srv);
+    if (st != KAMAK_OK) {
+        kamak_server_destroy(srv);
         return NULL;
     }
     return srv;
@@ -411,7 +412,7 @@ static mcp_server *make_server(void)
 
 static void run_server(void *arg)
 {
-    if (mcp_http_server_run(arg) != MCP_OK) {
+    if (kamak_http_server_run(arg) != KAMAK_OK) {
         return;
     }
 }
@@ -420,9 +421,9 @@ static void run_server(void *arg)
 
 static int g_authorizations;
 static char g_last_scope[128];
-static mcp_status g_authorize_result;
-static mcp_oauth_client *g_reenter; /* set: approve() calls back into this client */
-static mcp_status g_reenter_status;
+static kamak_status g_authorize_result;
+static kamak_oauth_client *g_reenter; /* set: approve() calls back into this client */
+static kamak_status g_reenter_status;
 
 /* How approve() spoils its redirect or the PKCE exchange that follows, to test the checks. */
 typedef enum {
@@ -454,8 +455,8 @@ static bool query_param(const char *url, const char *name, char *out, size_t cap
 }
 
 /* The user approves at once: the authorization server's redirect, built here. */
-static mcp_status approve(void *user, const char *url, const char *redirect_uri, char *out,
-                          size_t cap)
+static kamak_status approve(void *user, const char *url, const char *redirect_uri, char *out,
+                            size_t cap)
 {
     (void)user;
     g_authorizations++;
@@ -464,7 +465,7 @@ static mcp_status approve(void *user, const char *url, const char *redirect_uri,
         !query_param(url, "code_challenge_method", method, sizeof method) ||
         strcmp(method, "S256") != 0 || !query_param(url, "code_challenge", out, cap) ||
         !query_param(url, "resource", resource, sizeof resource)) {
-        return MCP_ERR_PROTOCOL;
+        return KAMAK_ERR_PROTOCOL;
     }
     if (g_spoil == SPOIL_CHALLENGE) {
         out[0] = out[0] == 'A' ? 'B' : 'A';
@@ -473,14 +474,14 @@ static mcp_status approve(void *user, const char *url, const char *redirect_uri,
     if (!query_param(url, "scope", g_last_scope, sizeof g_last_scope)) {
         g_last_scope[0] = '\0';
     }
-    if (g_authorize_result != MCP_OK) {
+    if (g_authorize_result != KAMAK_OK) {
         return g_authorize_result;
     }
     if (g_reenter != NULL) {
-        mcp_oauth_credentials r = {(uint32_t)sizeof(mcp_oauth_credentials), "https://as.example",
-                                   "id", NULL, NULL};
-        g_reenter_status = mcp_oauth_client_set_registration(g_reenter, &r);
-        mcp_oauth_client_destroy(g_reenter); /* deferred until the flow returns */
+        kamak_oauth_credentials r = {(uint32_t)sizeof(kamak_oauth_credentials),
+                                     "https://as.example", "id", NULL, NULL};
+        g_reenter_status = kamak_oauth_client_set_registration(g_reenter, &r);
+        kamak_oauth_client_destroy(g_reenter); /* deferred until the flow returns */
         g_reenter = NULL;
     }
     const char *extra = g_spoil == SPOIL_STATE_TWICE ? "&state=other" : "";
@@ -493,11 +494,11 @@ static mcp_status approve(void *user, const char *url, const char *redirect_uri,
             ? snprintf(out, cap, "%s?code=the-code&state=%s", redirect_uri, state)
             : snprintf(out, cap, "%s?code=the-code&state=%s&iss=http%%3A%%2F%%2F127.0.0.1%%3A%u%s",
                        redirect_uri, state, iss_port, extra);
-    return n > 0 && (size_t)n < cap ? MCP_OK : MCP_ERR_BUFFER_TOO_SMALL;
+    return n > 0 && (size_t)n < cap ? KAMAK_OK : KAMAK_ERR_BUFFER_TOO_SMALL;
 }
 
 /* The loopback helper's open_url: a browser in which the user approves at once. */
-static mcp__thread g_browser;
+static kamak__thread g_browser;
 static bool g_browser_running;
 static uint16_t g_redirect_port;
 static char g_redirect_target[256];
@@ -529,21 +530,21 @@ static void follow_redirect(void *arg)
     tclose(s);
 }
 
-static mcp_status open_in_browser(void *user, const char *url)
+static kamak_status open_in_browser(void *user, const char *url)
 {
     (void)user;
     g_authorizations++;
     char state[64], challenge[64];
     if (!query_param(url, "state", state, sizeof state) ||
         !query_param(url, "code_challenge", challenge, sizeof challenge)) {
-        return MCP_ERR_PROTOCOL;
+        return KAMAK_ERR_PROTOCOL;
     }
     save_challenge(challenge);
     (void)snprintf(g_redirect_target, sizeof g_redirect_target,
                    "/callback?code=the-code&state=%s&iss=http%%3A%%2F%%2F127.0.0.1%%3A%u", state,
                    (unsigned)g_as.port);
-    g_browser_running = mcp__thread_create(&g_browser, follow_redirect, NULL) == MCP_OK;
-    return g_browser_running ? MCP_OK : MCP_ERR_IO;
+    g_browser_running = kamak__thread_create(&g_browser, follow_redirect, NULL) == KAMAK_OK;
+    return g_browser_running ? KAMAK_OK : KAMAK_ERR_IO;
 }
 
 static char g_log[512];
@@ -564,7 +565,7 @@ typedef struct saved_state {
     char reg_issuer[64], client_id[32], method[32];
     bool reg_has_secret;
     int deprecations;
-    mcp_deprecation deprecated;
+    kamak_deprecation deprecated;
 } saved_state;
 
 static saved_state g_saved;
@@ -574,7 +575,7 @@ static void copy_opt(char *dst, size_t cap, const char *src)
     (void)snprintf(dst, cap, "%s", src != NULL ? src : "");
 }
 
-static void save_tokens(void *user, const mcp_oauth_tokens *t)
+static void save_tokens(void *user, const kamak_oauth_tokens *t)
 {
     (void)user;
     g_saved.token_saves++;
@@ -590,7 +591,7 @@ static void save_tokens(void *user, const mcp_oauth_tokens *t)
     g_saved.expires_at = t->expires_at;
 }
 
-static void save_registration(void *user, const mcp_oauth_credentials *r)
+static void save_registration(void *user, const kamak_oauth_credentials *r)
 {
     (void)user;
     g_saved.registration_saves++;
@@ -600,7 +601,7 @@ static void save_registration(void *user, const mcp_oauth_credentials *r)
     g_saved.reg_has_secret = r->client_secret != NULL;
 }
 
-static void on_deprecation(void *user, mcp_deprecation feature, mcp_str detail)
+static void on_deprecation(void *user, kamak_deprecation feature, kamak_str detail)
 {
     (void)user;
     (void)detail;
@@ -609,9 +610,9 @@ static void on_deprecation(void *user, mcp_deprecation feature, mcp_str detail)
 }
 
 /* The saved tokens, with the access and refresh token replaced when given. */
-static mcp_oauth_tokens saved_tokens(const char *access, const char *refresh)
+static kamak_oauth_tokens saved_tokens(const char *access, const char *refresh)
 {
-    mcp_oauth_tokens t = {
+    kamak_oauth_tokens t = {
         .struct_size = (uint32_t)sizeof t,
         .server_url = g_saved.server_url,
         .resource = g_saved.resource,
@@ -626,81 +627,83 @@ static mcp_oauth_tokens saved_tokens(const char *access, const char *refresh)
     return t;
 }
 
-static mcp_oauth_credentials saved_registration(void)
+static kamak_oauth_credentials saved_registration(void)
 {
-    mcp_oauth_credentials r = {(uint32_t)sizeof r, g_saved.reg_issuer, g_saved.client_id, NULL,
-                               g_saved.method[0] != '\0' ? g_saved.method : NULL};
+    kamak_oauth_credentials r = {(uint32_t)sizeof r, g_saved.reg_issuer, g_saved.client_id, NULL,
+                                 g_saved.method[0] != '\0' ? g_saved.method : NULL};
     return r;
 }
 
-static mcp_client *connect_with(const char *url, mcp_oauth_client *oc)
+static kamak_client *connect_with(const char *url, kamak_oauth_client *oc)
 {
-    mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    kamak_http_client_options ho = KAMAK_HTTP_CLIENT_OPTIONS_INIT;
     ho.url = url;
     ho.connect_timeout_ms = 2000;
     ho.oauth = oc;
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    if (mcp_http_client_transport_create(&ho, &tr) != MCP_OK) {
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    if (kamak_http_client_transport_create(&ho, &tr) != KAMAK_OK) {
         return NULL;
     }
-    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
-    o.info.name = MCP_STR("oauth-test");
-    o.info.version = MCP_STR("1");
+    kamak_client_options o = KAMAK_CLIENT_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("oauth-test");
+    o.info.version = KAMAK_STR("1");
     o.request_timeout_ms = 10000;
-    mcp_client *c = NULL;
-    return mcp_client_create(&o, &tr, &c) == MCP_OK ? c : NULL;
+    kamak_client *c = NULL;
+    return kamak_client_create(&o, &tr, &c) == KAMAK_OK ? c : NULL;
 }
 
-static mcp_status call(mcp_client *c, const char *tool, const char *want_text, int *http)
+static kamak_status call(kamak_client *c, const char *tool, const char *want_text, int *http)
 {
-    mcp_client_request *rq = NULL;
-    mcp_status st = mcp_client_call_tool(c, mcp_str_from_cstr(tool), MCP_STR(""), NULL, &rq);
-    if (st != MCP_OK) {
+    kamak_client_request *rq = NULL;
+    kamak_status st =
+        kamak_client_call_tool(c, kamak_str_from_cstr(tool), KAMAK_STR(""), NULL, &rq);
+    if (st != KAMAK_OK) {
         return st;
     }
-    st = mcp_client_wait(rq);
+    st = kamak_client_wait(rq);
     if (http != NULL) {
-        *http = mcp_client_request_http_status(rq);
+        *http = kamak_client_request_http_status(rq);
     }
-    if (st == MCP_OK && want_text != NULL) {
-        const mcp_json *content =
-            mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("content"));
-        mcp_str t = {NULL, 0};
-        if (mcp_json_get_string(mcp_json_obj_get(mcp_json_arr_get(content, 0), MCP_STR("text")),
-                                &t) != MCP_OK ||
-            !mcp_str_eq(t, mcp_str_from_cstr(want_text))) {
-            st = MCP_ERR_PROTOCOL;
+    if (st == KAMAK_OK && want_text != NULL) {
+        const kamak_json *content =
+            kamak_json_obj_get(kamak_client_request_result(rq), KAMAK_STR("content"));
+        kamak_str t = {NULL, 0};
+        if (kamak_json_get_string(
+                kamak_json_obj_get(kamak_json_arr_get(content, 0), KAMAK_STR("text")), &t) !=
+                KAMAK_OK ||
+            !kamak_str_eq(t, kamak_str_from_cstr(want_text))) {
+            st = KAMAK_ERR_PROTOCOL;
         }
     }
-    mcp_client_request_free(rq);
+    kamak_client_request_free(rq);
     return st;
 }
 
 UTEST(oauth, options_are_validated)
 {
-    mcp_oauth_client *oc = NULL;
-    mcp_oauth_client_options o = MCP_OAUTH_CLIENT_OPTIONS_INIT;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(NULL, &oc));
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc)); /* no redirect */
-    o.struct_size = (uint32_t)(sizeof o + 8); /* from a newer libmcp: refused as such */
+    kamak_oauth_client *oc = NULL;
+    kamak_oauth_client_options o = KAMAK_OAUTH_CLIENT_OPTIONS_INIT;
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(NULL, &oc));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(&o, &oc)); /* no redirect */
+    o.struct_size = (uint32_t)(sizeof o + 8); /* from a newer libkamak: refused as such */
     o.redirect_uri = NULL;
-    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_client_create(&o, &oc));
+    EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_oauth_client_create(&o, &oc));
     EXPECT_TRUE(oc == NULL);
     o.struct_size = (uint32_t)sizeof o;
     o.redirect_uri = "http://127.0.0.1:8765/callback";
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc)); /* no authorize */
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(&o, &oc)); /* no authorize */
     o.authorize = approve;
     o.client_metadata_url = "http://client.example/metadata.json"; /* not https */
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(&o, &oc));
     o.client_metadata_url = NULL;
     o.redirect_uri = "http://127.0.0.1/callback#frag";
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(&o, &oc));
     o.redirect_uri = "http://app.example/callback"; /* plain http off loopback */
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(&o, &oc));
     o.redirect_uri = "HTTP://app.example/callback";
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(&o, &oc));
     o.redirect_uri = "/callback"; /* no scheme */
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(&o, &oc));
     {
         /* https, loopback http and private-use schemes are accepted. */
         static const char *const ok[] = {"https://app.example/callback",
@@ -708,70 +711,70 @@ UTEST(oauth, options_are_validated)
                                          "http://[::1]:8765/callback", "com.example.app:/callback"};
         for (size_t i = 0; i < sizeof ok / sizeof ok[0]; i++) {
             o.redirect_uri = ok[i];
-            mcp_oauth_client *tmp = NULL;
-            EXPECT_EQ(MCP_OK, mcp_oauth_client_create(&o, &tmp));
-            mcp_oauth_client_destroy(tmp);
+            kamak_oauth_client *tmp = NULL;
+            EXPECT_EQ(KAMAK_OK, kamak_oauth_client_create(&o, &tmp));
+            kamak_oauth_client_destroy(tmp);
         }
     }
     o.redirect_uri = "http://127.0.0.1:8765/callback";
-    mcp_oauth_credentials bad = {(uint32_t)sizeof(mcp_oauth_credentials), "https://as.example",
-                                 NULL, NULL, NULL};
-    const mcp_oauth_credentials *bad_list[] = {&bad};
+    kamak_oauth_credentials bad = {(uint32_t)sizeof(kamak_oauth_credentials), "https://as.example",
+                                   NULL, NULL, NULL};
+    const kamak_oauth_credentials *bad_list[] = {&bad};
     o.credentials = bad_list;
     o.credential_count = 1;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
-    mcp_oauth_credentials no_secret = {(uint32_t)sizeof(mcp_oauth_credentials),
-                                       "https://as.example", "id", NULL, "client_secret_post"};
-    const mcp_oauth_credentials *no_secret_list[] = {&no_secret};
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(&o, &oc));
+    kamak_oauth_credentials no_secret = {(uint32_t)sizeof(kamak_oauth_credentials),
+                                         "https://as.example", "id", NULL, "client_secret_post"};
+    const kamak_oauth_credentials *no_secret_list[] = {&no_secret};
     o.credentials = no_secret_list;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
-    mcp_oauth_credentials unknown = {(uint32_t)sizeof(mcp_oauth_credentials), "https://as.example",
-                                     "id", "secret", "private_key_jwt"};
-    const mcp_oauth_credentials *unknown_list[] = {&unknown};
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(&o, &oc));
+    kamak_oauth_credentials unknown = {(uint32_t)sizeof(kamak_oauth_credentials),
+                                       "https://as.example", "id", "secret", "private_key_jwt"};
+    const kamak_oauth_credentials *unknown_list[] = {&unknown};
     o.credentials = unknown_list;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_create(&o, &oc));
-    mcp_oauth_credentials good = {(uint32_t)sizeof(mcp_oauth_credentials), "https://as.example",
-                                  "id", "secret", NULL};
-    const mcp_oauth_credentials *good_list[] = {&good};
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_create(&o, &oc));
+    kamak_oauth_credentials good = {(uint32_t)sizeof(kamak_oauth_credentials), "https://as.example",
+                                    "id", "secret", NULL};
+    const kamak_oauth_credentials *good_list[] = {&good};
     o.credentials = good_list;
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&o, &oc));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&o, &oc));
 
     /* Restored state is checked the same way. */
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(oc, &bad));
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(oc, &no_secret));
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(NULL, &good));
-    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &good));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_registration(oc, &bad));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_registration(oc, &no_secret));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_registration(NULL, &good));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_client_set_registration(oc, &good));
     /* Both structs are extensible: too small is invalid, larger than this build unsupported. */
     {
         struct {
-            mcp_oauth_credentials k;
+            kamak_oauth_credentials k;
             char newer[8];
         } big = {good, {0}};
         big.k.struct_size = (uint32_t)sizeof big;
-        EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_client_set_registration(oc, &big.k));
-        mcp_oauth_credentials zero = good;
+        EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_oauth_client_set_registration(oc, &big.k));
+        kamak_oauth_credentials zero = good;
         zero.struct_size = 0;
-        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(oc, &zero));
-        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_registration(oc, NULL));
+        EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_registration(oc, &zero));
+        EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_registration(oc, NULL));
         /* An older caller's struct ends before token_endpoint_auth_method: read as NULL. */
-        mcp_oauth_credentials older = good;
-        older.struct_size = (uint32_t)offsetof(mcp_oauth_credentials, token_endpoint_auth_method);
+        kamak_oauth_credentials older = good;
+        older.struct_size = (uint32_t)offsetof(kamak_oauth_credentials, token_endpoint_auth_method);
         older.token_endpoint_auth_method = "private_key_jwt"; /* past its end: not read */
-        EXPECT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &older));
-        mcp_oauth_tokens tz = MCP_OAUTH_TOKENS_INIT;
+        EXPECT_EQ(KAMAK_OK, kamak_oauth_client_set_registration(oc, &older));
+        kamak_oauth_tokens tz = KAMAK_OAUTH_TOKENS_INIT;
         tz.server_url = "https://mcp.example/api/mcp";
         tz.struct_size = 0;
-        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &tz));
-        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, NULL));
+        EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, &tz));
+        EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, NULL));
         struct {
-            mcp_oauth_tokens t;
+            kamak_oauth_tokens t;
             char newer[8];
-        } bigt = {MCP_OAUTH_TOKENS_INIT, {0}};
+        } bigt = {KAMAK_OAUTH_TOKENS_INIT, {0}};
         bigt.t.server_url = "https://mcp.example/api/mcp";
         bigt.t.struct_size = (uint32_t)sizeof bigt;
-        EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_client_set_tokens(oc, &bigt.t));
+        EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_oauth_client_set_tokens(oc, &bigt.t));
     }
-    mcp_oauth_tokens t = {
+    kamak_oauth_tokens t = {
         .struct_size = (uint32_t)sizeof t,
         .server_url = "https://mcp.example/api/mcp",
         .resource = "https://mcp.example/api",
@@ -780,76 +783,76 @@ UTEST(oauth, options_are_validated)
         .access_token = "at",
         .refresh_token = "rt",
     };
-    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_client_set_tokens(oc, &t));
     t.resource = "https://mcp.example/other"; /* not a prefix of the server's path */
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, &t));
     t.resource = "https://mcp.example.evil/api"; /* another origin */
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, &t));
     t.resource = NULL;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, &t));
     t.resource = "https://mcp.example/api";
     t.issuer = "http://as.example"; /* http off loopback */
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, &t));
     t.issuer = "http://127.0.0.1:9000"; /* loopback http, but the server is not on loopback */
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, &t));
     t.server_url = "http://mcp.example/api/mcp"; /* tokens never go over cleartext */
     t.resource = "http://mcp.example/api";
     t.issuer = "https://as.example";
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, &t));
     t.server_url = "http://127.0.0.1:9001/api/mcp"; /* loopback: both may be http */
     t.resource = "http://127.0.0.1:9001/api";
     t.issuer = "http://127.0.0.1:9000";
-    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_client_set_tokens(oc, &t));
     t.server_url = "https://mcp.example/api/mcp";
     t.resource = "https://mcp.example/api";
     t.issuer = "https://as.example";
     t.access_token = "a b";
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, &t));
     t.access_token = NULL; /* a refresh token alone is kept */
-    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_client_set_tokens(oc, &t));
     t.scope = "bad\"scope";
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, &t));
     t.server_url = NULL;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_set_tokens(oc, &t));
-    mcp_oauth_tokens none = MCP_OAUTH_TOKENS_INIT;
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_set_tokens(oc, &t));
+    kamak_oauth_tokens none = KAMAK_OAUTH_TOKENS_INIT;
     none.server_url = "https://mcp.example/api/mcp";
-    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &none)); /* forgets */
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_client_set_tokens(oc, &none)); /* forgets */
     none.server_url = "https://unknown.example/mcp";
-    EXPECT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &none));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_client_set_tokens(oc, &none));
     /* Nothing listens on port 1: no metadata, no token. */
-    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_oauth_client_authorize(oc, "http://127.0.0.1:1/mcp"));
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_client_authorize(oc, NULL));
+    EXPECT_EQ(KAMAK_ERR_UNAUTHORIZED, kamak_oauth_client_authorize(oc, "http://127.0.0.1:1/mcp"));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_client_authorize(oc, NULL));
     /* A cleartext server off loopback: refused before any request. */
-    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_oauth_client_authorize(oc, "http://mcp.example/mcp"));
+    EXPECT_EQ(KAMAK_ERR_UNAUTHORIZED, kamak_oauth_client_authorize(oc, "http://mcp.example/mcp"));
 
     /* A transport with OAuth: https, or http on loopback only. */
-    mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    kamak_http_client_options ho = KAMAK_HTTP_CLIENT_OPTIONS_INIT;
     ho.oauth = oc;
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
     ho.url = "http://mcp.example/mcp";
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_http_client_transport_create(&ho, &tr));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_http_client_transport_create(&ho, &tr));
     ho.url = "http://localhost:9/mcp";
-    ASSERT_EQ(MCP_OK, mcp_http_client_transport_create(&ho, &tr));
+    ASSERT_EQ(KAMAK_OK, kamak_http_client_transport_create(&ho, &tr));
     tr.destroy(tr.ctx);
     ho.oauth = NULL; /* without OAuth, cleartext is the application's choice */
     ho.url = "http://mcp.example/mcp";
-    ASSERT_EQ(MCP_OK, mcp_http_client_transport_create(&ho, &tr));
+    ASSERT_EQ(KAMAK_OK, kamak_http_client_transport_create(&ho, &tr));
     tr.destroy(tr.ctx);
-    mcp_oauth_client_destroy(oc);
-    mcp_oauth_client_destroy(NULL);
+    kamak_oauth_client_destroy(oc);
+    kamak_oauth_client_destroy(NULL);
 }
 
 UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
 {
     /* The MCP server's port is part of its resource identifier: find a free one first. */
-    mcp_server *srv = make_server();
+    kamak_server *srv = make_server();
     ASSERT_TRUE(srv != NULL);
-    mcp_http_server_options so = MCP_HTTP_SERVER_OPTIONS_INIT;
+    kamak_http_server_options so = KAMAK_HTTP_SERVER_OPTIONS_INIT;
     so.workers = 2;
-    mcp_http_server *hs = NULL;
-    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &so, &hs));
-    uint16_t port = mcp_http_server_port(hs);
-    mcp_http_server_destroy(hs);
+    kamak_http_server *hs = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_http_server_create(srv, &so, &hs));
+    uint16_t port = kamak_http_server_port(hs);
+    kamak_http_server_destroy(hs);
 
     memset(&g_as, 0, sizeof g_as);
     g_as.listener = listen_loopback(&g_as.port);
@@ -857,10 +860,10 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     char issuer[64];
     (void)snprintf(issuer, sizeof issuer, "http://127.0.0.1:%u", (unsigned)g_as.port);
     (void)snprintf(g_resource, sizeof g_resource, "http://127.0.0.1:%u/mcp", (unsigned)port);
-    mcp_str servers[] = {mcp_str_from_cstr(issuer)};
-    static const mcp_str supported[] = {MCP_STR_INIT("mcp:tools")};
-    mcp_auth_resource_options a = MCP_AUTH_RESOURCE_OPTIONS_INIT;
-    a.resource = mcp_str_from_cstr(g_resource);
+    kamak_str servers[] = {kamak_str_from_cstr(issuer)};
+    static const kamak_str supported[] = {KAMAK_STR_INIT("mcp:tools")};
+    kamak_auth_resource_options a = KAMAK_AUTH_RESOURCE_OPTIONS_INIT;
+    a.resource = kamak_str_from_cstr(g_resource);
     a.authorization_servers = servers;
     a.authorization_server_count = 1;
     a.scopes_supported = supported;
@@ -868,27 +871,27 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     a.verify = verify;
     a.operation_scopes = op_scopes;
     so.port = port;
-    mcp_http_options ho = MCP_HTTP_OPTIONS_INIT;
+    kamak_http_options ho = KAMAK_HTTP_OPTIONS_INIT;
     ho.auth = &a;
     so.http = &ho;
-    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &so, &hs));
-    mcp__thread th, as_th;
-    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
-    ASSERT_EQ(MCP_OK, mcp__thread_create(&as_th, serve_as, NULL));
+    ASSERT_EQ(KAMAK_OK, kamak_http_server_create(srv, &so, &hs));
+    kamak__thread th, as_th;
+    ASSERT_EQ(KAMAK_OK, kamak__thread_create(&th, run_server, hs));
+    ASSERT_EQ(KAMAK_OK, kamak__thread_create(&as_th, serve_as, NULL));
 
     /* Without authorization: refused, and no fallback to the legacy handshake. */
-    mcp_client *plain = connect_with(g_resource, NULL);
+    kamak_client *plain = connect_with(g_resource, NULL);
     ASSERT_TRUE(plain != NULL);
-    mcp_client_request *rq = NULL;
-    ASSERT_EQ(MCP_OK, mcp_client_discover(plain, NULL, &rq));
-    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_client_wait(rq));
-    EXPECT_EQ(401, mcp_client_request_http_status(rq));
-    mcp_client_request_free(rq);
+    kamak_client_request *rq = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_client_discover(plain, NULL, &rq));
+    EXPECT_EQ(KAMAK_ERR_UNAUTHORIZED, kamak_client_wait(rq));
+    EXPECT_EQ(401, kamak_client_request_http_status(rq));
+    kamak_client_request_free(rq);
     int http = 0;
-    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, call(plain, "whoami", NULL, &http)); /* never sent */
-    mcp_client_destroy(plain);
+    EXPECT_EQ(KAMAK_ERR_UNAUTHORIZED, call(plain, "whoami", NULL, &http)); /* never sent */
+    kamak_client_destroy(plain);
 
-    mcp_oauth_client_options oo = MCP_OAUTH_CLIENT_OPTIONS_INIT;
+    kamak_oauth_client_options oo = KAMAK_OAUTH_CLIENT_OPTIONS_INIT;
     oo.redirect_uri = "http://127.0.0.1:8765/callback";
     oo.authorize = approve;
     oo.log = on_log;
@@ -896,15 +899,15 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     oo.save_registration = save_registration;
     oo.on_deprecation = on_deprecation;
     memset(&g_saved, 0, sizeof g_saved);
-    mcp_oauth_client *oc = NULL;
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
-    mcp_client *c = connect_with(g_resource, oc);
+    kamak_oauth_client *oc = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
+    kamak_client *c = connect_with(g_resource, oc);
     ASSERT_TRUE(c != NULL);
 
     /* 401: discovery, registration, the code flow; the request is sent again. */
     g_authorizations = 0;
-    g_authorize_result = MCP_OK;
-    EXPECT_EQ(MCP_OK, call(c, "whoami", "alice", NULL));
+    g_authorize_result = KAMAK_OK;
+    EXPECT_EQ(KAMAK_OK, call(c, "whoami", "alice", NULL));
     EXPECT_EQ(1, g_authorizations);
     EXPECT_STREQ("mcp%3Atools", g_last_scope); /* scopes_supported: no scope in the challenge */
     EXPECT_EQ(1, atomic_load(&g_as.registrations));
@@ -918,7 +921,7 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     EXPECT_FALSE(g_saved.reg_has_secret);
     /* Dynamic Client Registration is reported as deprecated. */
     EXPECT_EQ(1, g_saved.deprecations);
-    EXPECT_EQ(MCP_DEPRECATION_DYNAMIC_CLIENT_REGISTRATION, g_saved.deprecated);
+    EXPECT_EQ(KAMAK_DEPRECATION_DYNAMIC_CLIENT_REGISTRATION, g_saved.deprecated);
     EXPECT_EQ(1, g_saved.token_saves);
     EXPECT_STREQ(g_resource, g_saved.server_url);
     EXPECT_STREQ(g_resource, g_saved.resource);
@@ -930,7 +933,7 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
 
     /* The token is revoked: the refresh token gets another, without the user. */
     atomic_store(&g_revoked, 1);
-    EXPECT_EQ(MCP_OK, call(c, "whoami", "alice", NULL));
+    EXPECT_EQ(KAMAK_OK, call(c, "whoami", "alice", NULL));
     EXPECT_EQ(1, g_authorizations);
     EXPECT_EQ(1, atomic_load(&g_as.refresh_grants));
     EXPECT_STREQ("tok-2", g_saved.access);
@@ -938,7 +941,7 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     EXPECT_EQ(0, g_saved.expires_at);
 
     /* 403 insufficient_scope: authorized again for the union of scopes. */
-    EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(KAMAK_OK, call(c, "admin", "admin", NULL));
     EXPECT_EQ(2, g_authorizations);
     EXPECT_STREQ("mcp%3Atools%20mcp%3Aadmin", g_last_scope);
     EXPECT_EQ(1, atomic_load(&g_as.registrations)); /* the registration is kept per issuer */
@@ -946,142 +949,142 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
     EXPECT_STREQ("", g_saved.refresh); /* a new grant without one drops the old grant's */
     EXPECT_STREQ("mcp:tools mcp:admin", g_saved.scope);
     EXPECT_EQ(0, g_saved.forgets);
-    mcp_client_destroy(c);
+    kamak_client_destroy(c);
 
     /* Another client, same OAuth client: the token is reused. */
     c = connect_with(g_resource, oc);
     ASSERT_TRUE(c != NULL);
-    EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(KAMAK_OK, call(c, "admin", "admin", NULL));
     EXPECT_EQ(2, g_authorizations);
-    mcp_client_destroy(c);
-    mcp_oauth_client_destroy(oc);
+    kamak_client_destroy(c);
+    kamak_oauth_client_destroy(oc);
 
     /* A new OAuth client, as in the next run: the saved state is restored and used as is. */
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
-    mcp_oauth_credentials reg = saved_registration();
-    mcp_oauth_tokens restored = saved_tokens(NULL, NULL);
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &reg));
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &restored));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
+    kamak_oauth_credentials reg = saved_registration();
+    kamak_oauth_tokens restored = saved_tokens(NULL, NULL);
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_set_registration(oc, &reg));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_set_tokens(oc, &restored));
     c = connect_with(g_resource, oc);
     ASSERT_TRUE(c != NULL);
-    EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(KAMAK_OK, call(c, "admin", "admin", NULL));
     EXPECT_EQ(2, g_authorizations);
-    mcp_client_destroy(c);
-    mcp_oauth_client_destroy(oc);
+    kamak_client_destroy(c);
+    kamak_oauth_client_destroy(oc);
 
     /*
      * A restored access token that was revoked: the restored refresh token,
      * after fetching only the issuer's metadata, and with the restored
      * registration (no new registration, no user).
      */
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
     restored = saved_tokens("tok-1", "ref-1");
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &reg));
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &restored));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_set_registration(oc, &reg));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_set_tokens(oc, &restored));
     c = connect_with(g_resource, oc);
     ASSERT_TRUE(c != NULL);
-    EXPECT_EQ(MCP_OK, call(c, "whoami", "alice", NULL));
+    EXPECT_EQ(KAMAK_OK, call(c, "whoami", "alice", NULL));
     EXPECT_EQ(2, g_authorizations);
     EXPECT_EQ(2, atomic_load(&g_as.refresh_grants));
     EXPECT_EQ(1, atomic_load(&g_as.registrations));
     EXPECT_STREQ("tok-2", g_saved.access);
-    mcp_client_destroy(c);
-    mcp_oauth_client_destroy(oc);
+    kamak_client_destroy(c);
+    kamak_oauth_client_destroy(oc);
 
     /* Both restored tokens refused: the store is told to forget them, then the user is asked. */
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
     restored = saved_tokens("tok-x", "ref-x");
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &reg));
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &restored));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_set_registration(oc, &reg));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_set_tokens(oc, &restored));
     c = connect_with(g_resource, oc);
     ASSERT_TRUE(c != NULL);
-    EXPECT_EQ(MCP_OK, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(KAMAK_OK, call(c, "admin", "admin", NULL));
     EXPECT_EQ(1, g_saved.forgets);
     EXPECT_EQ(3, g_authorizations);
     EXPECT_EQ(1, atomic_load(&g_as.registrations));
     EXPECT_STREQ("tok-3", g_saved.access);
     EXPECT_STREQ("mcp:tools mcp:admin", g_saved.scope); /* the restored scope was asked again */
-    mcp_client_destroy(c);
-    mcp_oauth_client_destroy(oc);
+    kamak_client_destroy(c);
+    kamak_oauth_client_destroy(oc);
 
     /*
      * The token endpoint fails (503): the refresh token is kept, not forgotten,
      * and the user is not asked, since the endpoint may come back.
      */
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
     restored = saved_tokens("tok-x", "ref-busy");
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_registration(oc, &reg));
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_set_tokens(oc, &restored));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_set_registration(oc, &reg));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_set_tokens(oc, &restored));
     c = connect_with(g_resource, oc);
     ASSERT_TRUE(c != NULL);
-    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, call(c, "admin", "admin", NULL));
+    EXPECT_EQ(KAMAK_ERR_UNAUTHORIZED, call(c, "admin", "admin", NULL));
     EXPECT_EQ(1, g_saved.forgets);
     EXPECT_EQ(3, g_authorizations);
-    mcp_client_destroy(c);
-    mcp_oauth_client_destroy(oc);
+    kamak_client_destroy(c);
+    kamak_oauth_client_destroy(oc);
 
     /* The loopback helper as the redirect URI and the authorize callback. */
-    mcp_oauth_loopback_options lo = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+    kamak_oauth_loopback_options lo = KAMAK_OAUTH_LOOPBACK_OPTIONS_INIT;
     lo.open_url = open_in_browser;
     lo.timeout_ms = 10000;
-    mcp_oauth_loopback *lb = NULL;
-    ASSERT_EQ(MCP_OK, mcp_oauth_loopback_create(&lo, &lb));
-    g_redirect_port = (uint16_t)strtoul(mcp_oauth_loopback_redirect_uri(lb) + 17, NULL, 10);
-    mcp_oauth_client_options lbo = oo;
-    lbo.redirect_uri = mcp_oauth_loopback_redirect_uri(lb);
-    lbo.authorize = mcp_oauth_loopback_authorize;
+    kamak_oauth_loopback *lb = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_loopback_create(&lo, &lb));
+    g_redirect_port = (uint16_t)strtoul(kamak_oauth_loopback_redirect_uri(lb) + 17, NULL, 10);
+    kamak_oauth_client_options lbo = oo;
+    lbo.redirect_uri = kamak_oauth_loopback_redirect_uri(lb);
+    lbo.authorize = kamak_oauth_loopback_authorize;
     lbo.user = lb;
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&lbo, &oc));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&lbo, &oc));
     c = connect_with(g_resource, oc);
     ASSERT_TRUE(c != NULL);
-    EXPECT_EQ(MCP_OK, call(c, "whoami", "alice", NULL));
+    EXPECT_EQ(KAMAK_OK, call(c, "whoami", "alice", NULL));
     if (g_browser_running) {
-        mcp__thread_join(&g_browser);
+        kamak__thread_join(&g_browser);
         g_browser_running = false;
     }
     EXPECT_EQ(4, g_authorizations);
     EXPECT_EQ(200, g_browser_status);
     EXPECT_EQ(2, atomic_load(&g_as.registrations)); /* a new client, with the new redirect URI */
-    mcp_client_destroy(c);
-    mcp_oauth_client_destroy(oc);
-    mcp_oauth_loopback_destroy(lb);
+    kamak_client_destroy(c);
+    kamak_oauth_client_destroy(oc);
+    kamak_oauth_loopback_destroy(lb);
 
     /* A server that refuses every token: the user is asked once for the request, not three times.
      */
     atomic_store(&g_refuse_all, 1);
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
     c = connect_with(g_resource, oc);
     ASSERT_TRUE(c != NULL);
     g_log[0] = '\0';
-    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, call(c, "whoami", NULL, &http));
+    EXPECT_EQ(KAMAK_ERR_UNAUTHORIZED, call(c, "whoami", NULL, &http));
     EXPECT_EQ(5, g_authorizations);
     EXPECT_TRUE(strstr(g_log, "not asking again") != NULL);
-    mcp_client_destroy(c);
-    mcp_oauth_client_destroy(oc);
+    kamak_client_destroy(c);
+    kamak_oauth_client_destroy(oc);
     atomic_store(&g_refuse_all, 0);
 
     /*
      * The authorize callback calls back into the client: changing its state is
      * refused, and destroying it takes effect when the flow returns.
      */
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
     g_reenter = oc;
-    g_reenter_status = MCP_OK;
-    EXPECT_EQ(MCP_OK, mcp_oauth_client_authorize(oc, g_resource)); /* frees oc */
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, g_reenter_status);
+    g_reenter_status = KAMAK_OK;
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_client_authorize(oc, g_resource)); /* frees oc */
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, g_reenter_status);
     EXPECT_EQ(6, g_authorizations);
 
     /* The user declines: the request fails, and the reason is logged. */
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
     c = connect_with(g_resource, oc);
     ASSERT_TRUE(c != NULL);
-    g_authorize_result = MCP_ERR_CANCELLED;
+    g_authorize_result = KAMAK_ERR_CANCELLED;
     g_log[0] = '\0';
-    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, call(c, "whoami", NULL, &http));
+    EXPECT_EQ(KAMAK_ERR_UNAUTHORIZED, call(c, "whoami", NULL, &http));
     EXPECT_TRUE(strstr(g_log, "abandoned") != NULL);
-    mcp_client_destroy(c);
-    mcp_oauth_client_destroy(oc);
-    g_authorize_result = MCP_OK;
+    kamak_client_destroy(c);
+    kamak_oauth_client_destroy(oc);
+    g_authorize_result = KAMAK_OK;
 
     /*
      * A redirect that does not answer this flow's request is refused before
@@ -1098,27 +1101,27 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
         {SPOIL_NO_ISS, "has no iss"}, /* although the metadata promised one */
     };
     for (size_t i = 0; i < sizeof spoiled / sizeof spoiled[0]; i++) {
-        ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+        ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
         int grants = atomic_load(&g_as.code_grants);
         g_spoil = spoiled[i].mode;
         g_log[0] = '\0';
-        EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_oauth_client_authorize(oc, g_resource));
+        EXPECT_EQ(KAMAK_ERR_UNAUTHORIZED, kamak_oauth_client_authorize(oc, g_resource));
         EXPECT_TRUE(strstr(g_log, spoiled[i].log) != NULL);
         EXPECT_EQ(grants, atomic_load(&g_as.code_grants));
-        mcp_oauth_client_destroy(oc);
+        kamak_oauth_client_destroy(oc);
     }
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
     int grants = atomic_load(&g_as.code_grants);
     int bad = atomic_load(&g_as.bad_requests);
     g_spoil = SPOIL_CHALLENGE;
-    EXPECT_NE(MCP_OK, mcp_oauth_client_authorize(oc, g_resource));
+    EXPECT_NE(KAMAK_OK, kamak_oauth_client_authorize(oc, g_resource));
     EXPECT_EQ(grants, atomic_load(&g_as.code_grants));
     EXPECT_EQ(bad + 1, atomic_load(&g_as.bad_requests));
     /* The same client, unspoiled: the exchange succeeds, so the check is the verifier's. */
     g_spoil = SPOIL_NONE;
-    EXPECT_EQ(MCP_OK, mcp_oauth_client_authorize(oc, g_resource));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_client_authorize(oc, g_resource));
     EXPECT_EQ(grants + 1, atomic_load(&g_as.code_grants));
-    mcp_oauth_client_destroy(oc);
+    kamak_oauth_client_destroy(oc);
 
     /*
      * An authorization server without RFC 9207: a redirect without iss is
@@ -1127,34 +1130,34 @@ UTEST(oauth, authorizes_refreshes_and_steps_up_over_loopback)
      */
     atomic_store(&g_as_no_rfc9207, 1);
     g_spoil = SPOIL_NO_ISS;
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
-    EXPECT_EQ(MCP_OK, mcp_oauth_client_authorize(oc, g_resource));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_client_authorize(oc, g_resource));
     EXPECT_EQ(grants + 2, atomic_load(&g_as.code_grants));
-    mcp_oauth_client_destroy(oc);
+    kamak_oauth_client_destroy(oc);
     oo.require_iss = true;
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
     int asked = g_authorizations;
     g_log[0] = '\0';
-    EXPECT_EQ(MCP_ERR_UNAUTHORIZED, mcp_oauth_client_authorize(oc, g_resource));
+    EXPECT_EQ(KAMAK_ERR_UNAUTHORIZED, kamak_oauth_client_authorize(oc, g_resource));
     EXPECT_EQ(asked, g_authorizations);
     EXPECT_TRUE(strstr(g_log, "RFC 9207") != NULL);
-    mcp_oauth_client_destroy(oc);
+    kamak_oauth_client_destroy(oc);
     /* With the server advertising it, the same client goes ahead. */
     atomic_store(&g_as_no_rfc9207, 0);
     g_spoil = SPOIL_NONE;
-    ASSERT_EQ(MCP_OK, mcp_oauth_client_create(&oo, &oc));
-    EXPECT_EQ(MCP_OK, mcp_oauth_client_authorize(oc, g_resource));
-    mcp_oauth_client_destroy(oc);
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_client_create(&oo, &oc));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_client_authorize(oc, g_resource));
+    kamak_oauth_client_destroy(oc);
     oo.require_iss = false;
 
     atomic_store(&g_as.stop, 1);
     wake(g_as.port);
-    mcp__thread_join(&as_th);
+    kamak__thread_join(&as_th);
     tclose(g_as.listener);
-    mcp_http_server_stop(hs);
-    mcp__thread_join(&th);
-    mcp_http_server_destroy(hs);
-    mcp_server_destroy(srv);
+    kamak_http_server_stop(hs);
+    kamak__thread_join(&th);
+    kamak_http_server_destroy(hs);
+    kamak_server_destroy(srv);
 }
 
-#endif /* MCP_HAS_HTTP_CLIENT */
+#endif /* KAMAK_HAS_HTTP_CLIENT */

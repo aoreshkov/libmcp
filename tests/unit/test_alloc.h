@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Test allocator: counts live blocks and can fail the N-th allocation. */
-#ifndef MCP_TEST_ALLOC_H
-#define MCP_TEST_ALLOC_H
+#ifndef KAMAK_TEST_ALLOC_H
+#define KAMAK_TEST_ALLOC_H
 
 #include <stdlib.h>
 
-#include "mcp/core.h"
+#include "kamak/core.h"
 
 typedef struct test_alloc {
-    mcp_allocator base;
+    kamak_allocator base;
     long live;     /* allocations minus frees */
     long calls;    /* allocation attempts (alloc + realloc) */
     long fail_at;  /* fail exactly this attempt (0-based); -1 = never */
@@ -68,4 +68,4 @@ static inline void test_alloc_init(test_alloc *t, long fail_at)
     t->failures = 0;
 }
 
-#endif /* MCP_TEST_ALLOC_H */
+#endif /* KAMAK_TEST_ALLOC_H */

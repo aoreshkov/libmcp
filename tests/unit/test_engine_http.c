@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "mcp/server.h"
+#include "kamak/server.h"
 #include "utest.h"
 
 enum { MAX_MSGS = 32 };
@@ -19,21 +19,21 @@ typedef struct cap {
     size_t done;
 } cap;
 
-static mcp_status cap_send(void *ctx, mcp_str message, unsigned flags)
+static kamak_status cap_send(void *ctx, kamak_str message, unsigned flags)
 {
     cap *c = ctx;
     if (c->count == MAX_MSGS) {
-        return MCP_ERR_LIMIT_EXCEEDED;
+        return KAMAK_ERR_LIMIT_EXCEEDED;
     }
     char *copy = malloc(message.len + 1);
     if (copy == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     memcpy(copy, message.ptr, message.len);
     copy[message.len] = '\0';
     c->flags[c->count] = flags;
     c->msgs[c->count++] = copy;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 static void cap_done(void *ctx)
@@ -63,56 +63,56 @@ static bool has(const char *hay, const char *needle)
     "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\","                       \
     "\"io.modelcontextprotocol/clientCapabilities\":{}}"
 
-static mcp_status h_text(mcp_call *call, void *user)
+static kamak_status h_text(kamak_call *call, void *user)
 {
     (void)user;
-    return mcp_call_add_text(call, MCP_STR("ok"));
+    return kamak_call_add_text(call, KAMAK_STR("ok"));
 }
 
-static mcp_server *server(unsigned list_changed, bool resource_updates)
+static kamak_server *server(unsigned list_changed, bool resource_updates)
 {
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    o.info.name = MCP_STR("t");
-    o.info.version = MCP_STR("1");
+    kamak_server_options o = KAMAK_SERVER_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("t");
+    o.info.version = KAMAK_STR("1");
     o.list_changed = list_changed;
     o.resource_updates = resource_updates;
-    mcp_server *srv = NULL;
-    if (mcp_server_create(&o, &srv) != MCP_OK) {
+    kamak_server *srv = NULL;
+    if (kamak_server_create(&o, &srv) != KAMAK_OK) {
         return NULL;
     }
-    mcp_tool_def t = MCP_TOOL_DEF_INIT;
-    t.name = MCP_STR("echo");
+    kamak_tool_def t = KAMAK_TOOL_DEF_INIT;
+    t.name = KAMAK_STR("echo");
     t.fn = h_text;
-    t.input_schema = MCP_STR("{\"type\":\"object\",\"properties\":{"
-                             "\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"},"
-                             "\"count\":{\"type\":\"integer\",\"x-mcp-header\":\"Count\"},"
-                             "\"flag\":{\"type\":\"boolean\",\"x-mcp-header\":\"Flag\"},"
-                             "\"nested\":{\"type\":\"object\",\"properties\":{"
-                             "\"deep\":{\"type\":\"string\",\"x-mcp-header\":\"Deep\"}}},"
-                             "\"list\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}");
-    mcp_resource_def r = MCP_RESOURCE_DEF_INIT;
-    r.uri = MCP_STR("test://a");
-    r.name = MCP_STR("a");
+    t.input_schema = KAMAK_STR("{\"type\":\"object\",\"properties\":{"
+                               "\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"},"
+                               "\"count\":{\"type\":\"integer\",\"x-mcp-header\":\"Count\"},"
+                               "\"flag\":{\"type\":\"boolean\",\"x-mcp-header\":\"Flag\"},"
+                               "\"nested\":{\"type\":\"object\",\"properties\":{"
+                               "\"deep\":{\"type\":\"string\",\"x-mcp-header\":\"Deep\"}}},"
+                               "\"list\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}");
+    kamak_resource_def r = KAMAK_RESOURCE_DEF_INIT;
+    r.uri = KAMAK_STR("test://a");
+    r.name = KAMAK_STR("a");
     r.fn = h_text;
-    if (mcp_server_add_tool(srv, &t) != MCP_OK || mcp_server_add_resource(srv, &r) != MCP_OK ||
-        mcp_server_start(srv) != MCP_OK) {
-        mcp_server_destroy(srv);
+    if (kamak_server_add_tool(srv, &t) != KAMAK_OK ||
+        kamak_server_add_resource(srv, &r) != KAMAK_OK || kamak_server_start(srv) != KAMAK_OK) {
+        kamak_server_destroy(srv);
         return NULL;
     }
     return srv;
 }
 
-static mcp_status send_msg(mcp_server *srv, mcp_conn *conn, cap *c, const char *json,
-                           const mcp_header *headers, size_t n)
+static kamak_status send_msg(kamak_server *srv, kamak_conn *conn, cap *c, const char *json,
+                             const kamak_header *headers, size_t n)
 {
-    mcp_inbound in = MCP_INBOUND_INIT;
-    in.message = mcp_str_from_cstr(json);
+    kamak_inbound in = KAMAK_INBOUND_INIT;
+    in.message = kamak_str_from_cstr(json);
     in.conn = conn;
     in.http = headers != NULL;
     in.headers = headers;
     in.header_count = n;
-    mcp_sink sink = {cap_send, cap_done, c};
-    return mcp_server_dispatch(srv, &in, &sink);
+    kamak_sink sink = {cap_send, cap_done, c};
+    return kamak_server_dispatch(srv, &in, &sink);
 }
 
 #define LISTEN(filter)                                                                             \
@@ -123,12 +123,12 @@ static mcp_status send_msg(mcp_server *srv, mcp_conn *conn, cap *c, const char *
 
 UTEST(subscriptions, ack_notifications_and_graceful_end)
 {
-    mcp_server *srv = server(MCP_LIST_TOOLS | MCP_LIST_PROMPTS, true);
+    kamak_server *srv = server(KAMAK_LIST_TOOLS | KAMAK_LIST_PROMPTS, true);
     ASSERT_TRUE(srv != NULL);
-    mcp_conn *conn = NULL;
-    ASSERT_EQ(MCP_OK, mcp_conn_create(srv, &conn));
+    kamak_conn *conn = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_conn_create(srv, &conn));
     cap c = {0};
-    ASSERT_EQ(MCP_PENDING,
+    ASSERT_EQ(KAMAK_PENDING,
               send_msg(srv, conn, &c,
                        LISTEN("{\"toolsListChanged\":true,\"resourcesListChanged\":true,"
                               "\"resourceSubscriptions\":[\"test://a\"]}"),
@@ -140,88 +140,89 @@ UTEST(subscriptions, ack_notifications_and_graceful_end)
                                "\"resourceSubscriptions\":[\"test://a\"]}"));
     EXPECT_TRUE(has(c.msgs[0], "\"io.modelcontextprotocol/subscriptionId\":\"s1\""));
     EXPECT_EQ(0u, c.flags[0]);
-    EXPECT_EQ((size_t)1, mcp_server_subscription_count(srv));
-    EXPECT_EQ((size_t)1, mcp_conn_inflight(conn));
+    EXPECT_EQ((size_t)1, kamak_server_subscription_count(srv));
+    EXPECT_EQ((size_t)1, kamak_conn_inflight(conn));
 
     /* Not asked for: nothing. */
-    EXPECT_EQ(MCP_OK, mcp_server_notify_list_changed(srv, MCP_LIST_PROMPTS));
-    EXPECT_EQ(MCP_OK, mcp_server_notify_resource_updated(srv, MCP_STR("test://other")));
+    EXPECT_EQ(KAMAK_OK, kamak_server_notify_list_changed(srv, KAMAK_LIST_PROMPTS));
+    EXPECT_EQ(KAMAK_OK, kamak_server_notify_resource_updated(srv, KAMAK_STR("test://other")));
     EXPECT_EQ((size_t)1, c.count);
-    EXPECT_EQ(MCP_OK, mcp_server_notify_list_changed(srv, MCP_LIST_TOOLS));
+    EXPECT_EQ(KAMAK_OK, kamak_server_notify_list_changed(srv, KAMAK_LIST_TOOLS));
     ASSERT_EQ((size_t)2, c.count);
     EXPECT_TRUE(has(c.msgs[1], "\"method\":\"notifications/tools/list_changed\""));
     EXPECT_TRUE(has(c.msgs[1], "\"io.modelcontextprotocol/subscriptionId\":\"s1\""));
-    EXPECT_EQ(MCP_OK, mcp_server_notify_resource_updated(srv, MCP_STR("test://a")));
+    EXPECT_EQ(KAMAK_OK, kamak_server_notify_resource_updated(srv, KAMAK_STR("test://a")));
     ASSERT_EQ((size_t)3, c.count);
     EXPECT_TRUE(has(c.msgs[2], "\"method\":\"notifications/resources/updated\""));
     EXPECT_TRUE(has(c.msgs[2], "\"uri\":\"test://a\""));
 
     /* A runtime change notifies by itself. */
-    mcp_tool_def t = MCP_TOOL_DEF_INIT;
-    t.name = MCP_STR("late");
+    kamak_tool_def t = KAMAK_TOOL_DEF_INIT;
+    t.name = KAMAK_STR("late");
     t.fn = h_text;
-    ASSERT_EQ(MCP_OK, mcp_server_add_tool(srv, &t));
+    ASSERT_EQ(KAMAK_OK, kamak_server_add_tool(srv, &t));
     ASSERT_EQ((size_t)4, c.count);
     EXPECT_TRUE(has(c.msgs[3], "notifications/tools/list_changed"));
-    ASSERT_EQ(MCP_OK, mcp_server_remove_tool(srv, MCP_STR("late")));
+    ASSERT_EQ(KAMAK_OK, kamak_server_remove_tool(srv, KAMAK_STR("late")));
     EXPECT_EQ((size_t)5, c.count);
-    EXPECT_EQ(MCP_ERR_NOT_FOUND, mcp_server_remove_tool(srv, MCP_STR("late")));
+    EXPECT_EQ(KAMAK_ERR_NOT_FOUND, kamak_server_remove_tool(srv, KAMAK_STR("late")));
 
-    mcp_server_end_subscriptions(srv);
+    kamak_server_end_subscriptions(srv);
     ASSERT_EQ((size_t)6, c.count);
     EXPECT_TRUE(has(cap_last(&c), "\"id\":\"s1\",\"result\":{\"resultType\":\"complete\""));
     EXPECT_TRUE(has(cap_last(&c), "\"io.modelcontextprotocol/subscriptionId\":\"s1\""));
-    EXPECT_EQ((unsigned)MCP_SINK_FINAL, c.flags[5]);
+    EXPECT_EQ((unsigned)KAMAK_SINK_FINAL, c.flags[5]);
     EXPECT_EQ((size_t)1, c.done);
-    EXPECT_EQ((size_t)0, mcp_server_subscription_count(srv));
-    EXPECT_EQ((size_t)0, mcp_conn_inflight(conn));
-    EXPECT_EQ(MCP_OK, mcp_server_notify_list_changed(srv, MCP_LIST_TOOLS));
+    EXPECT_EQ((size_t)0, kamak_server_subscription_count(srv));
+    EXPECT_EQ((size_t)0, kamak_conn_inflight(conn));
+    EXPECT_EQ(KAMAK_OK, kamak_server_notify_list_changed(srv, KAMAK_LIST_TOOLS));
     EXPECT_EQ((size_t)6, c.count);
-    mcp_conn_destroy(conn);
+    kamak_conn_destroy(conn);
     cap_reset(&c);
-    mcp_server_destroy(srv);
+    kamak_server_destroy(srv);
 }
 
 UTEST(subscriptions, connection_close_ends_without_final_message)
 {
-    mcp_server *srv = server(MCP_LIST_TOOLS, false);
+    kamak_server *srv = server(KAMAK_LIST_TOOLS, false);
     ASSERT_TRUE(srv != NULL);
-    mcp_conn *conn = NULL;
-    ASSERT_EQ(MCP_OK, mcp_conn_create(srv, &conn));
+    kamak_conn *conn = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_conn_create(srv, &conn));
     cap c = {0};
-    ASSERT_EQ(MCP_PENDING, send_msg(srv, conn, &c, LISTEN("{\"toolsListChanged\":true}"), NULL, 0));
+    ASSERT_EQ(KAMAK_PENDING,
+              send_msg(srv, conn, &c, LISTEN("{\"toolsListChanged\":true}"), NULL, 0));
     cap c2 = {0};
-    ASSERT_EQ(MCP_PENDING,
+    ASSERT_EQ(KAMAK_PENDING,
               send_msg(srv, conn, &c2,
                        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"subscriptions/listen\","
                        "\"params\":{" META ",\"notifications\":{}}}",
                        NULL, 0));
-    EXPECT_EQ((size_t)2, mcp_server_subscription_count(srv));
+    EXPECT_EQ((size_t)2, kamak_server_subscription_count(srv));
     /* Cancelling one request id ends only that subscription. */
-    mcp_inbound in = MCP_INBOUND_INIT;
-    in.message = MCP_STR("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\","
-                         "\"params\":{\"requestId\":7}}");
+    kamak_inbound in = KAMAK_INBOUND_INIT;
+    in.message = KAMAK_STR("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\","
+                           "\"params\":{\"requestId\":7}}");
     in.conn = conn;
-    mcp_sink sink = {cap_send, cap_done, &c};
+    kamak_sink sink = {cap_send, cap_done, &c};
     size_t before = c.count;
-    EXPECT_EQ(MCP_OK, mcp_server_dispatch(srv, &in, &sink));
+    EXPECT_EQ(KAMAK_OK, kamak_server_dispatch(srv, &in, &sink));
     EXPECT_EQ((size_t)1, c2.done);
     EXPECT_EQ((size_t)1, c2.count); /* only the ack */
-    EXPECT_EQ((size_t)1, mcp_server_subscription_count(srv));
+    EXPECT_EQ((size_t)1, kamak_server_subscription_count(srv));
     c.done = 0; /* the cancellation notification's own exchange */
     EXPECT_EQ(before, c.count);
-    mcp_conn_destroy(conn);
+    kamak_conn_destroy(conn);
     EXPECT_EQ((size_t)1, c.done);
     EXPECT_EQ((size_t)1, c.count);
-    EXPECT_EQ((size_t)0, mcp_server_subscription_count(srv));
+    EXPECT_EQ((size_t)0, kamak_server_subscription_count(srv));
     cap_reset(&c);
     cap_reset(&c2);
-    mcp_server_destroy(srv);
+    kamak_server_destroy(srv);
 }
 
 UTEST(subscriptions, rejected_filters_and_availability)
 {
-    mcp_server *srv = server(MCP_LIST_TOOLS, false);
+    kamak_server *srv = server(KAMAK_LIST_TOOLS, false);
     ASSERT_TRUE(srv != NULL);
     cap c = {0};
     static const char *const bad[] = {
@@ -233,29 +234,29 @@ UTEST(subscriptions, rejected_filters_and_availability)
         "}}",
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
-        EXPECT_EQ(MCP_OK, send_msg(srv, NULL, &c, bad[i], NULL, 0));
+        EXPECT_EQ(KAMAK_OK, send_msg(srv, NULL, &c, bad[i], NULL, 0));
         EXPECT_TRUE(has(cap_last(&c), "-32602"));
         /* Plain invalid params: no 400 required (only header, version and capability errors). */
-        EXPECT_EQ((unsigned)MCP_SINK_FINAL, c.flags[c.count - 1]);
+        EXPECT_EQ((unsigned)KAMAK_SINK_FINAL, c.flags[c.count - 1]);
     }
-    EXPECT_EQ((size_t)0, mcp_server_subscription_count(srv));
+    EXPECT_EQ((size_t)0, kamak_server_subscription_count(srv));
     cap_reset(&c);
     /* With nothing to announce, subscriptions/listen is an unknown method. */
-    mcp_server *plain = server(0, false);
+    kamak_server *plain = server(0, false);
     ASSERT_TRUE(plain != NULL);
-    EXPECT_EQ(MCP_OK, send_msg(plain, NULL, &c, LISTEN("{}"), NULL, 0));
+    EXPECT_EQ(KAMAK_OK, send_msg(plain, NULL, &c, LISTEN("{}"), NULL, 0));
     EXPECT_TRUE(has(cap_last(&c), "-32601"));
-    EXPECT_EQ((unsigned)(MCP_SINK_FINAL | MCP_SINK_NOT_FOUND), c.flags[0]);
+    EXPECT_EQ((unsigned)(KAMAK_SINK_FINAL | KAMAK_SINK_NOT_FOUND), c.flags[0]);
     cap_reset(&c);
     /* Capabilities stay declared while a list_changed list is empty. */
-    EXPECT_EQ(MCP_OK, send_msg(srv, NULL, &c,
-                               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\","
-                               "\"params\":{" META "}}",
-                               NULL, 0));
+    EXPECT_EQ(KAMAK_OK, send_msg(srv, NULL, &c,
+                                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\","
+                                 "\"params\":{" META "}}",
+                                 NULL, 0));
     EXPECT_TRUE(has(cap_last(&c), "\"tools\":{\"listChanged\":true}"));
     cap_reset(&c);
-    mcp_server_destroy(plain);
-    mcp_server_destroy(srv);
+    kamak_server_destroy(plain);
+    kamak_server_destroy(srv);
 }
 
 /* ---- HTTP request headers -------------------------------------------------- */
@@ -265,14 +266,14 @@ UTEST(subscriptions, rejected_filters_and_availability)
     "\"arguments\":" args "," META "}}"
 
 typedef struct hdrs {
-    mcp_header h[8];
+    kamak_header h[8];
     size_t n;
 } hdrs;
 
 static void hdr(hdrs *hs, const char *name, const char *value)
 {
-    hs->h[hs->n].name = mcp_str_from_cstr(name);
-    hs->h[hs->n].value = mcp_str_from_cstr(value);
+    hs->h[hs->n].name = kamak_str_from_cstr(name);
+    hs->h[hs->n].value = kamak_str_from_cstr(value);
     hs->n++;
 }
 
@@ -288,10 +289,10 @@ static hdrs std_headers(const char *method, const char *name)
 }
 
 /* Dispatches a tools/call with headers; returns the last message and its flags. */
-static const char *http_call(mcp_server *srv, cap *c, const char *json, const hdrs *hs)
+static const char *http_call(kamak_server *srv, cap *c, const char *json, const hdrs *hs)
 {
     cap_reset(c);
-    if (send_msg(srv, NULL, c, json, hs->h, hs->n) != MCP_OK) {
+    if (send_msg(srv, NULL, c, json, hs->h, hs->n) != KAMAK_OK) {
         return "";
     }
     return cap_last(c);
@@ -299,19 +300,19 @@ static const char *http_call(mcp_server *srv, cap *c, const char *json, const hd
 
 UTEST(http_headers, standard_headers)
 {
-    mcp_server *srv = server(0, false);
+    kamak_server *srv = server(0, false);
     ASSERT_TRUE(srv != NULL);
     cap c = {0};
     const char *list =
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{" META "}}";
     hdrs ok = std_headers("tools/list", NULL);
     EXPECT_TRUE(has(http_call(srv, &c, list, &ok), "\"tools\":["));
-    EXPECT_EQ((unsigned)MCP_SINK_FINAL, c.flags[0]);
+    EXPECT_EQ((unsigned)KAMAK_SINK_FINAL, c.flags[0]);
 
     hdrs none = {0};
     hdr(&none, "Content-Type", "application/json");
     EXPECT_TRUE(has(http_call(srv, &c, list, &none), "-32020"));
-    EXPECT_EQ((unsigned)(MCP_SINK_FINAL | MCP_SINK_REJECTED), c.flags[0]);
+    EXPECT_EQ((unsigned)(KAMAK_SINK_FINAL | KAMAK_SINK_REJECTED), c.flags[0]);
 
     hdrs other_version = {0};
     hdr(&other_version, "MCP-Protocol-Version", "2025-11-25");
@@ -333,7 +334,7 @@ UTEST(http_headers, standard_headers)
                            "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\","
                            "\"io.modelcontextprotocol/clientCapabilities\":{}}}}";
     EXPECT_TRUE(has(http_call(srv, &c, old_body, &old), "-32022"));
-    EXPECT_EQ((unsigned)(MCP_SINK_FINAL | MCP_SINK_REJECTED), c.flags[0]);
+    EXPECT_EQ((unsigned)(KAMAK_SINK_FINAL | KAMAK_SINK_REJECTED), c.flags[0]);
 
     /* Unknown method: 404. */
     hdrs ping = std_headers("ping", NULL);
@@ -342,21 +343,21 @@ UTEST(http_headers, standard_headers)
                       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{" META "}}",
                       &ping),
             "-32601"));
-    EXPECT_EQ((unsigned)(MCP_SINK_FINAL | MCP_SINK_NOT_FOUND), c.flags[0]);
+    EXPECT_EQ((unsigned)(KAMAK_SINK_FINAL | KAMAK_SINK_NOT_FOUND), c.flags[0]);
 
     /* Invalid params after the headers passed: -32602 and 400. */
     const char *no_caps = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{"
                           "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}"
                           "}";
     EXPECT_TRUE(has(http_call(srv, &c, no_caps, &ok), "-32602"));
-    EXPECT_EQ((unsigned)(MCP_SINK_FINAL | MCP_SINK_REJECTED), c.flags[0]);
+    EXPECT_EQ((unsigned)(KAMAK_SINK_FINAL | KAMAK_SINK_REJECTED), c.flags[0]);
     cap_reset(&c);
-    mcp_server_destroy(srv);
+    kamak_server_destroy(srv);
 }
 
 UTEST(http_headers, name_and_param_headers)
 {
-    mcp_server *srv = server(0, false);
+    kamak_server *srv = server(0, false);
     ASSERT_TRUE(srv != NULL);
     cap c = {0};
     hdrs ok = std_headers("tools/call", "echo");
@@ -388,40 +389,40 @@ UTEST(http_headers, name_and_param_headers)
     EXPECT_TRUE(has(http_call(srv, &c, args, &missing), "-32020"));
 
     hdrs wrong = all;
-    wrong.h[4].value = MCP_STR("43");
+    wrong.h[4].value = KAMAK_STR("43");
     EXPECT_TRUE(has(http_call(srv, &c, args, &wrong), "-32020"));
-    EXPECT_EQ((unsigned)(MCP_SINK_FINAL | MCP_SINK_REJECTED), c.flags[0]);
+    EXPECT_EQ((unsigned)(KAMAK_SINK_FINAL | KAMAK_SINK_REJECTED), c.flags[0]);
     wrong = all;
-    wrong.h[3].value = MCP_STR("EU-WEST"); /* values are case-sensitive */
+    wrong.h[3].value = KAMAK_STR("EU-WEST"); /* values are case-sensitive */
     EXPECT_TRUE(has(http_call(srv, &c, args, &wrong), "-32020"));
     wrong = all;
-    wrong.h[5].value = MCP_STR("TRUE");
+    wrong.h[5].value = KAMAK_STR("TRUE");
     EXPECT_TRUE(has(http_call(srv, &c, args, &wrong), "-32020"));
 
     /* Absent or null body values: no header expected. */
     EXPECT_TRUE(has(http_call(srv, &c, CALL("{\"region\":null}"), &ok), "\"text\":\"ok\""));
     cap_reset(&c);
-    mcp_server_destroy(srv);
+    kamak_server_destroy(srv);
 }
 
 UTEST(http_headers, header_annotations_must_be_reachable_and_scalar)
 {
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    o.info.name = MCP_STR("t");
-    o.info.version = MCP_STR("1");
-    mcp_server *srv = NULL;
-    ASSERT_EQ(MCP_OK, mcp_server_create(&o, &srv));
-    mcp_tool_def t = MCP_TOOL_DEF_INIT;
-    t.name = MCP_STR("t");
+    kamak_server_options o = KAMAK_SERVER_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("t");
+    o.info.version = KAMAK_STR("1");
+    kamak_server *srv = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_server_create(&o, &srv));
+    kamak_tool_def t = KAMAK_TOOL_DEF_INIT;
+    t.name = KAMAK_STR("t");
     t.fn = h_text;
     /* Non-scalar annotated properties are refused wherever they are reachable. */
     t.input_schema =
-        MCP_STR("{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"object\","
-                "\"properties\":{\"a\":{\"type\":\"array\",\"x-mcp-header\":\"A\"}}}}}");
-    EXPECT_NE(MCP_OK, mcp_server_add_tool(srv, &t));
-    t.input_schema = MCP_STR("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\","
-                             "\"x-mcp-header\":\"A\"}}}");
-    EXPECT_NE(MCP_OK, mcp_server_add_tool(srv, &t));
+        KAMAK_STR("{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"object\","
+                  "\"properties\":{\"a\":{\"type\":\"array\",\"x-mcp-header\":\"A\"}}}}}");
+    EXPECT_NE(KAMAK_OK, kamak_server_add_tool(srv, &t));
+    t.input_schema = KAMAK_STR("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\","
+                               "\"x-mcp-header\":\"A\"}}}");
+    EXPECT_NE(KAMAK_OK, kamak_server_add_tool(srv, &t));
     /* Not reachable through "properties" alone: refused. */
     static const char *const unreachable[] = {
         "{\"type\":\"object\",\"$defs\":{\"x\":{\"type\":\"object\",\"properties\":{"
@@ -434,13 +435,13 @@ UTEST(http_headers, header_annotations_must_be_reachable_and_scalar)
         "{\"type\":\"object\",\"x-mcp-header\":\"A\"}",
     };
     for (size_t i = 0; i < sizeof unreachable / sizeof unreachable[0]; i++) {
-        t.input_schema = mcp_str_from_cstr(unreachable[i]);
-        EXPECT_NE(MCP_OK, mcp_server_add_tool(srv, &t));
+        t.input_schema = kamak_str_from_cstr(unreachable[i]);
+        EXPECT_NE(KAMAK_OK, kamak_server_add_tool(srv, &t));
     }
     /* Reachable scalar annotations are accepted. */
     t.input_schema =
-        MCP_STR("{\"type\":\"object\",\"properties\":{\"o\":{\"type\":\"object\","
-                "\"properties\":{\"a\":{\"type\":\"boolean\",\"x-mcp-header\":\"A\"}}}}}");
-    EXPECT_EQ(MCP_OK, mcp_server_add_tool(srv, &t));
-    mcp_server_destroy(srv);
+        KAMAK_STR("{\"type\":\"object\",\"properties\":{\"o\":{\"type\":\"object\","
+                  "\"properties\":{\"a\":{\"type\":\"boolean\",\"x-mcp-header\":\"A\"}}}}}");
+    EXPECT_EQ(KAMAK_OK, kamak_server_add_tool(srv, &t));
+    kamak_server_destroy(srv);
 }

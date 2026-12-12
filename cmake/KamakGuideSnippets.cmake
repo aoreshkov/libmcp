@@ -4,11 +4,11 @@
 # file, so that the build compiles every snippet the guide shows. Runs as a
 # script, on the host, so cross builds can use it too:
 #
-#   cmake -DIN=<chapter.md> -DOUT=<out.c> -P McpGuideSnippets.cmake
+#   cmake -DIN=<chapter.md> -DOUT=<out.c> -P KamakGuideSnippets.cmake
 #
 # A block starts with a line that is exactly "```c" and ends with a line that
 # is exactly "```". The blocks of one chapter form one translation unit, in
-# order, after mcp/mcp.h and a few standard headers; so a block holds only
+# order, after kamak/kamak.h and a few standard headers; so a block holds only
 # declarations and definitions, never bare statements. Each block is preceded
 # by a #line directive, so that a compiler error names the chapter and line.
 if(NOT IN OR NOT OUT)
@@ -19,10 +19,10 @@ file(READ "${IN}" text)
 string(REPLACE "\r\n" "\n" text "${text}")
 set(text "\n${text}") # every fence now follows a newline
 
-set(out "/* Generated from ${IN} by cmake/McpGuideSnippets.cmake; do not edit. */\n")
+set(out "/* Generated from ${IN} by cmake/KamakGuideSnippets.cmake; do not edit. */\n")
 string(APPEND out "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n")
 string(APPEND out "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n")
-string(APPEND out "#include \"mcp/mcp.h\"\n")
+string(APPEND out "#include \"kamak/kamak.h\"\n")
 
 set(line 0)   # line number, in the chapter, of the last newline consumed
 set(blocks 0)
@@ -62,6 +62,6 @@ while(TRUE)
 endwhile()
 
 if(blocks EQUAL 0)
-  string(APPEND out "typedef int mcp_guide_no_snippets; /* ISO C forbids an empty file */\n")
+  string(APPEND out "typedef int kamak_guide_no_snippets; /* ISO C forbids an empty file */\n")
 endif()
 file(WRITE "${OUT}" "${out}")

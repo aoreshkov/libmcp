@@ -1,40 +1,40 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "mcp/protocol.h"
+#include "kamak/protocol.h"
 #include "deprecation.h"
 #include "internal.h"
 
 static const char *const level_names[] = {"debug", "info",     "notice", "warning",
                                           "error", "critical", "alert",  "emergency"};
 
-const char *mcp_log_level_name(mcp_log_level level)
+const char *kamak_log_level_name(kamak_log_level level)
 {
     unsigned i = (unsigned)level;
-    return i < MCP__ARRAY_LEN(level_names) ? level_names[i] : NULL;
+    return i < KAMAK__ARRAY_LEN(level_names) ? level_names[i] : NULL;
 }
 
-mcp_status mcp_log_level_parse(mcp_str name, mcp_log_level *out)
+kamak_status kamak_log_level_parse(kamak_str name, kamak_log_level *out)
 {
     if (out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
-    for (size_t i = 0; i < MCP__ARRAY_LEN(level_names); i++) {
-        if (mcp_str_eq(name, mcp_str_from_cstr(level_names[i]))) {
-            *out = (mcp_log_level)i;
-            return MCP_OK;
+    for (size_t i = 0; i < KAMAK__ARRAY_LEN(level_names); i++) {
+        if (kamak_str_eq(name, kamak_str_from_cstr(level_names[i]))) {
+            *out = (kamak_log_level)i;
+            return KAMAK_OK;
         }
     }
-    return MCP_ERR_NOT_FOUND;
+    return KAMAK_ERR_NOT_FOUND;
 }
 
-int mcp_protocol_version_era(mcp_str version)
+int kamak_protocol_version_era(kamak_str version)
 {
-    static const char *const legacy[] = {MCP_PROTOCOL_2025_11_25, MCP_PROTOCOL_2025_06_18,
-                                         MCP_PROTOCOL_2025_03_26};
-    if (mcp_str_eq(version, MCP_STR(MCP_PROTOCOL_2026_07_28))) {
+    static const char *const legacy[] = {KAMAK_PROTOCOL_2025_11_25, KAMAK_PROTOCOL_2025_06_18,
+                                         KAMAK_PROTOCOL_2025_03_26};
+    if (kamak_str_eq(version, KAMAK_STR(KAMAK_PROTOCOL_2026_07_28))) {
         return 1;
     }
-    for (size_t i = 0; i < MCP__ARRAY_LEN(legacy); i++) {
-        if (mcp_str_eq(version, mcp_str_from_cstr(legacy[i]))) {
+    for (size_t i = 0; i < KAMAK__ARRAY_LEN(legacy); i++) {
+        if (kamak_str_eq(version, kamak_str_from_cstr(legacy[i]))) {
             return 0;
         }
     }
@@ -62,7 +62,7 @@ static bool lower_hex(const char *p, size_t n, bool *nonzero)
 
 /* version "-" trace-id "-" parent-id "-" trace-flags, with the W3C rules for
  * future versions (which may append "-" and more fields). */
-static bool traceparent_ok(mcp_str s)
+static bool traceparent_ok(kamak_str s)
 {
     if (s.len < 55) {
         return false;
@@ -93,7 +93,7 @@ static bool is_ows(char ch)
 }
 
 /* The next comma-separated member of s from *pos, without surrounding OWS. */
-static mcp_str next_member(mcp_str s, size_t *pos)
+static kamak_str next_member(kamak_str s, size_t *pos)
 {
     size_t b = *pos;
     size_t e = b;
@@ -107,10 +107,10 @@ static mcp_str next_member(mcp_str s, size_t *pos)
     while (e > b && is_ows(s.ptr[e - 1])) {
         e--;
     }
-    return (mcp_str){s.ptr + b, e - b};
+    return (kamak_str){s.ptr + b, e - b};
 }
 
-static bool printable(mcp_str s)
+static bool printable(kamak_str s)
 {
     for (size_t i = 0; i < s.len; i++) {
         unsigned char ch = (unsigned char)s.ptr[i];
@@ -123,7 +123,7 @@ static bool printable(mcp_str s)
 
 /* key "=" value, key: lcalpha/digit then [a-z0-9_-*\/@] (at most 256),
  * value: 1-256 chars of %x20-2B / %x2D-3C / %x3E-7E, not ending in a space. */
-static bool tracestate_member_ok(mcp_str m)
+static bool tracestate_member_ok(kamak_str m)
 {
     size_t eq = 0;
     while (eq < m.len && m.ptr[eq] != '=') {
@@ -156,14 +156,14 @@ static bool tracestate_member_ok(mcp_str m)
     return true;
 }
 
-static bool tracestate_ok(mcp_str s)
+static bool tracestate_ok(kamak_str s)
 {
     if (!printable(s)) {
         return false;
     }
     size_t members = 0;
     for (size_t pos = 0; pos <= s.len;) {
-        mcp_str m = next_member(s, &pos);
+        kamak_str m = next_member(s, &pos);
         if (m.len == 0) {
             continue; /* empty list members are allowed */
         }
@@ -190,7 +190,7 @@ static bool baggage_octet(char ch)
 
 /* key OWS "=" OWS value *(OWS ";" OWS property); properties are only checked
  * for printable characters. */
-static bool baggage_member_ok(mcp_str m)
+static bool baggage_member_ok(kamak_str m)
 {
     size_t i = 0;
     while (i < m.len && tchar(m.ptr[i])) {
@@ -218,14 +218,14 @@ static bool baggage_member_ok(mcp_str m)
     return i == m.len || m.ptr[i] == ';';
 }
 
-static bool baggage_ok(mcp_str s)
+static bool baggage_ok(kamak_str s)
 {
     if (s.len > 8192 || !printable(s)) {
         return false;
     }
     size_t members = 0;
     for (size_t pos = 0; pos <= s.len;) {
-        mcp_str m = next_member(s, &pos);
+        kamak_str m = next_member(s, &pos);
         if (++members > 64 || !baggage_member_ok(m)) {
             return false;
         }
@@ -233,7 +233,7 @@ static bool baggage_ok(mcp_str s)
     return true;
 }
 
-bool mcp_trace_context_valid(const mcp_trace_context *trace)
+bool kamak_trace_context_valid(const kamak_trace_context *trace)
 {
     if (trace == NULL) {
         return false;
@@ -257,27 +257,27 @@ static const char *const deprecation_names[] = {NULL,       "roots",
                                                 "logging",  "dynamic-client-registration",
                                                 "http-sse"};
 
-const char *mcp_deprecation_name(mcp_deprecation feature)
+const char *kamak_deprecation_name(kamak_deprecation feature)
 {
     unsigned i = (unsigned)feature;
-    return i < MCP__ARRAY_LEN(deprecation_names) ? deprecation_names[i] : NULL;
+    return i < KAMAK__ARRAY_LEN(deprecation_names) ? deprecation_names[i] : NULL;
 }
 
-void mcp__deprecated(mcp_deprecation_fn fn, void *user, mcp__atomic *seen, mcp_deprecation feature,
-                     const char *detail)
+void kamak__deprecated(kamak_deprecation_fn fn, void *user, kamak__atomic *seen,
+                       kamak_deprecation feature, const char *detail)
 {
     if (fn == NULL) {
         return;
     }
     long bit = 1L << (unsigned)feature;
     for (;;) {
-        long old = mcp__atomic_load(seen);
+        long old = kamak__atomic_load(seen);
         if ((old & bit) != 0) {
             return;
         }
-        if (mcp__atomic_cas(seen, old, old | bit)) {
+        if (kamak__atomic_cas(seen, old, old | bit)) {
             break;
         }
     }
-    fn(user, feature, mcp_str_from_cstr(detail));
+    fn(user, feature, kamak_str_from_cstr(detail));
 }

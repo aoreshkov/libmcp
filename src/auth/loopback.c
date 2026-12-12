@@ -29,7 +29,7 @@
 #  include <ws2tcpip.h>
 #endif
 
-#include "mcp/oauth.h"
+#include "kamak/oauth.h"
 
 #include "atomic.h"
 #include "crypto.h"
@@ -63,24 +63,24 @@ extern char **environ;
 #define LB_SEND_TIMEOUT_MS 2000u      /* writing the answer */
 #define LB_DEFAULT_TIMEOUT_MS 300000u /* the whole wait: 5 minutes */
 #define LB_MAX_PATH 256u
-#define LB_MAX_URL ((size_t)64 * 1024) /* mcp_oauth_open_browser() */
+#define LB_MAX_URL ((size_t)64 * 1024) /* kamak_oauth_open_browser() */
 
 typedef struct lb_conn {
-    mcp__sock s;
+    kamak__sock s;
     uint64_t deadline;
     size_t len;
     char buf[LB_HEAD_MAX];
 } lb_conn;
 
-struct mcp_oauth_loopback {
-    const mcp_allocator *alloc;
-    mcp__sock lfd;
-    mcp__sock wake_r;
-    mcp__sock wake_w;
+struct kamak_oauth_loopback {
+    const kamak_allocator *alloc;
+    kamak__sock lfd;
+    kamak__sock wake_r;
+    kamak__sock wake_w;
     bool wsa;
-    mcp__atomic cancelled;
+    kamak__atomic cancelled;
     uint32_t timeout_ms;
-    mcp_status (*open_url)(void *user, const char *url);
+    kamak_status (*open_url)(void *user, const char *url);
     void *user;
     char host[24]; /* "127.0.0.1:<port>", the expected Host */
     char *path;    /* "/callback" */
@@ -91,26 +91,26 @@ struct mcp_oauth_loopback {
 /* ---- Queries --------------------------------------------------------------------------- */
 
 /* The query of a URL or request target: after the first '?', up to a '#'. */
-static mcp_str query_of(mcp_str s)
+static kamak_str query_of(kamak_str s)
 {
     size_t q = 0;
     while (q < s.len && s.ptr[q] != '?' && s.ptr[q] != '#') {
         q++;
     }
     if (q == s.len || s.ptr[q] != '?') {
-        return (mcp_str){s.ptr + s.len, 0};
+        return (kamak_str){s.ptr + s.len, 0};
     }
     size_t end = q + 1;
     while (end < s.len && s.ptr[end] != '#') {
         end++;
     }
-    return (mcp_str){s.ptr + q + 1, end - q - 1};
+    return (kamak_str){s.ptr + q + 1, end - q - 1};
 }
 
 /* The first value of parameter @p name in @p query, still encoded. */
-static bool query_value(mcp_str query, const char *name, mcp_str *value)
+static bool query_value(kamak_str query, const char *name, kamak_str *value)
 {
-    mcp_str want = mcp_str_from_cstr(name);
+    kamak_str want = kamak_str_from_cstr(name);
     size_t i = 0;
     while (i < query.len) {
         size_t amp = i;
@@ -121,9 +121,9 @@ static bool query_value(mcp_str query, const char *name, mcp_str *value)
         while (eq < amp && query.ptr[eq] != '=') {
             eq++;
         }
-        if (mcp_str_eq((mcp_str){query.ptr + i, eq - i}, want)) {
-            *value = eq < amp ? (mcp_str){query.ptr + eq + 1, amp - eq - 1}
-                              : (mcp_str){query.ptr + amp, 0};
+        if (kamak_str_eq((kamak_str){query.ptr + i, eq - i}, want)) {
+            *value = eq < amp ? (kamak_str){query.ptr + eq + 1, amp - eq - 1}
+                              : (kamak_str){query.ptr + amp, 0};
             return true;
         }
         i = amp + 1;
@@ -146,7 +146,7 @@ static int hex(char c)
 }
 
 /* The next decoded byte of a form-encoded value; -1 for a malformed escape. */
-static int next_byte(mcp_str s, size_t *i)
+static int next_byte(kamak_str s, size_t *i)
 {
     char c = s.ptr[(*i)++];
     if (c == '+') {
@@ -165,7 +165,7 @@ static int next_byte(mcp_str s, size_t *i)
 }
 
 /* Whether two form-encoded values decode to the same bytes. */
-static bool decoded_eq(mcp_str a, mcp_str b)
+static bool decoded_eq(kamak_str a, kamak_str b)
 {
     size_t i = 0;
     size_t j = 0;
@@ -181,27 +181,28 @@ static bool decoded_eq(mcp_str a, mcp_str b)
 
 /* ---- Answers --------------------------------------------------------------------------- */
 
-static void send_all(mcp__sock s, const char *data, size_t len)
+static void send_all(kamak__sock s, const char *data, size_t len)
 {
-    uint64_t deadline = mcp__mono_ms() + LB_SEND_TIMEOUT_MS;
+    uint64_t deadline = kamak__mono_ms() + LB_SEND_TIMEOUT_MS;
     while (len != 0) {
-        long n = mcp__sock_send(s, data, len);
+        long n = kamak__sock_send(s, data, len);
         if (n > 0) {
             data += n;
             len -= (size_t)n;
             continue;
         }
-        uint64_t now = mcp__mono_ms();
-        if (n == 0 || !mcp__sock_would_block() || now >= deadline) {
+        uint64_t now = kamak__mono_ms();
+        if (n == 0 || !kamak__sock_would_block() || now >= deadline) {
             return;
         }
-        mcp__pollfd p = {.fd = s, .events = POLLOUT};
-        (void)mcp__poll(&p, 1, (int)(deadline - now));
+        kamak__pollfd p = {.fd = s, .events = POLLOUT};
+        (void)kamak__poll(&p, 1, (int)(deadline - now));
     }
 }
 
 /* Answers with a small HTML page; the connection is closed afterwards. */
-static void answer(mcp__sock s, int status, const char *extra, const char *title, const char *text)
+static void answer(kamak__sock s, int status, const char *extra, const char *title,
+                   const char *text)
 {
     char body[512];
     int bl = snprintf(body, sizeof body,
@@ -215,7 +216,7 @@ static void answer(mcp__sock s, int status, const char *extra, const char *title
                       "Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n"
                       "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
                       "%sConnection: close\r\n\r\n",
-                      status, mcp__http_reason(status), bl, extra);
+                      status, kamak__http_reason(status), bl, extra);
     if (bl < 0 || (size_t)bl >= sizeof body || hl < 0 || (size_t)hl >= sizeof head) {
         return;
     }
@@ -225,7 +226,7 @@ static void answer(mcp__sock s, int status, const char *extra, const char *title
 
 static void conn_close(lb_conn *c)
 {
-    if (c->s == MCP__BAD_SOCK) {
+    if (c->s == KAMAK__BAD_SOCK) {
         return;
     }
 #if defined(_WIN32)
@@ -233,9 +234,9 @@ static void conn_close(lb_conn *c)
 #else
     (void)shutdown(c->s, SHUT_WR);
 #endif
-    mcp__sock_close(c->s);
-    c->s = MCP__BAD_SOCK;
-    mcp__wipe(c->buf, c->len); /* the request may carry the authorization code */
+    kamak__sock_close(c->s);
+    c->s = KAMAK__BAD_SOCK;
+    kamak__wipe(c->buf, c->len); /* the request may carry the authorization code */
     c->len = 0;
 }
 
@@ -243,24 +244,25 @@ static void conn_close(lb_conn *c)
  * Answers one complete request. Returns true when it ends the wait, with the
  * result in *result: the authorization response (or one too long for @p out).
  */
-static bool serve(const mcp_oauth_loopback *lb, const lb_conn *c, const mcp__http_request_head *h,
-                  mcp_str state, char *out, size_t cap, mcp_status *result)
+static bool serve(const kamak_oauth_loopback *lb, const lb_conn *c,
+                  const kamak__http_request_head *h, kamak_str state, char *out, size_t cap,
+                  kamak_status *result)
 {
-    if (!mcp_str_eq(h->method, MCP_STR("GET"))) {
+    if (!kamak_str_eq(h->method, KAMAK_STR("GET"))) {
         answer(c->s, 405, "Allow: GET\r\n", "Method not allowed", "Use GET.");
         return false;
     }
-    if (!mcp_str_eq(h->path, mcp_str_from_cstr(lb->path))) {
+    if (!kamak_str_eq(h->path, kamak_str_from_cstr(lb->path))) {
         answer(c->s, 404, "", "Not found", "Nothing here.");
         return false;
     }
-    const mcp_header *host = mcp__http_find(h->headers, h->header_count, MCP_STR("Host"));
-    if (host == NULL || !mcp__http_ieq(host->value, mcp_str_from_cstr(lb->host))) {
+    const kamak_header *host = kamak__http_find(h->headers, h->header_count, KAMAK_STR("Host"));
+    if (host == NULL || !kamak__http_ieq(host->value, kamak_str_from_cstr(lb->host))) {
         answer(c->s, 400, "", "Bad request", "This request was not sent to this redirect URI.");
         return false;
     }
-    mcp_str q = query_of(h->target);
-    mcp_str got;
+    kamak_str q = query_of(h->target);
+    kamak_str got;
     if (!query_value(q, "state", &got) || !decoded_eq(got, state)) {
         answer(c->s, 400, "", "Unexpected request",
                "This is not the authorization response the application is waiting for.");
@@ -271,14 +273,14 @@ static bool serve(const mcp_oauth_loopback *lb, const lb_conn *c, const mcp__htt
     if (7 + hl + h->target.len >= cap) {
         answer(c->s, 500, "", "Authorization failed",
                "The authorization response is too long for the application.");
-        *result = MCP_ERR_BUFFER_TOO_SMALL;
+        *result = KAMAK_ERR_BUFFER_TOO_SMALL;
         return true;
     }
     memcpy(out, "http://", 7);
     memcpy(out + 7, lb->host, hl);
     memcpy(out + 7 + hl, h->target.ptr, h->target.len);
     out[7 + hl + h->target.len] = '\0';
-    mcp_str ignored;
+    kamak_str ignored;
     if (query_value(q, "error", &ignored)) {
         answer(c->s, 200, "", "Authorization not granted",
                "Access was not granted. You can close this window and return to the "
@@ -287,13 +289,13 @@ static bool serve(const mcp_oauth_loopback *lb, const lb_conn *c, const mcp__htt
         answer(c->s, 200, "", "Authorization complete",
                "You can close this window and return to the application.");
     }
-    *result = MCP_OK;
+    *result = KAMAK_OK;
     return true;
 }
 
 /* Reads what a connection has sent; true when it ends the wait. */
-static bool on_readable(const mcp_oauth_loopback *lb, lb_conn *c, mcp_str state, char *out,
-                        size_t cap, mcp_status *result)
+static bool on_readable(const kamak_oauth_loopback *lb, lb_conn *c, kamak_str state, char *out,
+                        size_t cap, kamak_status *result)
 {
     bool eof = false;
     for (;;) {
@@ -302,8 +304,8 @@ static bool on_readable(const mcp_oauth_loopback *lb, lb_conn *c, mcp_str state,
             conn_close(c);
             return false;
         }
-        long n = mcp__sock_recv(c->s, c->buf + c->len, sizeof c->buf - c->len);
-        if (n < 0 && mcp__sock_would_block()) {
+        long n = kamak__sock_recv(c->s, c->buf + c->len, sizeof c->buf - c->len);
+        if (n < 0 && kamak__sock_would_block()) {
             break;
         }
         if (n < 0 || (n == 0 && c->len == 0)) {
@@ -316,18 +318,18 @@ static bool on_readable(const mcp_oauth_loopback *lb, lb_conn *c, mcp_str state,
         }
         c->len += (size_t)n;
     }
-    static const mcp__http_limits limits = {
+    static const kamak__http_limits limits = {
         .max_head_bytes = LB_HEAD_MAX, .max_headers = 64, .max_target_bytes = LB_HEAD_MAX};
-    mcp__http_request_head h;
-    mcp__http_parse r = mcp__http_parse_head(c->buf, c->len, &limits, &h);
-    if (r == MCP__HTTP_NEED_MORE) {
+    kamak__http_request_head h;
+    kamak__http_parse r = kamak__http_parse_head(c->buf, c->len, &limits, &h);
+    if (r == KAMAK__HTTP_NEED_MORE) {
         if (eof) {
             conn_close(c); /* nothing more can come */
         }
         return false;
     }
     bool done = false;
-    if (r == MCP__HTTP_ERROR) {
+    if (r == KAMAK__HTTP_ERROR) {
         answer(c->s, h.status, "", "Bad request", h.reason != NULL ? h.reason : "Malformed.");
     } else {
         done = serve(lb, c, &h, state, out, cap, result);
@@ -341,7 +343,7 @@ static bool on_readable(const mcp_oauth_loopback *lb, lb_conn *c, mcp_str state,
  * sent nothing, else the oldest. Deadlines are set at accept, so the earliest
  * is the oldest.
  */
-static lb_conn *victim(mcp_oauth_loopback *lb)
+static lb_conn *victim(kamak_oauth_loopback *lb)
 {
     lb_conn *v = NULL;
     for (size_t i = 0; i < LB_MAX_CONNS; i++) {
@@ -354,10 +356,10 @@ static lb_conn *victim(mcp_oauth_loopback *lb)
     return v;
 }
 
-static lb_conn *free_slot(mcp_oauth_loopback *lb)
+static lb_conn *free_slot(kamak_oauth_loopback *lb)
 {
     for (size_t i = 0; i < LB_MAX_CONNS; i++) {
-        if (lb->conns[i].s == MCP__BAD_SOCK) {
+        if (lb->conns[i].s == KAMAK__BAD_SOCK) {
             return &lb->conns[i];
         }
     }
@@ -371,7 +373,7 @@ static lb_conn *free_slot(mcp_oauth_loopback *lb)
  * accept fails in a way that leaves the connection queued (out of
  * descriptors, say): polling the listener again would only spin.
  */
-static bool accept_pending(mcp_oauth_loopback *lb)
+static bool accept_pending(kamak_oauth_loopback *lb)
 {
     bool may_replace = free_slot(lb) == NULL;
     for (;;) {
@@ -379,12 +381,12 @@ static bool accept_pending(mcp_oauth_loopback *lb)
         if (c == NULL && !may_replace) {
             return true;
         }
-        mcp__sock s = mcp__sock_accept(lb->lfd);
-        if (s == MCP__BAD_SOCK) {
-            return mcp__sock_accept_retry();
+        kamak__sock s = kamak__sock_accept(lb->lfd);
+        if (s == KAMAK__BAD_SOCK) {
+            return kamak__sock_accept_retry();
         }
-        if (!mcp__sock_nonblocking(s)) {
-            mcp__sock_close(s);
+        if (!kamak__sock_nonblocking(s)) {
+            kamak__sock_close(s);
             continue;
         }
         if (c == NULL) {
@@ -394,16 +396,16 @@ static bool accept_pending(mcp_oauth_loopback *lb)
         }
         c->s = s;
         c->len = 0;
-        c->deadline = mcp__mono_ms() + LB_CONN_TIMEOUT_MS;
+        c->deadline = kamak__mono_ms() + LB_CONN_TIMEOUT_MS;
     }
 }
 
-static bool take_cancel(mcp_oauth_loopback *lb)
+static bool take_cancel(kamak_oauth_loopback *lb)
 {
-    if (mcp__atomic_exchange(&lb->cancelled, 0) == 0) {
+    if (kamak__atomic_exchange(&lb->cancelled, 0) == 0) {
         return false;
     }
-    mcp__wake_drain(lb->wake_r);
+    kamak__wake_drain(lb->wake_r);
     return true;
 }
 
@@ -426,21 +428,21 @@ static bool path_valid(const char *p)
     return true;
 }
 
-static char *dup_cstr(const mcp_allocator *a, const char *s)
+static char *dup_cstr(const kamak_allocator *a, const char *s)
 {
     size_t n = strlen(s) + 1;
-    char *d = mcp__malloc(a, n);
+    char *d = kamak__malloc(a, n);
     if (d != NULL) {
         memcpy(d, s, n);
     }
     return d;
 }
 
-static mcp__sock listen_at(uint16_t port, uint16_t *bound)
+static kamak__sock listen_at(uint16_t port, uint16_t *bound)
 {
-    mcp__sock s = mcp__sock_open(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == MCP__BAD_SOCK) {
-        return MCP__BAD_SOCK;
+    kamak__sock s = kamak__sock_open(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == KAMAK__BAD_SOCK) {
+        return KAMAK__BAD_SOCK;
     }
     int one = 1;
 #if defined(_WIN32)
@@ -455,82 +457,82 @@ static mcp__sock listen_at(uint16_t port, uint16_t *bound)
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    mcp__socklen len = (mcp__socklen)sizeof a;
+    kamak__socklen len = (kamak__socklen)sizeof a;
     if (bind(s, (struct sockaddr *)&a, len) != 0 || listen(s, 16) != 0 ||
-        !mcp__sock_nonblocking(s) || getsockname(s, (struct sockaddr *)&a, &len) != 0) {
-        mcp__sock_close(s);
-        return MCP__BAD_SOCK;
+        !kamak__sock_nonblocking(s) || getsockname(s, (struct sockaddr *)&a, &len) != 0) {
+        kamak__sock_close(s);
+        return KAMAK__BAD_SOCK;
     }
     *bound = ntohs(a.sin_port);
     return s;
 }
 
-mcp_status mcp_oauth_loopback_create(const mcp_oauth_loopback_options *options,
-                                     mcp_oauth_loopback **out)
+kamak_status kamak_oauth_loopback_create(const kamak_oauth_loopback_options *options,
+                                         kamak_oauth_loopback **out)
 {
     if (out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     *out = NULL;
-    mcp_oauth_loopback_options o = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+    kamak_oauth_loopback_options o = KAMAK_OAUTH_LOOPBACK_OPTIONS_INIT;
     if (options != NULL) {
-        if (!MCP__OPTS_VALID(options, mcp_oauth_loopback_options)) {
-            return MCP__OPTS_ERROR(options, mcp_oauth_loopback_options);
+        if (!KAMAK__OPTS_VALID(options, kamak_oauth_loopback_options)) {
+            return KAMAK__OPTS_ERROR(options, kamak_oauth_loopback_options);
         }
         memcpy(&o, options, options->struct_size);
     }
     const char *path = o.path != NULL ? o.path : "/callback";
     if (!path_valid(path)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
-    const mcp_allocator *a = mcp_allocator_default();
-    mcp_oauth_loopback *lb = mcp__calloc(a, 1, sizeof *lb);
+    const kamak_allocator *a = kamak_allocator_default();
+    kamak_oauth_loopback *lb = kamak__calloc(a, 1, sizeof *lb);
     if (lb == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     lb->alloc = a;
-    lb->lfd = lb->wake_r = lb->wake_w = MCP__BAD_SOCK;
+    lb->lfd = lb->wake_r = lb->wake_w = KAMAK__BAD_SOCK;
     for (size_t i = 0; i < LB_MAX_CONNS; i++) {
-        lb->conns[i].s = MCP__BAD_SOCK;
+        lb->conns[i].s = KAMAK__BAD_SOCK;
     }
-    mcp__atomic_store(&lb->cancelled, 0);
+    kamak__atomic_store(&lb->cancelled, 0);
     lb->timeout_ms = o.timeout_ms != 0 ? o.timeout_ms : LB_DEFAULT_TIMEOUT_MS;
     lb->open_url = o.open_url;
     lb->user = o.user;
-    mcp_status st = MCP_OK;
+    kamak_status st = KAMAK_OK;
 #if defined(_WIN32)
     WSADATA wsa;
     lb->wsa = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
-    st = lb->wsa ? MCP_OK : MCP_ERR_IO;
+    st = lb->wsa ? KAMAK_OK : KAMAK_ERR_IO;
 #endif
     uint16_t port = 0;
-    if (st == MCP_OK && !mcp__wake_pair(&lb->wake_r, &lb->wake_w)) {
-        st = MCP_ERR_IO;
+    if (st == KAMAK_OK && !kamak__wake_pair(&lb->wake_r, &lb->wake_w)) {
+        st = KAMAK_ERR_IO;
     }
-    if (st == MCP_OK) {
+    if (st == KAMAK_OK) {
         lb->lfd = listen_at(o.port, &port);
-        st = lb->lfd != MCP__BAD_SOCK ? MCP_OK : MCP_ERR_IO;
+        st = lb->lfd != KAMAK__BAD_SOCK ? KAMAK_OK : KAMAK_ERR_IO;
     }
-    if (st == MCP_OK) {
+    if (st == KAMAK_OK) {
         (void)snprintf(lb->host, sizeof lb->host, "127.0.0.1:%u", (unsigned)port);
         lb->path = dup_cstr(a, path);
         size_t n = 7 + strlen(lb->host) + strlen(path) + 1;
-        lb->redirect_uri = mcp__malloc(a, n);
+        lb->redirect_uri = kamak__malloc(a, n);
         if (lb->path == NULL || lb->redirect_uri == NULL) {
-            st = MCP_ERR_NO_MEMORY;
+            st = KAMAK_ERR_NO_MEMORY;
         } else {
             (void)snprintf(lb->redirect_uri, n, "http://%s%s", lb->host, path);
         }
     }
-    if (st != MCP_OK) {
-        mcp_oauth_loopback_destroy(lb);
+    if (st != KAMAK_OK) {
+        kamak_oauth_loopback_destroy(lb);
         return st;
     }
     *out = lb;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-void mcp_oauth_loopback_destroy(mcp_oauth_loopback *lb)
+void kamak_oauth_loopback_destroy(kamak_oauth_loopback *lb)
 {
     if (lb == NULL) {
         return;
@@ -538,96 +540,96 @@ void mcp_oauth_loopback_destroy(mcp_oauth_loopback *lb)
     for (size_t i = 0; i < LB_MAX_CONNS; i++) {
         conn_close(&lb->conns[i]);
     }
-    mcp__sock_close(lb->lfd);
-    mcp__sock_close(lb->wake_r);
-    mcp__sock_close(lb->wake_w);
+    kamak__sock_close(lb->lfd);
+    kamak__sock_close(lb->wake_r);
+    kamak__sock_close(lb->wake_w);
 #if defined(_WIN32)
     if (lb->wsa) {
         WSACleanup();
     }
 #endif
-    mcp__free(lb->alloc, lb->path);
-    mcp__free(lb->alloc, lb->redirect_uri);
-    mcp__free(lb->alloc, lb);
+    kamak__free(lb->alloc, lb->path);
+    kamak__free(lb->alloc, lb->redirect_uri);
+    kamak__free(lb->alloc, lb);
 }
 
-const char *mcp_oauth_loopback_redirect_uri(const mcp_oauth_loopback *lb)
+const char *kamak_oauth_loopback_redirect_uri(const kamak_oauth_loopback *lb)
 {
     return lb != NULL ? lb->redirect_uri : NULL;
 }
 
-void mcp_oauth_loopback_cancel(mcp_oauth_loopback *lb)
+void kamak_oauth_loopback_cancel(kamak_oauth_loopback *lb)
 {
     if (lb == NULL) {
         return;
     }
-    mcp__atomic_store(&lb->cancelled, 1); /* before the wake-up, which the wait drains */
-    mcp__wake_send(lb->wake_w);
+    kamak__atomic_store(&lb->cancelled, 1); /* before the wake-up, which the wait drains */
+    kamak__wake_send(lb->wake_w);
 }
 
-mcp_status mcp_oauth_loopback_authorize(void *loopback, const char *url, const char *redirect_uri,
-                                        char *out, size_t cap)
+kamak_status kamak_oauth_loopback_authorize(void *loopback, const char *url,
+                                            const char *redirect_uri, char *out, size_t cap)
 {
-    mcp_oauth_loopback *lb = loopback;
+    kamak_oauth_loopback *lb = loopback;
     if (lb == NULL || url == NULL || redirect_uri == NULL || out == NULL || cap == 0) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     out[0] = '\0';
-    mcp_str state;
+    kamak_str state;
     if (strcmp(redirect_uri, lb->redirect_uri) != 0 ||
-        !query_value(query_of(mcp_str_from_cstr(url)), "state", &state) || state.len == 0) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        !query_value(query_of(kamak_str_from_cstr(url)), "state", &state) || state.len == 0) {
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     if (take_cancel(lb)) {
-        return MCP_ERR_CANCELLED;
+        return KAMAK_ERR_CANCELLED;
     }
-    mcp_status st =
-        lb->open_url != NULL ? lb->open_url(lb->user, url) : mcp_oauth_open_browser(url);
-    if (st != MCP_OK) {
+    kamak_status st =
+        lb->open_url != NULL ? lb->open_url(lb->user, url) : kamak_oauth_open_browser(url);
+    if (st != KAMAK_OK) {
         return st;
     }
-    uint64_t deadline = mcp__mono_ms() + lb->timeout_ms;
-    st = MCP_ERR_TIMEOUT;
+    uint64_t deadline = kamak__mono_ms() + lb->timeout_ms;
+    st = KAMAK_ERR_TIMEOUT;
     bool done = false;
     while (!done) {
         if (take_cancel(lb)) {
-            st = MCP_ERR_CANCELLED;
+            st = KAMAK_ERR_CANCELLED;
             break;
         }
-        uint64_t now = mcp__mono_ms();
+        uint64_t now = kamak__mono_ms();
         if (now >= deadline) {
             break;
         }
         uint64_t wake_at = deadline;
-        mcp__pollfd p[2 + LB_MAX_CONNS];
+        kamak__pollfd p[2 + LB_MAX_CONNS];
         size_t which[2 + LB_MAX_CONNS];
         size_t n = 0;
-        p[n++] = (mcp__pollfd){.fd = lb->wake_r, .events = POLLIN};
+        p[n++] = (kamak__pollfd){.fd = lb->wake_r, .events = POLLIN};
         for (size_t i = 0; i < LB_MAX_CONNS; i++) {
             lb_conn *c = &lb->conns[i];
-            if (c->s != MCP__BAD_SOCK && now >= c->deadline) {
+            if (c->s != KAMAK__BAD_SOCK && now >= c->deadline) {
                 conn_close(c); /* idle, or a request that never completes */
             }
-            if (c->s == MCP__BAD_SOCK) {
+            if (c->s == KAMAK__BAD_SOCK) {
                 continue;
             }
             wake_at = c->deadline < wake_at ? c->deadline : wake_at;
             which[n] = i;
-            p[n++] = (mcp__pollfd){.fd = c->s, .events = POLLIN};
+            p[n++] = (kamak__pollfd){.fd = c->s, .events = POLLIN};
         }
         size_t lidx = n;
-        p[n++] = (mcp__pollfd){.fd = lb->lfd, .events = POLLIN};
+        p[n++] = (kamak__pollfd){.fd = lb->lfd, .events = POLLIN};
         uint64_t wait = wake_at - now;
-        int r = mcp__poll(p, (unsigned)n, wait > INT_MAX ? INT_MAX : (int)wait);
+        int r = kamak__poll(p, (unsigned)n, wait > INT_MAX ? INT_MAX : (int)wait);
         if (r < 0) {
-            if (mcp__sock_would_block()) { /* EINTR */
+            if (kamak__sock_would_block()) { /* EINTR */
                 continue;
             }
-            st = MCP_ERR_IO;
+            st = KAMAK_ERR_IO;
             break;
         }
         if ((p[0].revents & POLLIN) != 0) {
-            mcp__wake_drain(lb->wake_r); /* a cancellation: seen at the top */
+            kamak__wake_drain(lb->wake_r); /* a cancellation: seen at the top */
         }
         for (size_t k = 1; k < n && !done; k++) {
             if (k == lidx || p[k].revents == 0) {
@@ -636,14 +638,14 @@ mcp_status mcp_oauth_loopback_authorize(void *loopback, const char *url, const c
             done = on_readable(lb, &lb->conns[which[k]], state, out, cap, &st);
         }
         if (!done && (p[lidx].revents & POLLIN) != 0 && !accept_pending(lb)) {
-            st = MCP_ERR_IO;
+            st = KAMAK_ERR_IO;
             break;
         }
     }
     for (size_t i = 0; i < LB_MAX_CONNS; i++) {
         conn_close(&lb->conns[i]);
     }
-    if (st != MCP_OK) {
+    if (st != KAMAK_OK) {
         out[0] = '\0';
     }
     return st;
@@ -658,9 +660,9 @@ static bool browser_url_valid(const char *url)
         return false;
     }
     size_t scheme = 0;
-    if (n > 8 && mcp__http_ieq((mcp_str){url, 8}, MCP_STR("https://"))) {
+    if (n > 8 && kamak__http_ieq((kamak_str){url, 8}, KAMAK_STR("https://"))) {
         scheme = 8;
-    } else if (n > 7 && mcp__http_ieq((mcp_str){url, 7}, MCP_STR("http://"))) {
+    } else if (n > 7 && kamak__http_ieq((kamak_str){url, 7}, KAMAK_STR("http://"))) {
         scheme = 7;
     } else {
         return false;
@@ -713,20 +715,20 @@ static bool launcher_found(const char *name)
 }
 #endif
 
-mcp_status mcp_oauth_open_browser(const char *url)
+kamak_status kamak_oauth_open_browser(const char *url)
 {
     if (url == NULL || !browser_url_valid(url)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
 #if defined(_WIN32)
     int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, NULL, 0);
     if (wn <= 0) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
-    const mcp_allocator *a = mcp_allocator_default();
-    wchar_t *w = mcp__malloc(a, (size_t)wn * sizeof *w);
+    const kamak_allocator *a = kamak_allocator_default();
+    wchar_t *w = kamak__malloc(a, (size_t)wn * sizeof *w);
     if (w == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     (void)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, w, wn);
     /* Some protocol handlers use COM; ShellExecute should run with it initialized. */
@@ -735,8 +737,8 @@ mcp_status mcp_oauth_open_browser(const char *url)
     if (SUCCEEDED(co)) {
         CoUninitialize();
     }
-    mcp__free(a, w);
-    return (INT_PTR)h > 32 ? MCP_OK : MCP_ERR_IO;
+    kamak__free(a, w);
+    return (INT_PTR)h > 32 ? KAMAK_OK : KAMAK_ERR_IO;
 #else
     /*
      * A shell starts the launcher in the background and exits at once, so the
@@ -749,7 +751,7 @@ mcp_status mcp_oauth_open_browser(const char *url)
     static const char launcher[] = "xdg-open";
 #  endif
     if (!launcher_found(launcher)) {
-        return MCP_ERR_UNSUPPORTED; /* known before spawning: exit codes are lost when the
+        return KAMAK_ERR_UNSUPPORTED; /* known before spawning: exit codes are lost when the
                                        application ignores SIGCHLD */
     }
     static const char script[] = "command -v \"$0\" >/dev/null 2>&1 || exit 127; "
@@ -760,7 +762,7 @@ mcp_status mcp_oauth_open_browser(const char *url)
     memcpy((void *)&argv, (const void *)&ap, sizeof argv); /* posix_spawn does not write it */
     posix_spawnattr_t attr;
     if (posix_spawnattr_init(&attr) != 0) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     sigset_t def;
     sigset_t none;
@@ -775,7 +777,7 @@ mcp_status mcp_oauth_open_browser(const char *url)
     e = e != 0 ? e : posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, LB_ENVIRON);
     posix_spawnattr_destroy(&attr);
     if (e != 0) {
-        return MCP_ERR_IO;
+        return KAMAK_ERR_IO;
     }
     int status = 0;
     pid_t w;
@@ -783,11 +785,11 @@ mcp_status mcp_oauth_open_browser(const char *url)
         w = waitpid(pid, &status, 0);
     } while (w < 0 && errno == EINTR);
     if (w < 0) {
-        return errno == ECHILD ? MCP_OK : MCP_ERR_IO; /* SIGCHLD ignored: reaped already */
+        return errno == ECHILD ? KAMAK_OK : KAMAK_ERR_IO; /* SIGCHLD ignored: reaped already */
     }
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        return MCP_OK;
+        return KAMAK_OK;
     }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 127 ? MCP_ERR_UNSUPPORTED : MCP_ERR_IO;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 127 ? KAMAK_ERR_UNSUPPORTED : KAMAK_ERR_IO;
 #endif
 }

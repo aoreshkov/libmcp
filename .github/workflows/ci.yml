@@ -54,7 +54,7 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-multilib g++-multilib
       # Without the HTTP client: the runner has no 32-bit libcurl.
-      - run: cmake --preset dev -DMCP_WITH_CURL=OFF
+      - run: cmake --preset dev -DKAMAK_WITH_CURL=OFF
       - run: cmake --build --preset dev
       - run: ctest --preset dev
 
@@ -128,7 +128,7 @@ jobs:
       # Cross-compiled on an x64 runner, which cannot run ARM64 binaries:
       # this job checks that the library, tests and examples build for
       # ARM64. There is no ARM64 libcurl here, so the HTTP client is off.
-      - run: cmake --preset msvc -DMCP_WITH_CURL=OFF
+      - run: cmake --preset msvc -DKAMAK_WITH_CURL=OFF
       - run: cmake --build --preset msvc
 
   windows-clang-cl:
@@ -178,7 +178,7 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y ninja-build
-      - run: cmake --preset dev -DMCP_BUILD_TESTS=OFF
+      - run: cmake --preset dev -DKAMAK_BUILD_TESTS=OFF
       - run: cmake --build --preset dev --target hello_stdio_server
       - name: Install the pinned TypeScript client (no lifecycle scripts)
         working-directory: tests/interop/ts-client
@@ -196,7 +196,7 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y ninja-build
-      - run: cmake --preset dev -DMCP_BUILD_TESTS=OFF
+      - run: cmake --preset dev -DKAMAK_BUILD_TESTS=OFF
       - run: cmake --build --preset dev --target everything_server
       - name: Install the pinned conformance suite (no lifecycle scripts)
         working-directory: tests/conformance
@@ -219,7 +219,7 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev
-      - run: cmake --preset dev -DMCP_BUILD_TESTS=OFF -DMCP_WITH_CURL=ON
+      - run: cmake --preset dev -DKAMAK_BUILD_TESTS=OFF -DKAMAK_WITH_CURL=ON
       - run: cmake --build --preset dev --target everything_client
       - name: Install the pinned conformance suite (no lifecycle scripts)
         working-directory: tests/conformance

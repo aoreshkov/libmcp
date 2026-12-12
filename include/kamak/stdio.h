@@ -9,47 +9,48 @@
  * flight, waits for them to complete and returns.
  *
  * On POSIX systems a client that closes its end of the output pipe raises
- * SIGPIPE; ignore it (`signal(SIGPIPE, SIG_IGN)`) to get #MCP_ERR_IO instead.
+ * SIGPIPE; ignore it (`signal(SIGPIPE, SIG_IGN)`) to get #KAMAK_ERR_IO instead.
  */
-#ifndef MCP_STDIO_H
-#define MCP_STDIO_H
+#ifndef KAMAK_STDIO_H
+#define KAMAK_STDIO_H
 
-#include "mcp/client.h"
-#include "mcp/server.h"
+#include "kamak/client.h"
+#include "kamak/server.h"
 
-MCP_BEGIN_DECLS
+KAMAK_BEGIN_DECLS
 
-/** Options for mcp_stdio_serve(). */
-typedef struct mcp_stdio_options {
-    uint32_t struct_size; /**< sizeof(mcp_stdio_options); set by the INIT macro. */
+/** Options for kamak_stdio_serve(). */
+typedef struct kamak_stdio_options {
+    uint32_t struct_size; /**< sizeof(kamak_stdio_options); set by the INIT macro. */
     /**
      * Reads up to @p cap bytes into @p buf and stores the count in @p got
      * (0 at end of input). NULL: standard input.
      */
-    mcp_status (*read_fn)(void *user, void *buf, size_t cap, size_t *got);
+    kamak_status (*read_fn)(void *user, void *buf, size_t cap, size_t *got);
     /** Writes all @p len bytes. NULL: standard output. Called under a lock. */
-    mcp_status (*write_fn)(void *user, const void *buf, size_t len);
+    kamak_status (*write_fn)(void *user, const void *buf, size_t len);
     void *io_user; /**< Passed to @ref read_fn and @ref write_fn. */
     /** Longest accepted line. 0: 4 MiB. Longer lines are answered with -32600. */
     size_t max_line_bytes;
-} mcp_stdio_options;
+} kamak_stdio_options;
 
-/** Initializes an ::mcp_stdio_options with its defaults. */
-#define MCP_STDIO_OPTIONS_INIT MCP_STRUCT_INIT(mcp_stdio_options)
+/** Initializes an ::kamak_stdio_options with its defaults. */
+#define KAMAK_STDIO_OPTIONS_INIT KAMAK_STRUCT_INIT(kamak_stdio_options)
 
 /**
  * Serves @p srv (already started) until end of input. @p options may be NULL.
- * Returns #MCP_OK at end of input, #MCP_ERR_IO if reading or writing failed.
+ * Returns #KAMAK_OK at end of input, #KAMAK_ERR_IO if reading or writing failed.
  */
-MCP_NODISCARD MCP_API mcp_status mcp_stdio_serve(mcp_server *srv, const mcp_stdio_options *options);
+KAMAK_NODISCARD KAMAK_API kamak_status kamak_stdio_serve(kamak_server *srv,
+                                                         const kamak_stdio_options *options);
 
 /* ------------------------------------------------------------------------- */
 /* Client side: launch a server process                                      */
 /* ------------------------------------------------------------------------- */
 
-/** Options for mcp_stdio_client_transport_create(). */
-typedef struct mcp_stdio_client_options {
-    uint32_t struct_size; /**< sizeof(mcp_stdio_client_options); set by the INIT macro. */
+/** Options for kamak_stdio_client_transport_create(). */
+typedef struct kamak_stdio_client_options {
+    uint32_t struct_size; /**< sizeof(kamak_stdio_client_options); set by the INIT macro. */
     /**
      * The server command: a NULL-terminated argument vector of UTF-8
      * strings. A bare argv[0] is looked up in the client's PATH; one with a
@@ -59,7 +60,7 @@ typedef struct mcp_stdio_client_options {
      * Windows: ".exe" is tried first when argv[0] has no extension, and the
      * current directory is not searched. The arguments are quoted for the
      * Microsoft C runtime's parser, which most programs use. Batch files
-     * (.bat, .cmd) are refused with #MCP_ERR_UNSUPPORTED, because cmd.exe
+     * (.bat, .cmd) are refused with #KAMAK_ERR_UNSUPPORTED, because cmd.exe
      * would parse their arguments again; launch a wrapper such as
      * `npx.cmd` through its interpreter (for example `node` with the
      * script's path) instead.
@@ -70,7 +71,7 @@ typedef struct mcp_stdio_client_options {
      * Working directory. NULL: inherit. POSIX needs
      * posix_spawn_file_actions_addchdir_np() (glibc 2.29, musl 1.1.24,
      * FreeBSD 13.1, macOS 10.15 or later); without it, creating the
-     * transport with a working directory fails with #MCP_ERR_UNSUPPORTED.
+     * transport with a working directory fails with #KAMAK_ERR_UNSUPPORTED.
      */
     const char *cwd;
     bool discard_stderr; /**< Default: the server inherits the client's stderr. */
@@ -90,40 +91,40 @@ typedef struct mcp_stdio_client_options {
      */
     int read_fd;
     int write_fd; /**< See @ref read_fd. */
-} mcp_stdio_client_options;
+} kamak_stdio_client_options;
 
-/** Initializes an ::mcp_stdio_client_options with its defaults. */
-#define MCP_STDIO_CLIENT_OPTIONS_INIT                                                              \
-    MCP_STRUCT_INIT2(mcp_stdio_client_options, read_fd, -1, write_fd, -1)
+/** Initializes an ::kamak_stdio_client_options with its defaults. */
+#define KAMAK_STDIO_CLIENT_OPTIONS_INIT                                                            \
+    KAMAK_STRUCT_INIT2(kamak_stdio_client_options, read_fd, -1, write_fd, -1)
 
 /**
- * Launches the server and returns a transport for mcp_client_create(). Set
- * @p out to #MCP_CLIENT_TRANSPORT_INIT first. The client sends newline-delimited messages on the
+ * Launches the server and returns a transport for kamak_client_create(). Set
+ * @p out to #KAMAK_CLIENT_TRANSPORT_INIT first. The client sends newline-delimited messages on the
  * server's stdin and reads its stdout. Destroying the client closes stdin, waits, then terminates
  * the server.
  *
  * Messages the server has not yet read are queued, up to 32 MiB; beyond that,
- * sending fails with #MCP_ERR_LIMIT_EXCEEDED. If the server stops reading its
- * stdin, sends fail with #MCP_ERR_IO, but its output is still read until it
+ * sending fails with #KAMAK_ERR_LIMIT_EXCEEDED. If the server stops reading its
+ * stdin, sends fail with #KAMAK_ERR_IO, but its output is still read until it
  * closes its stdout, so answers it wrote before arrive.
  *
  * On Windows the server runs in a Job Object, where the system allows one,
  * that is killed when the client is destroyed or exits, so processes the
  * server started end with it. Descriptor mode is not available there
- * (#MCP_ERR_UNSUPPORTED).
+ * (#KAMAK_ERR_UNSUPPORTED).
  *
  * On systems without pipe2(), such as macOS, a process that another thread
  * starts during this call may inherit the server's pipes, and the server then
  * does not see its stdin close until that process ends too. Do not start
  * processes concurrently there.
  *
- * Returns #MCP_ERR_NOT_FOUND if the program or the working directory does
+ * Returns #KAMAK_ERR_NOT_FOUND if the program or the working directory does
  * not exist. POSIX may instead report a missing program when the first
- * request fails with #MCP_ERR_IO.
+ * request fails with #KAMAK_ERR_IO.
  */
-MCP_NODISCARD MCP_API mcp_status mcp_stdio_client_transport_create(
-    const mcp_stdio_client_options *options, mcp_client_transport *out);
+KAMAK_NODISCARD KAMAK_API kamak_status kamak_stdio_client_transport_create(
+    const kamak_stdio_client_options *options, kamak_client_transport *out);
 
-MCP_END_DECLS
+KAMAK_END_DECLS
 
-#endif /* MCP_STDIO_H */
+#endif /* KAMAK_STDIO_H */

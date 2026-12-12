@@ -1,19 +1,19 @@
-# Deploying a libmcp HTTP server
+# Deploying a libkamak HTTP server
 
-libmcp's built-in HTTP/1.1 server (`mcp_http_serve()`, `include/mcp/http.h`) is
+libkamak's built-in HTTP/1.1 server (`kamak_http_serve()`, `include/kamak/http.h`) is
 meant to run **behind a reverse proxy**. The proxy terminates TLS, speaks HTTP/2
-or HTTP/3 to clients, and enforces connection limits. libmcp handles the MCP
+or HTTP/3 to clients, and enforces connection limits. libkamak handles the MCP
 transport rules and holds its HTTP parser to a strict standard (see
 [Security properties](#security-properties)).
 
 ```text
-client ──TLS, h2──▶ proxy ──HTTP/1.1, loopback──▶ libmcp (127.0.0.1:3001/mcp)
+client ──TLS, h2──▶ proxy ──HTTP/1.1, loopback──▶ libkamak (127.0.0.1:3001/mcp)
 ```
 
 ## Server settings
 
 ```c
-mcp_http_server_options o = MCP_HTTP_SERVER_OPTIONS_INIT;
+kamak_http_server_options o = KAMAK_HTTP_SERVER_OPTIONS_INIT;
 o.host = "127.0.0.1";            /* default; never expose the built-in server directly */
 o.port = 3001;
 o.path = "/mcp";                 /* default */
@@ -21,26 +21,26 @@ o.healthz = true;                /* GET /healthz → 200, for the proxy's health
 
 /* The public names clients use, for DNS-rebinding protection (Host) and
    browser access (Origin). Without these, only loopback names are accepted. */
-static const mcp_str hosts[]   = {MCP_STR_INIT("mcp.example.com")};
-static const mcp_str origins[] = {MCP_STR_INIT("https://app.example.com")};
-mcp_http_options http = MCP_HTTP_OPTIONS_INIT;  /* copied by mcp_http_server_create */
+static const kamak_str hosts[]   = {KAMAK_STR_INIT("mcp.example.com")};
+static const kamak_str origins[] = {KAMAK_STR_INIT("https://app.example.com")};
+kamak_http_options http = KAMAK_HTTP_OPTIONS_INIT;  /* copied by kamak_http_server_create */
 http.allowed_hosts = hosts;
 http.allowed_host_count = 1;
 http.allowed_origins = origins;
 http.allowed_origin_count = 1;
 o.http = &http;
 
-mcp_http_server *hs;
-if (mcp_http_server_create(srv, &o, &hs) == MCP_OK) {
-    /* mcp_http_server_stop(hs) from a SIGTERM handler drains gracefully. */
-    (void)mcp_http_server_run(hs);
-    mcp_http_server_destroy(hs);
+kamak_http_server *hs;
+if (kamak_http_server_create(srv, &o, &hs) == KAMAK_OK) {
+    /* kamak_http_server_stop(hs) from a SIGTERM handler drains gracefully. */
+    (void)kamak_http_server_run(hs);
+    kamak_http_server_destroy(hs);
 }
 ```
 
 | Option | Default | Notes |
 |---|---|---|
-| `workers` | 4 | Threads that run handlers. A blocking tool holds one thread; defer slow work (`MCP_PENDING`) instead. Streams and subscriptions hold no thread. |
+| `workers` | 4 | Threads that run handlers. A blocking tool holds one thread; defer slow work (`KAMAK_PENDING`) instead. Streams and subscriptions hold no thread. |
 | `max_connections` | 256 | Further connections wait in the kernel backlog. Each open SSE stream holds one connection. |
 | `max_header_bytes` | 16 KiB | Request line and header fields. Beyond this: `431` (or `414` for the line). |
 | `http.max_body_bytes` | 4 MiB | Larger bodies get `413` before they are read. |
@@ -58,11 +58,11 @@ Set `allowed_hosts` to `"*"` only if the proxy validates `Host` itself.
 1. **Stop buffering responses.** MCP answers a request either with
    `application/json` or with a `text/event-stream` stream that carries
    progress, log messages and, for `subscriptions/listen`, notifications for as
-   long as the client listens. libmcp sends `X-Accel-Buffering: no` and
+   long as the client listens. libkamak sends `X-Accel-Buffering: no` and
    `Cache-Control: no-cache` on streams, but turn buffering off explicitly as
    well.
 2. **Keep long reads open.** A `subscriptions/listen` stream stays idle between
-   notifications; libmcp writes a comment line every `sse_keepalive_ms`. Set
+   notifications; libkamak writes a comment line every `sse_keepalive_ms`. Set
    the proxy's read timeout to well above that interval.
 3. **Pass client disconnects through.** On Streamable HTTP, closing the
    response stream *is* the cancellation of the request (there is no
@@ -201,13 +201,13 @@ instance can serve any request, so round-robin load balancing works without
 sticky sessions. Three things need care:
 
 - **Multi round-trip state.** `requestState` is sealed with the server's key.
-  Give every instance the same key ring (`mcp_server_options.state_keys`),
+  Give every instance the same key ring (`kamak_server_options.state_keys`),
   otherwise a retry that reaches another instance fails with `-32602`. Rotate
   keys by prepending a new key and keeping the old one until
   `state_ttl_ms` has passed.
 - **Subscriptions.** A `subscriptions/listen` stream lives on one instance.
-  Call `mcp_server_notify_list_changed()` and
-  `mcp_server_notify_resource_updated()` on every instance (for example from a
+  Call `kamak_server_notify_list_changed()` and
+  `kamak_server_notify_resource_updated()` on every instance (for example from a
   shared message bus) so that every subscriber is notified.
 - **Tasks.** The Tasks extension keeps its tasks in the memory of the instance
   that created them, and `tasks/get`, `tasks/update` and `tasks/cancel` for a
@@ -216,16 +216,16 @@ sticky sessions. Three things need care:
   the method in `Mcp-Method`), so a balancer that records which instance
   answered a `tools/call` with a task can route on it. Without such routing,
   serve task-capable tools from a single instance. On a server with more than
-  one user, set `mcp_task_options.max_tasks_per_principal`: `max_tasks` (1024)
+  one user, set `kamak_task_options.max_tasks_per_principal`: `max_tasks` (1024)
   is shared by all callers, and a finished task counts until its TTL passes.
 
 ## Embedding the adapter instead
 
 If the application already has an HTTP server or event loop, use the adapter
-(`mcp_http_endpoint_create()`, `mcp_http_handle()`) instead of the built-in
+(`kamak_http_endpoint_create()`, `kamak_http_handle()`) instead of the built-in
 server. Pass each request on the MCP path with its method, headers and complete
-body. Answer through an `mcp_http_responder` that flushes writes for streamed
-responses. Call `mcp_http_exchange_close()` when the client disconnects. Every
+body. Answer through an `kamak_http_responder` that flushes writes for streamed
+responses. Call `kamak_http_exchange_close()` when the client disconnects. Every
 transport rule above (status codes, `202` for notifications, JSON or SSE,
 `Host`/`Origin` checks) is applied by the adapter.
 

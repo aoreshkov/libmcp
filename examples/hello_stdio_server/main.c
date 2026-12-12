@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * A small MCP server over stdio showing every server feature of libmcp:
+ * A small MCP server over stdio showing every server feature of libkamak:
  * tools (text, structured output, tool errors, multi round-trip elicitation,
  * progress, logging), a resource, a resource template, a prompt and
  * completions.
@@ -15,7 +15,7 @@
  * in new servers). This example keeps it because the wire tests check the
  * messages it sends; the define silences the deprecation warnings.
  */
-#define MCP_NO_DEPRECATION_WARNINGS
+#define KAMAK_NO_DEPRECATION_WARNINGS
 
 #include <stdio.h>
 #include <string.h>
@@ -29,7 +29,7 @@
 #  include <time.h>
 #endif
 
-#include "mcp/mcp.h"
+#include "kamak/kamak.h"
 
 /* Stands in for real work. */
 static void work_ms(unsigned ms)
@@ -46,261 +46,265 @@ static void work_ms(unsigned ms)
    the buffer when the text was cut. Never send that many bytes: refuse a cut
    text instead, so neither stack memory nor a split character reaches the
    client. */
-static mcp_status formatted(mcp_call *call, const char *buf, size_t cap, int n, mcp_str *out)
+static kamak_status formatted(kamak_call *call, const char *buf, size_t cap, int n, kamak_str *out)
 {
     bool cut = n < 0 || (size_t)n >= cap;
-    *out = (mcp_str){buf, cut ? 0 : (size_t)n};
-    return cut ? mcp_call_fail(call, MCP_RPC_INVALID_PARAMS, MCP_STR("Input too long"), NULL)
-               : MCP_OK;
+    *out = (kamak_str){buf, cut ? 0 : (size_t)n};
+    return cut ? kamak_call_fail(call, KAMAK_RPC_INVALID_PARAMS, KAMAK_STR("Input too long"), NULL)
+               : KAMAK_OK;
 }
 
-static mcp_status tool_echo(mcp_call *call, void *user)
+static kamak_status tool_echo(kamak_call *call, void *user)
 {
     (void)user;
-    mcp_str text = MCP_STR("");
-    const mcp_json *v = mcp_json_obj_get(mcp_call_arguments(call), MCP_STR("text"));
-    if (v == NULL || mcp_json_get_string(v, &text) != MCP_OK) {
+    kamak_str text = KAMAK_STR("");
+    const kamak_json *v = kamak_json_obj_get(kamak_call_arguments(call), KAMAK_STR("text"));
+    if (v == NULL || kamak_json_get_string(v, &text) != KAMAK_OK) {
         /* A tool execution error: reported to the model, which can fix the call. */
-        if (mcp_call_add_text(call, MCP_STR("missing string argument 'text'")) != MCP_OK) {
-            return MCP_ERR_NO_MEMORY;
+        if (kamak_call_add_text(call, KAMAK_STR("missing string argument 'text'")) != KAMAK_OK) {
+            return KAMAK_ERR_NO_MEMORY;
         }
-        return mcp_call_set_tool_error(call, true);
+        return kamak_call_set_tool_error(call, true);
     }
-    return mcp_call_add_text(call, text);
+    return kamak_call_add_text(call, text);
 }
 
-static mcp_status tool_add(mcp_call *call, void *user)
+static kamak_status tool_add(kamak_call *call, void *user)
 {
     (void)user;
     int64_t a = 0;
     int64_t b = 0;
-    const mcp_json *args = mcp_call_arguments(call);
-    if (mcp_json_get_int64(mcp_json_obj_get(args, MCP_STR("a")), &a) != MCP_OK ||
-        mcp_json_get_int64(mcp_json_obj_get(args, MCP_STR("b")), &b) != MCP_OK) {
-        if (mcp_call_add_text(call, MCP_STR("a and b must be integers")) != MCP_OK) {
-            return MCP_ERR_NO_MEMORY;
+    const kamak_json *args = kamak_call_arguments(call);
+    if (kamak_json_get_int64(kamak_json_obj_get(args, KAMAK_STR("a")), &a) != KAMAK_OK ||
+        kamak_json_get_int64(kamak_json_obj_get(args, KAMAK_STR("b")), &b) != KAMAK_OK) {
+        if (kamak_call_add_text(call, KAMAK_STR("a and b must be integers")) != KAMAK_OK) {
+            return KAMAK_ERR_NO_MEMORY;
         }
-        return mcp_call_set_tool_error(call, true);
+        return kamak_call_set_tool_error(call, true);
     }
-    mcp_json_builder *jb = mcp_call_builder(call);
-    mcp_json_mut *out = mcp_json_mut_object(jb);
-    if (mcp_json_mut_obj_put(jb, out, MCP_STR("sum"), mcp_json_mut_int64(jb, a + b)) != MCP_OK) {
-        return MCP_ERR_NO_MEMORY;
+    kamak_json_builder *jb = kamak_call_builder(call);
+    kamak_json_mut *out = kamak_json_mut_object(jb);
+    if (kamak_json_mut_obj_put(jb, out, KAMAK_STR("sum"), kamak_json_mut_int64(jb, a + b)) !=
+        KAMAK_OK) {
+        return KAMAK_ERR_NO_MEMORY;
     }
-    return mcp_call_set_structured(call, out); /* the engine adds the text fallback */
+    return kamak_call_set_structured(call, out); /* the engine adds the text fallback */
 }
 
 /* Multi round-trip request: asks the user to confirm before "booking". */
-static mcp_status tool_book(mcp_call *call, void *user)
+static kamak_status tool_book(kamak_call *call, void *user)
 {
     (void)user;
-    const mcp_json *answer = mcp_call_input_response(call, MCP_STR("confirm"));
+    const kamak_json *answer = kamak_call_input_response(call, KAMAK_STR("confirm"));
     if (answer == NULL) {
-        mcp_json_builder *jb = mcp_call_builder(call);
-        mcp_json_mut *schema = mcp_json_mut_parse(
-            jb, MCP_STR("{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},"
-                        "\"required\":[\"ok\"]}"));
-        mcp_status st = mcp_call_request_elicitation(call, MCP_STR("confirm"),
-                                                     MCP_STR("Book the flight?"), schema);
-        if (st != MCP_OK) {
-            return st; /* MCP_ERR_UNSUPPORTED becomes a -32021 error */
+        kamak_json_builder *jb = kamak_call_builder(call);
+        kamak_json_mut *schema = kamak_json_mut_parse(
+            jb, KAMAK_STR("{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},"
+                          "\"required\":[\"ok\"]}"));
+        kamak_status st = kamak_call_request_elicitation(call, KAMAK_STR("confirm"),
+                                                         KAMAK_STR("Book the flight?"), schema);
+        if (st != KAMAK_OK) {
+            return st; /* KAMAK_ERR_UNSUPPORTED becomes a -32021 error */
         }
         static const char quote[] = "quote:EUR 120";
-        st = mcp_call_set_state(call, quote, sizeof quote - 1);
-        return st != MCP_OK ? st : MCP_INPUT_REQUIRED;
+        st = kamak_call_set_state(call, quote, sizeof quote - 1);
+        return st != KAMAK_OK ? st : KAMAK_INPUT_REQUIRED;
     }
     const void *state = NULL;
     size_t state_len = 0;
-    mcp_str action = MCP_STR("");
-    if (!mcp_call_state(call, &state, &state_len) ||
-        mcp_json_get_string(mcp_json_obj_get(answer, MCP_STR("action")), &action) != MCP_OK) {
-        return mcp_call_fail(call, MCP_RPC_INVALID_PARAMS, MCP_STR("missing confirmation"), NULL);
+    kamak_str action = KAMAK_STR("");
+    if (!kamak_call_state(call, &state, &state_len) ||
+        kamak_json_get_string(kamak_json_obj_get(answer, KAMAK_STR("action")), &action) !=
+            KAMAK_OK) {
+        return kamak_call_fail(call, KAMAK_RPC_INVALID_PARAMS, KAMAK_STR("missing confirmation"),
+                               NULL);
     }
-    if (!mcp_str_eq(action, MCP_STR("accept"))) {
-        return mcp_call_add_text(call, MCP_STR("Booking cancelled."));
+    if (!kamak_str_eq(action, KAMAK_STR("accept"))) {
+        return kamak_call_add_text(call, KAMAK_STR("Booking cancelled."));
     }
     char text[96];
     int n = snprintf(text, sizeof text, "Booked (%.*s).", (int)state_len, (const char *)state);
-    mcp_str out;
-    mcp_status st = formatted(call, text, sizeof text, n, &out);
-    return st != MCP_OK ? st : mcp_call_add_text(call, out);
+    kamak_str out;
+    kamak_status st = formatted(call, text, sizeof text, n, &out);
+    return st != KAMAK_OK ? st : kamak_call_add_text(call, out);
 }
 
-static mcp_status tool_slow(mcp_call *call, void *user)
+static kamak_status tool_slow(kamak_call *call, void *user)
 {
     (void)user;
     for (int i = 1; i <= 3; i++) {
-        if (mcp_call_is_cancelled(call)) {
-            return MCP_OK; /* the response is dropped anyway */
+        if (kamak_call_is_cancelled(call)) {
+            return KAMAK_OK; /* the response is dropped anyway */
         }
         work_ms(20);
-        if (mcp_call_progress(call, i, 3, MCP_STR("working")) != MCP_OK ||
-            mcp_call_log_text(call, MCP_LOG_INFO, MCP_STR("slow"), MCP_STR("step done")) !=
-                MCP_OK) {
-            return MCP_ERR_INTERNAL;
+        if (kamak_call_progress(call, i, 3, KAMAK_STR("working")) != KAMAK_OK ||
+            kamak_call_log_text(call, KAMAK_LOG_INFO, KAMAK_STR("slow"), KAMAK_STR("step done")) !=
+                KAMAK_OK) {
+            return KAMAK_ERR_INTERNAL;
         }
     }
     work_ms(20); /* finishing up */
-    return mcp_call_add_text(call, MCP_STR("done"));
+    return kamak_call_add_text(call, KAMAK_STR("done"));
 }
 
-static mcp_status resource_info(mcp_call *call, void *user)
+static kamak_status resource_info(kamak_call *call, void *user)
 {
     (void)user;
-    return mcp_call_add_resource_text(call, mcp_call_name(call), MCP_STR("text/plain"),
-                                      MCP_STR("libmcp example server"));
+    return kamak_call_add_resource_text(call, kamak_call_name(call), KAMAK_STR("text/plain"),
+                                        KAMAK_STR("libkamak example server"));
 }
 
-static mcp_status resource_greeting(mcp_call *call, void *user)
+static kamak_status resource_greeting(kamak_call *call, void *user)
 {
     (void)user;
-    mcp_str name;
-    mcp_status st = mcp_call_uri_var(call, MCP_STR("name"), &name);
-    if (st != MCP_OK) {
+    kamak_str name;
+    kamak_status st = kamak_call_uri_var(call, KAMAK_STR("name"), &name);
+    if (st != KAMAK_OK) {
         return st;
     }
     char text[256];
     int n = snprintf(text, sizeof text, "Hello, %.*s!", (int)name.len, name.ptr);
-    mcp_str out;
+    kamak_str out;
     st = formatted(call, text, sizeof text, n, &out);
-    return st != MCP_OK
-               ? st
-               : mcp_call_add_resource_text(call, mcp_call_name(call), MCP_STR("text/plain"), out);
+    return st != KAMAK_OK ? st
+                          : kamak_call_add_resource_text(call, kamak_call_name(call),
+                                                         KAMAK_STR("text/plain"), out);
 }
 
-static mcp_status prompt_greet(mcp_call *call, void *user)
+static kamak_status prompt_greet(kamak_call *call, void *user)
 {
     (void)user;
-    mcp_str name = MCP_STR("");
-    if (mcp_json_get_string(mcp_json_obj_get(mcp_call_arguments(call), MCP_STR("name")), &name) !=
-        MCP_OK) {
-        return MCP_ERR_INTERNAL; /* the engine already checked that it is present */
+    kamak_str name = KAMAK_STR("");
+    if (kamak_json_get_string(kamak_json_obj_get(kamak_call_arguments(call), KAMAK_STR("name")),
+                              &name) != KAMAK_OK) {
+        return KAMAK_ERR_INTERNAL; /* the engine already checked that it is present */
     }
     char text[256];
     int n = snprintf(text, sizeof text, "Write a warm greeting for %.*s.", (int)name.len, name.ptr);
-    mcp_str out;
-    mcp_status st = formatted(call, text, sizeof text, n, &out);
-    if (st == MCP_OK) {
-        st = mcp_call_set_description(call, MCP_STR("A greeting prompt"));
+    kamak_str out;
+    kamak_status st = formatted(call, text, sizeof text, n, &out);
+    if (st == KAMAK_OK) {
+        st = kamak_call_set_description(call, KAMAK_STR("A greeting prompt"));
     }
-    return st != MCP_OK ? st : mcp_call_add_message_text(call, MCP_ROLE_USER, out);
+    return st != KAMAK_OK ? st : kamak_call_add_message_text(call, KAMAK_ROLE_USER, out);
 }
 
-static mcp_status complete(mcp_call *call, void *user)
+static kamak_status complete(kamak_call *call, void *user)
 {
     (void)user;
     static const char *const names[] = {"Ada", "Alan", "Grace", "Linus"};
-    mcp_str arg;
-    mcp_str prefix;
-    mcp_call_completion_argument(call, &arg, &prefix);
+    kamak_str arg;
+    kamak_str prefix;
+    kamak_call_completion_argument(call, &arg, &prefix);
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
-        mcp_str n = mcp_str_from_cstr(names[i]);
+        kamak_str n = kamak_str_from_cstr(names[i]);
         if (prefix.len <= n.len && memcmp(n.ptr, prefix.ptr, prefix.len) == 0) {
-            mcp_status st = mcp_call_add_completion(call, n);
-            if (st != MCP_OK) {
+            kamak_status st = kamak_call_add_completion(call, n);
+            if (st != KAMAK_OK) {
                 return st;
             }
         }
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-static mcp_status setup(mcp_server *srv)
+static kamak_status setup(kamak_server *srv)
 {
-    mcp_tool_def echo = MCP_TOOL_DEF_INIT;
-    echo.name = MCP_STR("echo");
-    echo.description = MCP_STR("Echoes the given text");
-    echo.input_schema = MCP_STR("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":"
-                                "\"string\"}},\"required\":[\"text\"]}");
-    echo.annotations.read_only = MCP_HINT_TRUE;
+    kamak_tool_def echo = KAMAK_TOOL_DEF_INIT;
+    echo.name = KAMAK_STR("echo");
+    echo.description = KAMAK_STR("Echoes the given text");
+    echo.input_schema = KAMAK_STR("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":"
+                                  "\"string\"}},\"required\":[\"text\"]}");
+    echo.annotations.read_only = KAMAK_HINT_TRUE;
     echo.fn = tool_echo;
-    mcp_status st = mcp_server_add_tool(srv, &echo);
+    kamak_status st = kamak_server_add_tool(srv, &echo);
 
-    mcp_tool_def add = MCP_TOOL_DEF_INIT;
-    add.name = MCP_STR("add");
-    add.title = MCP_STR("Add two integers");
-    add.input_schema = MCP_STR("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},"
-                               "\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"]}");
-    add.output_schema = MCP_STR("{\"type\":\"object\",\"properties\":{\"sum\":{\"type\":"
-                                "\"integer\"}},\"required\":[\"sum\"]}");
+    kamak_tool_def add = KAMAK_TOOL_DEF_INIT;
+    add.name = KAMAK_STR("add");
+    add.title = KAMAK_STR("Add two integers");
+    add.input_schema =
+        KAMAK_STR("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},"
+                  "\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"]}");
+    add.output_schema = KAMAK_STR("{\"type\":\"object\",\"properties\":{\"sum\":{\"type\":"
+                                  "\"integer\"}},\"required\":[\"sum\"]}");
     add.fn = tool_add;
-    if (st == MCP_OK) {
-        st = mcp_server_add_tool(srv, &add);
+    if (st == KAMAK_OK) {
+        st = kamak_server_add_tool(srv, &add);
     }
 
-    mcp_tool_def book = MCP_TOOL_DEF_INIT;
-    book.name = MCP_STR("book_flight");
-    book.description = MCP_STR("Books a flight after asking the user to confirm");
+    kamak_tool_def book = KAMAK_TOOL_DEF_INIT;
+    book.name = KAMAK_STR("book_flight");
+    book.description = KAMAK_STR("Books a flight after asking the user to confirm");
     book.fn = tool_book;
-    if (st == MCP_OK) {
-        st = mcp_server_add_tool(srv, &book);
+    if (st == KAMAK_OK) {
+        st = kamak_server_add_tool(srv, &book);
     }
 
-    mcp_tool_def slow = MCP_TOOL_DEF_INIT;
-    slow.name = MCP_STR("slow");
-    slow.description = MCP_STR("Reports progress and log messages");
+    kamak_tool_def slow = KAMAK_TOOL_DEF_INIT;
+    slow.name = KAMAK_STR("slow");
+    slow.description = KAMAK_STR("Reports progress and log messages");
     slow.fn = tool_slow;
-    if (st == MCP_OK) {
-        st = mcp_server_add_tool(srv, &slow);
+    if (st == KAMAK_OK) {
+        st = kamak_server_add_tool(srv, &slow);
     }
 
-    mcp_resource_def info = MCP_RESOURCE_DEF_INIT;
-    info.uri = MCP_STR("info://server");
-    info.name = MCP_STR("server-info");
-    info.mime_type = MCP_STR("text/plain");
+    kamak_resource_def info = KAMAK_RESOURCE_DEF_INIT;
+    info.uri = KAMAK_STR("info://server");
+    info.name = KAMAK_STR("server-info");
+    info.mime_type = KAMAK_STR("text/plain");
     info.fn = resource_info;
-    if (st == MCP_OK) {
-        st = mcp_server_add_resource(srv, &info);
+    if (st == KAMAK_OK) {
+        st = kamak_server_add_resource(srv, &info);
     }
 
-    mcp_resource_template_def greeting = MCP_RESOURCE_TEMPLATE_DEF_INIT;
-    greeting.uri_template = MCP_STR("greeting://{name}");
-    greeting.name = MCP_STR("greeting");
-    greeting.mime_type = MCP_STR("text/plain");
+    kamak_resource_template_def greeting = KAMAK_RESOURCE_TEMPLATE_DEF_INIT;
+    greeting.uri_template = KAMAK_STR("greeting://{name}");
+    greeting.name = KAMAK_STR("greeting");
+    greeting.mime_type = KAMAK_STR("text/plain");
     greeting.fn = resource_greeting;
-    if (st == MCP_OK) {
-        st = mcp_server_add_resource_template(srv, &greeting);
+    if (st == KAMAK_OK) {
+        st = kamak_server_add_resource_template(srv, &greeting);
     }
 
-    static const mcp_prompt_arg greet_args[] = {
-        {MCP_STR_INIT("name"), MCP_STR_INIT("Name"), MCP_STR_INIT("Who to greet"), true}};
-    mcp_prompt_def greet = MCP_PROMPT_DEF_INIT;
-    greet.name = MCP_STR("greet");
-    greet.description = MCP_STR("Greets someone");
+    static const kamak_prompt_arg greet_args[] = {
+        {KAMAK_STR_INIT("name"), KAMAK_STR_INIT("Name"), KAMAK_STR_INIT("Who to greet"), true}};
+    kamak_prompt_def greet = KAMAK_PROMPT_DEF_INIT;
+    greet.name = KAMAK_STR("greet");
+    greet.description = KAMAK_STR("Greets someone");
     greet.args = greet_args;
     greet.arg_count = 1;
     greet.fn = prompt_greet;
-    if (st == MCP_OK) {
-        st = mcp_server_add_prompt(srv, &greet);
+    if (st == KAMAK_OK) {
+        st = kamak_server_add_prompt(srv, &greet);
     }
-    if (st == MCP_OK) {
-        st = mcp_server_set_completion(srv, complete, NULL);
+    if (st == KAMAK_OK) {
+        st = kamak_server_set_completion(srv, complete, NULL);
     }
     return st;
 }
 
 int main(void)
 {
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    o.info.name = MCP_STR("hello-stdio-server");
-    o.info.version = MCP_STR("0.1.0");
-    o.instructions = MCP_STR("Example server for libmcp.");
+    kamak_server_options o = KAMAK_SERVER_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("hello-stdio-server");
+    o.info.version = KAMAK_STR("0.1.0");
+    o.instructions = KAMAK_STR("Example server for libkamak.");
     o.logging = true;
 
-    mcp_server *srv = NULL;
-    mcp_status st = mcp_server_create(&o, &srv);
-    if (st == MCP_OK) {
+    kamak_server *srv = NULL;
+    kamak_status st = kamak_server_create(&o, &srv);
+    if (st == KAMAK_OK) {
         st = setup(srv);
     }
-    if (st == MCP_OK) {
-        st = mcp_server_start(srv);
+    if (st == KAMAK_OK) {
+        st = kamak_server_start(srv);
     }
-    if (st == MCP_OK) {
-        st = mcp_stdio_serve(srv, NULL);
+    if (st == KAMAK_OK) {
+        st = kamak_stdio_serve(srv, NULL);
     }
-    mcp_server_destroy(srv);
-    if (st != MCP_OK) {
-        fprintf(stderr, "hello_stdio_server: %s\n", mcp_status_str(st));
+    kamak_server_destroy(srv);
+    if (st != KAMAK_OK) {
+        fprintf(stderr, "hello_stdio_server: %s\n", kamak_status_str(st));
         return 1;
     }
     return 0;

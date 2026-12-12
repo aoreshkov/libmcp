@@ -6,7 +6,7 @@
  * forms, UTF-16 surrogates (U+D800..U+DFFF), code points above U+10FFFF and
  * truncated sequences. An ASCII fast path handles 8 bytes at a time.
  */
-bool mcp_utf8_valid(mcp_str s)
+bool kamak_utf8_valid(kamak_str s)
 {
     const unsigned char *p = (const unsigned char *)s.ptr;
     size_t n = s.len;

@@ -19,40 +19,40 @@
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
 typedef struct log {
-    mcp__buf text;
+    kamak__buf text;
     size_t events;
 } log;
 
-static mcp_status on_event(void *user, mcp_str event, mcp_str d)
+static kamak_status on_event(void *user, kamak_str event, kamak_str d)
 {
     log *l = user;
     CHECK(event.len != 0);
     l->events++;
-    mcp_status st = mcp__buf_append(&l->text, event.ptr, event.len);
-    if (st == MCP_OK) {
-        st = mcp__buf_append_byte(&l->text, 0);
+    kamak_status st = kamak__buf_append(&l->text, event.ptr, event.len);
+    if (st == KAMAK_OK) {
+        st = kamak__buf_append_byte(&l->text, 0);
     }
-    if (st == MCP_OK) {
-        st = mcp__buf_append(&l->text, d.ptr, d.len);
+    if (st == KAMAK_OK) {
+        st = kamak__buf_append(&l->text, d.ptr, d.len);
     }
-    if (st == MCP_OK) {
-        st = mcp__buf_append_byte(&l->text, 0);
+    if (st == KAMAK_OK) {
+        st = kamak__buf_append_byte(&l->text, 0);
     }
     return st;
 }
 
-static mcp_status run(const char *p, size_t n, size_t chunk, log *l)
+static kamak_status run(const char *p, size_t n, size_t chunk, log *l)
 {
-    mcp__sse s;
-    mcp__sse_init(&s, NULL, 1024);
-    mcp__buf_init(&l->text, NULL, 0);
+    kamak__sse s;
+    kamak__sse_init(&s, NULL, 1024);
+    kamak__buf_init(&l->text, NULL, 0);
     l->events = 0;
-    mcp_status st = MCP_OK;
-    for (size_t i = 0; st == MCP_OK && i < n; i += chunk) {
+    kamak_status st = KAMAK_OK;
+    for (size_t i = 0; st == KAMAK_OK && i < n; i += chunk) {
         size_t len = n - i < chunk ? n - i : chunk;
-        st = mcp__sse_feed(&s, p + i, len, on_event, l);
+        st = kamak__sse_feed(&s, p + i, len, on_event, l);
     }
-    mcp__sse_dispose(&s);
+    kamak__sse_dispose(&s);
     return st;
 }
 
@@ -72,15 +72,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     log whole;
     log parts;
-    mcp_status a = run(p, n, n != 0 ? n : 1, &whole);
-    mcp_status b = run(p, n, chunk, &parts);
-    if (a == MCP_OK && b == MCP_OK) {
+    kamak_status a = run(p, n, n != 0 ? n : 1, &whole);
+    kamak_status b = run(p, n, chunk, &parts);
+    if (a == KAMAK_OK && b == KAMAK_OK) {
         CHECK(whole.events == parts.events);
         CHECK(whole.text.len == parts.text.len);
         CHECK(whole.text.len == 0 || memcmp(whole.text.data, parts.text.data, whole.text.len) == 0);
     }
-    mcp__buf_dispose(&whole.text);
-    mcp__buf_dispose(&parts.text);
+    kamak__buf_dispose(&whole.text);
+    kamak__buf_dispose(&parts.text);
     free(p);
     return 0;
 }

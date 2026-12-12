@@ -41,9 +41,9 @@ jobs:
       - if: matrix.build-mode == 'manual'
         run: |
           sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev
-          # MCP_WITH_CURL=ON fails the configure if libcurl is missing, so the real HTTP
+          # KAMAK_WITH_CURL=ON fails the configure if libcurl is missing, so the real HTTP
           # and OAuth clients are always analysed, not their stubs.
-          cmake --preset release -DMCP_WITH_CURL=ON && cmake --build --preset release
+          cmake --preset release -DKAMAK_WITH_CURL=ON && cmake --build --preset release
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: /language:${{ matrix.language }}

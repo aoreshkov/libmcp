@@ -1,16 +1,16 @@
 name: Bug report
-description: Something in libmcp does not work as documented.
+description: Something in libkamak does not work as documented.
 labels: [bug, needs confirmation]
 body:
   - type: markdown
     attributes:
       value: |
         **Security issues:** do not file them here. Use the
-        [private reporting form](https://github.com/aoreshkov/libmcp/security/advisories/new) instead (see SECURITY.md).
+        [private reporting form](https://github.com/aoreshkov/libkamak/security/advisories/new) instead (see SECURITY.md).
   - type: input
     id: version
     attributes:
-      label: libmcp version or commit
+      label: libkamak version or commit
       placeholder: 0.1.0 or a commit SHA
     validations:
       required: true

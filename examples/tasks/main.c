@@ -26,7 +26,7 @@
 #  include <time.h>
 #endif
 
-#include "mcp/mcp.h"
+#include "kamak/kamak.h"
 
 static void sleep_ms(unsigned ms)
 {
@@ -42,7 +42,7 @@ static void sleep_ms(unsigned ms)
 
 /*
  * The workers that may still use the server. A task's result reaches the
- * client before mcp_call_complete() returns on the worker, so main() waits for
+ * client before kamak_call_complete() returns on the worker, so main() waits for
  * this to drop to zero before it destroys the server.
  */
 #if defined(_WIN32)
@@ -93,26 +93,26 @@ static unsigned __stdcall render_job(void *arg)
 static void *render_job(void *arg)
 #endif
 {
-    mcp_call *call = arg;
-    mcp_status st = MCP_OK;
-    for (int step = 1; step <= 3 && st == MCP_OK; step++) {
-        if (mcp_call_is_cancelled(call)) {
+    kamak_call *call = arg;
+    kamak_status st = KAMAK_OK;
+    for (int step = 1; step <= 3 && st == KAMAK_OK; step++) {
+        if (kamak_call_is_cancelled(call)) {
             break; /* tasks/cancel, or the task expired: the result is dropped */
         }
         char msg[32];
         snprintf(msg, sizeof msg, "rendering part %d of 3", step);
-        st = mcp_call_set_task_message(call, mcp_str_from_cstr(msg)); /* seen by tasks/get */
+        st = kamak_call_set_task_message(call, kamak_str_from_cstr(msg)); /* seen by tasks/get */
         sleep_ms(150);
     }
-    if (st == MCP_OK) {
-        st = mcp_call_add_text(call, MCP_STR("render complete: 3 parts"));
+    if (st == KAMAK_OK) {
+        st = kamak_call_add_text(call, KAMAK_STR("render complete: 3 parts"));
     }
-    mcp_call_complete(call, st); /* settles the task: completed, or failed on an error */
-    workers_add(-1);             /* last: the server may be gone from here on */
+    kamak_call_complete(call, st); /* settles the task: completed, or failed on an error */
+    workers_add(-1);               /* last: the server may be gone from here on */
     return 0;
 }
 
-static bool start_thread(mcp_call *call)
+static bool start_thread(kamak_call *call)
 {
     workers_add(1);
 #if defined(_WIN32)
@@ -139,41 +139,41 @@ static bool start_thread(mcp_call *call)
  * answers with a CreateTaskResult at once and hands the call to a worker;
  * otherwise it does the work before returning, like any tool.
  */
-static mcp_status tool_render(mcp_call *call, void *user)
+static kamak_status tool_render(kamak_call *call, void *user)
 {
     (void)user;
-    if (mcp_call_tasks_available(call) && mcp_call_create_task(call) == MCP_OK) {
-        mcp_str id = mcp_call_task_id(call);
+    if (kamak_call_tasks_available(call) && kamak_call_create_task(call) == KAMAK_OK) {
+        kamak_str id = kamak_call_task_id(call);
         printf("server: created task %.*s\n", (int)id.len, id.ptr);
         if (!start_thread(call)) {
-            return MCP_ERR_INTERNAL; /* the task fails with an internal error */
+            return KAMAK_ERR_INTERNAL; /* the task fails with an internal error */
         }
-        return MCP_PENDING; /* the worker completes the call */
+        return KAMAK_PENDING; /* the worker completes the call */
     }
     sleep_ms(450);
-    return mcp_call_add_text(call, MCP_STR("render complete: 3 parts (no task)"));
+    return kamak_call_add_text(call, KAMAK_STR("render complete: 3 parts (no task)"));
 }
 
-static mcp_server *make_server(void)
+static kamak_server *make_server(void)
 {
-    mcp_task_options to = MCP_TASK_OPTIONS_INIT;
+    kamak_task_options to = KAMAK_TASK_OPTIONS_INIT;
     to.ttl_ms = 60000;         /* a finished task stays retrievable this long */
     to.poll_interval_ms = 100; /* suggested to clients that poll */
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    o.info.name = MCP_STR("tasks-example-server");
-    o.info.version = MCP_STR("0.1.0");
+    kamak_server_options o = KAMAK_SERVER_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("tasks-example-server");
+    o.info.version = KAMAK_STR("0.1.0");
     o.tasks = &to; /* enables the extension */
-    mcp_server *srv = NULL;
-    if (mcp_server_create(&o, &srv) != MCP_OK) {
+    kamak_server *srv = NULL;
+    if (kamak_server_create(&o, &srv) != KAMAK_OK) {
         return NULL;
     }
-    mcp_tool_def t = MCP_TOOL_DEF_INIT;
-    t.name = MCP_STR("render");
-    t.description = MCP_STR("Renders a scene; long-running, so it runs as a task");
-    t.task_support = MCP_TASK_OPTIONAL;
+    kamak_tool_def t = KAMAK_TOOL_DEF_INIT;
+    t.name = KAMAK_STR("render");
+    t.description = KAMAK_STR("Renders a scene; long-running, so it runs as a task");
+    t.task_support = KAMAK_TASK_OPTIONAL;
     t.fn = tool_render;
-    if (mcp_server_add_tool(srv, &t) != MCP_OK || mcp_server_start(srv) != MCP_OK) {
-        mcp_server_destroy(srv);
+    if (kamak_server_add_tool(srv, &t) != KAMAK_OK || kamak_server_start(srv) != KAMAK_OK) {
+        kamak_server_destroy(srv);
         return NULL;
     }
     return srv;
@@ -181,26 +181,26 @@ static mcp_server *make_server(void)
 
 /* ---- Client --------------------------------------------------------------- */
 
-static const char *status_name(mcp_task_status s)
+static const char *status_name(kamak_task_status s)
 {
     switch (s) {
-    case MCP_TASK_WORKING:
+    case KAMAK_TASK_WORKING:
         return "working";
-    case MCP_TASK_INPUT_REQUIRED:
+    case KAMAK_TASK_INPUT_REQUIRED:
         return "input_required";
-    case MCP_TASK_COMPLETED:
+    case KAMAK_TASK_COMPLETED:
         return "completed";
-    case MCP_TASK_FAILED:
+    case KAMAK_TASK_FAILED:
         return "failed";
-    case MCP_TASK_CANCELLED:
+    case KAMAK_TASK_CANCELLED:
         return "cancelled";
     }
     return "?";
 }
 
 /* Called when the request becomes a task and whenever its status or message changes. */
-static void on_task(mcp_client_request *request, mcp_str task_id, mcp_task_status status,
-                    mcp_str message, void *user)
+static void on_task(kamak_client_request *request, kamak_str task_id, kamak_task_status status,
+                    kamak_str message, void *user)
 {
     (void)request;
     (void)user;
@@ -210,51 +210,52 @@ static void on_task(mcp_client_request *request, mcp_str task_id, mcp_task_statu
 
 int main(void)
 {
-    mcp_server *srv = make_server();
+    kamak_server *srv = make_server();
     if (srv == NULL) {
         fprintf(stderr, "tasks: cannot create the server\n");
         return 1;
     }
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    mcp_status st = mcp_memory_transport_create(srv, false, &tr);
-    mcp_client *c = NULL;
-    if (st == MCP_OK) {
-        mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
-        o.info.name = MCP_STR("tasks-example-client");
-        o.info.version = MCP_STR("0.1.0");
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    kamak_status st = kamak_memory_transport_create(srv, false, &tr);
+    kamak_client *c = NULL;
+    if (st == KAMAK_OK) {
+        kamak_client_options o = KAMAK_CLIENT_OPTIONS_INIT;
+        o.info.name = KAMAK_STR("tasks-example-client");
+        o.info.version = KAMAK_STR("0.1.0");
         o.tasks = true; /* declares the extension and follows tasks to their end */
-        st = mcp_client_create(&o, &tr, &c);
+        st = kamak_client_create(&o, &tr, &c);
     }
 
-    mcp_client_request *rq = NULL;
-    if (st == MCP_OK) {
-        mcp_client_request_options ro = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    kamak_client_request *rq = NULL;
+    if (st == KAMAK_OK) {
+        kamak_client_request_options ro = KAMAK_CLIENT_REQUEST_OPTIONS_INIT;
         ro.on_task = on_task;
-        st = mcp_client_call_tool(c, MCP_STR("render"), MCP_STR(""), &ro, &rq);
+        st = kamak_client_call_tool(c, KAMAK_STR("render"), KAMAK_STR(""), &ro, &rq);
     }
-    if (st == MCP_OK) {
+    if (st == KAMAK_OK) {
         /*
          * Waits for the task's result. Meanwhile the client polls tasks/get
          * and listens for notifications/tasks, so each status change wakes
          * it. A request's timeout, cancellation or free sends tasks/cancel.
          */
-        st = mcp_client_wait(rq);
+        st = kamak_client_wait(rq);
     }
-    if (st == MCP_OK) {
-        mcp_str text = MCP_STR("");
-        const mcp_json *content = mcp_json_arr_get(
-            mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("content")), 0);
-        if (mcp_json_get_string(mcp_json_obj_get(content, MCP_STR("text")), &text) == MCP_OK) {
+    if (st == KAMAK_OK) {
+        kamak_str text = KAMAK_STR("");
+        const kamak_json *content = kamak_json_arr_get(
+            kamak_json_obj_get(kamak_client_request_result(rq), KAMAK_STR("content")), 0);
+        if (kamak_json_get_string(kamak_json_obj_get(content, KAMAK_STR("text")), &text) ==
+            KAMAK_OK) {
             printf("client: result: %.*s\n", (int)text.len, text.ptr);
         }
     }
-    mcp_client_request_free(rq);
-    mcp_client_destroy(c);
-    mcp_server_cancel_tasks(srv); /* a worker still rendering stops early */
-    wait_for_workers();           /* every call must be complete before the server goes */
-    mcp_server_destroy(srv);
-    if (st != MCP_OK) {
-        fprintf(stderr, "tasks: %s\n", mcp_status_str(st));
+    kamak_client_request_free(rq);
+    kamak_client_destroy(c);
+    kamak_server_cancel_tasks(srv); /* a worker still rendering stops early */
+    wait_for_workers();             /* every call must be complete before the server goes */
+    kamak_server_destroy(srv);
+    if (st != KAMAK_OK) {
+        fprintf(stderr, "tasks: %s\n", kamak_status_str(st));
         return 1;
     }
     return 0;

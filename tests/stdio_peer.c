@@ -34,85 +34,86 @@
 #  include <unistd.h>
 #endif
 
-#include "mcp/mcp.h"
+#include "kamak/kamak.h"
 
 static int g_argc;
 static char **g_argv;
 
-static mcp_status echo(mcp_call *call, void *user)
+static kamak_status echo(kamak_call *call, void *user)
 {
     (void)user;
-    mcp_str text = MCP_STR("");
-    if (mcp_json_get_string(mcp_json_obj_get(mcp_call_arguments(call), MCP_STR("text")), &text) !=
-        MCP_OK) {
-        text = MCP_STR("");
+    kamak_str text = KAMAK_STR("");
+    if (kamak_json_get_string(kamak_json_obj_get(kamak_call_arguments(call), KAMAK_STR("text")),
+                              &text) != KAMAK_OK) {
+        text = KAMAK_STR("");
     }
-    mcp_status st = mcp_call_progress(call, 1, 1, MCP_STR(""));
-    return st == MCP_OK ? mcp_call_add_text(call, text) : st;
+    kamak_status st = kamak_call_progress(call, 1, 1, KAMAK_STR(""));
+    return st == KAMAK_OK ? kamak_call_add_text(call, text) : st;
 }
 
-static mcp_status confirm(mcp_call *call, void *user)
+static kamak_status confirm(kamak_call *call, void *user)
 {
     (void)user;
-    if (mcp_call_input_response(call, MCP_STR("ok")) == NULL) {
-        mcp_json_builder *b = mcp_call_builder(call);
-        mcp_status st = mcp_call_request_elicitation(
-            call, MCP_STR("ok"), MCP_STR("Sure?"),
-            mcp_json_mut_parse(b, MCP_STR("{\"type\":\"object\",\"properties\":{}}")));
-        return st == MCP_OK ? MCP_INPUT_REQUIRED : st;
+    if (kamak_call_input_response(call, KAMAK_STR("ok")) == NULL) {
+        kamak_json_builder *b = kamak_call_builder(call);
+        kamak_status st = kamak_call_request_elicitation(
+            call, KAMAK_STR("ok"), KAMAK_STR("Sure?"),
+            kamak_json_mut_parse(b, KAMAK_STR("{\"type\":\"object\",\"properties\":{}}")));
+        return st == KAMAK_OK ? KAMAK_INPUT_REQUIRED : st;
     }
-    return mcp_call_add_text(call, MCP_STR("confirmed"));
+    return kamak_call_add_text(call, KAMAK_STR("confirmed"));
 }
 
 /* {"count":n}: n progress notifications (1..n), then the text "done". */
-static mcp_status burst(mcp_call *call, void *user)
+static kamak_status burst(kamak_call *call, void *user)
 {
     (void)user;
     int64_t n = 0;
-    if (mcp_json_get_int64(mcp_json_obj_get(mcp_call_arguments(call), MCP_STR("count")), &n) !=
-        MCP_OK) {
+    if (kamak_json_get_int64(kamak_json_obj_get(kamak_call_arguments(call), KAMAK_STR("count")),
+                             &n) != KAMAK_OK) {
         n = 0;
     }
-    mcp_status st = MCP_OK;
-    for (int64_t i = 1; st == MCP_OK && i <= n; i++) {
-        st = mcp_call_progress(call, (double)i, (double)n, MCP_STR(""));
+    kamak_status st = KAMAK_OK;
+    for (int64_t i = 1; st == KAMAK_OK && i <= n; i++) {
+        st = kamak_call_progress(call, (double)i, (double)n, KAMAK_STR(""));
     }
-    return st == MCP_OK ? mcp_call_add_text(call, MCP_STR("done")) : st;
+    return st == KAMAK_OK ? kamak_call_add_text(call, KAMAK_STR("done")) : st;
 }
 
 /* Deferred until "finish" runs: it reports whether the client cancelled it. */
-static mcp_call *g_parked;
+static kamak_call *g_parked;
 
-static mcp_status park(mcp_call *call, void *user)
+static kamak_status park(kamak_call *call, void *user)
 {
     (void)user;
     g_parked = call;
-    return MCP_PENDING;
+    return KAMAK_PENDING;
 }
 
-static mcp_status finish(mcp_call *call, void *user)
+static kamak_status finish(kamak_call *call, void *user)
 {
     (void)user;
-    bool cancelled = g_parked != NULL && mcp_call_is_cancelled(g_parked);
+    bool cancelled = g_parked != NULL && kamak_call_is_cancelled(g_parked);
     if (g_parked != NULL) {
-        mcp_call_complete(g_parked, MCP_OK);
+        kamak_call_complete(g_parked, KAMAK_OK);
         g_parked = NULL;
     }
-    return mcp_call_add_text(call, cancelled ? MCP_STR("cancelled") : MCP_STR("not cancelled"));
+    return kamak_call_add_text(call,
+                               cancelled ? KAMAK_STR("cancelled") : KAMAK_STR("not cancelled"));
 }
 
 /* One text item per argument after "serve", as the C runtime parsed them. */
-static mcp_status args(mcp_call *call, void *user)
+static kamak_status args(kamak_call *call, void *user)
 {
     (void)user;
-    mcp_status st = MCP_OK;
-    for (int i = 2; st == MCP_OK && i < g_argc; i++) {
-        st = mcp_call_add_text(call, mcp_str_from_cstr(g_argv[i]));
+    kamak_status st = KAMAK_OK;
+    for (int i = 2; st == KAMAK_OK && i < g_argc; i++) {
+        st = kamak_call_add_text(call, kamak_str_from_cstr(g_argv[i]));
     }
     return st;
 }
 
-static mcp_status cwd(mcp_call *call, void *user)
+static kamak_status cwd(kamak_call *call, void *user)
 {
     (void)user;
     char buf[4096];
@@ -122,16 +123,16 @@ static mcp_status cwd(mcp_call *call, void *user)
     const char *dir = getcwd(buf, sizeof buf);
 #endif
     if (dir == NULL) {
-        return MCP_ERR_IO;
+        return KAMAK_ERR_IO;
     }
-    return mcp_call_add_text(call, mcp_str_from_cstr(buf));
+    return kamak_call_add_text(call, kamak_str_from_cstr(buf));
 }
 
-static mcp_status env(mcp_call *call, void *user)
+static kamak_status env(kamak_call *call, void *user)
 {
     (void)user;
-    const char *v = getenv("MCP_TEST_VAR"); // NOLINT(concurrency-mt-unsafe): single-threaded here
-    return mcp_call_add_text(call, mcp_str_from_cstr(v != NULL ? v : "(unset)"));
+    const char *v = getenv("KAMAK_TEST_VAR"); // NOLINT(concurrency-mt-unsafe): single-threaded here
+    return kamak_call_add_text(call, kamak_str_from_cstr(v != NULL ? v : "(unset)"));
 }
 
 /*
@@ -203,33 +204,33 @@ static int scripted(const char *mode)
 
 static int serve(void)
 {
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    o.info.name = MCP_STR("stdio-peer");
-    o.info.version = MCP_STR("1");
-    mcp_server *srv = NULL;
-    if (mcp_server_create(&o, &srv) != MCP_OK) {
+    kamak_server_options o = KAMAK_SERVER_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("stdio-peer");
+    o.info.version = KAMAK_STR("1");
+    kamak_server *srv = NULL;
+    if (kamak_server_create(&o, &srv) != KAMAK_OK) {
         return 1;
     }
     static const struct {
         const char *name;
-        mcp_handler_fn fn;
+        kamak_handler_fn fn;
     } tools[] = {{"echo", echo}, {"confirm", confirm}, {"park", park}, {"finish", finish},
                  {"args", args}, {"cwd", cwd},         {"env", env},   {"burst", burst}};
-    mcp_status st = MCP_OK;
-    for (size_t i = 0; st == MCP_OK && i < sizeof tools / sizeof tools[0]; i++) {
-        mcp_tool_def t = MCP_TOOL_DEF_INIT;
-        t.name = mcp_str_from_cstr(tools[i].name);
+    kamak_status st = KAMAK_OK;
+    for (size_t i = 0; st == KAMAK_OK && i < sizeof tools / sizeof tools[0]; i++) {
+        kamak_tool_def t = KAMAK_TOOL_DEF_INIT;
+        t.name = kamak_str_from_cstr(tools[i].name);
         t.fn = tools[i].fn;
-        st = mcp_server_add_tool(srv, &t);
+        st = kamak_server_add_tool(srv, &t);
     }
-    if (st == MCP_OK) {
-        st = mcp_server_start(srv);
+    if (st == KAMAK_OK) {
+        st = kamak_server_start(srv);
     }
-    if (st == MCP_OK) {
-        st = mcp_stdio_serve(srv, NULL);
+    if (st == KAMAK_OK) {
+        st = kamak_stdio_serve(srv, NULL);
     }
-    mcp_server_destroy(srv);
-    return st == MCP_OK ? 0 : 1;
+    kamak_server_destroy(srv);
+    return st == KAMAK_OK ? 0 : 1;
 }
 
 int main(int argc, char **argv)

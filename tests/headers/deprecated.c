@@ -1,23 +1,23 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * Uses of deprecated API. Built twice: with MCP_NO_DEPRECATION_WARNINGS as
+ * Uses of deprecated API. Built twice: with KAMAK_NO_DEPRECATION_WARNINGS as
  * part of the normal build (the opt-out must silence every warning), and
  * by the deprecation_warnings test with those warnings as errors, which must
  * fail with both warnings (the test matches their messages, which this file
  * must not contain).
  */
-#include "mcp/mcp.h"
+#include "kamak/kamak.h"
 
-void mcp_deprecated_probe(mcp_call *call);
+void kamak_deprecated_probe(kamak_call *call);
 
-void mcp_deprecated_probe(mcp_call *call)
+void kamak_deprecated_probe(kamak_call *call)
 {
-    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    kamak_client_options o = KAMAK_CLIENT_OPTIONS_INIT;
     o.on_sample = NULL; /* a deprecated member (not marked for MSVC's C) */
     (void)o;
     /* a deprecated function, called in an assignment: MSVC's C does not
      * warn on one called in an initializer */
-    mcp_status st;
-    st = mcp_call_log_text(call, MCP_LOG_INFO, MCP_STR(""), MCP_STR("text"));
+    kamak_status st;
+    st = kamak_call_log_text(call, KAMAK_LOG_INFO, KAMAK_STR(""), KAMAK_STR("text"));
     (void)st;
 }

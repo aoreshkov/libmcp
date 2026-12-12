@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/**
+ * @file config.h.in
+ * @brief Version and build configuration (installed as kamak/config.h, which
+ *        CMake generates from this file).
+ */
+#ifndef KAMAK_CONFIG_H
+#define KAMAK_CONFIG_H
+
+/** Major version of the libkamak these headers belong to. */
+#define KAMAK_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+/** Minor version. */
+#define KAMAK_VERSION_MINOR @PROJECT_VERSION_MINOR@
+/** Patch version. */
+#define KAMAK_VERSION_PATCH @PROJECT_VERSION_PATCH@
+/** The version as `"major.minor.patch"`. */
+#define KAMAK_VERSION_STRING "@PROJECT_VERSION@"
+
+/** 1 when libkamak was built as a shared library. */
+#cmakedefine01 KAMAK_SHARED
+
+/** 1 when the Streamable HTTP client (libcurl, kamak/http_client.h) is built. */
+#cmakedefine01 KAMAK_HAS_HTTP_CLIENT
+
+#endif /* KAMAK_CONFIG_H */

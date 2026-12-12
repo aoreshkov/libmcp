@@ -3,14 +3,14 @@
 #   mkdir -p build/docs && doxygen docs/api/Doxyfile
 # Output: build/docs/html/index.html. Any warning fails the run, including an
 # undocumented public declaration. .github/workflows/pages.yml publishes the
-# reference of main to https://aoreshkov.github.io/libmcp/.
+# reference of main to https://aoreshkov.github.io/libkamak/.
 
-PROJECT_NAME           = libmcp
+PROJECT_NAME           = libkamak
 PROJECT_BRIEF          = "C implementation of the Model Context Protocol"
 # Set by .github/workflows/pages.yml to the branch and commit published; empty otherwise.
-PROJECT_NUMBER         = $(MCP_DOCS_VERSION)
+PROJECT_NUMBER         = $(KAMAK_DOCS_VERSION)
 OUTPUT_DIRECTORY       = build/docs
-INPUT                  = docs/api/mainpage.md include/mcp
+INPUT                  = docs/api/mainpage.md include/kamak
 FILE_PATTERNS          = *.h config.h.in
 # config.h.in: CMake turns #cmakedefine01 into a #define.
 FILTER_PATTERNS        = "*.in=sed -e s/#cmakedefine01/#define/"
@@ -20,8 +20,8 @@ STRIP_FROM_PATH        = include
 FULL_PATH_NAMES        = YES
 OPTIMIZE_OUTPUT_FOR_C  = YES
 TYPEDEF_HIDES_STRUCT   = YES
-# Internal names (MCP__*, mcp__*) and the generated header's include guard.
-EXCLUDE_SYMBOLS        = MCP__* mcp__* MCP_CONFIG_H
+# Internal names (KAMAK__*, kamak__*) and the generated header's include guard.
+EXCLUDE_SYMBOLS        = KAMAK__* kamak__* KAMAK_CONFIG_H
 SORT_MEMBER_DOCS       = NO
 
 # Every public declaration must be documented.
@@ -37,12 +37,12 @@ QUIET                  = YES
 ENABLE_PREPROCESSING   = YES
 MACRO_EXPANSION        = YES
 EXPAND_ONLY_PREDEF     = YES
-PREDEFINED             = MCP_API= \
-                         MCP_NODISCARD= \
-                         "MCP_DEPRECATED(msg)=" \
-                         "MCP_DEPRECATED_MEMBER(msg)=" \
-                         MCP_BEGIN_DECLS= \
-                         MCP_END_DECLS=
+PREDEFINED             = KAMAK_API= \
+                         KAMAK_NODISCARD= \
+                         "KAMAK_DEPRECATED(msg)=" \
+                         "KAMAK_DEPRECATED_MEMBER(msg)=" \
+                         KAMAK_BEGIN_DECLS= \
+                         KAMAK_END_DECLS=
 
 GENERATE_HTML          = YES
 GENERATE_LATEX         = NO

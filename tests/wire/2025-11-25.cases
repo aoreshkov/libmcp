@@ -31,7 +31,7 @@ expect JSONRPCResultResponse result:InitializeResult
       "tools": {}
     },
     "serverInfo": {"name": "hello-stdio-server", "version": "0.1.0"},
-    "instructions": "Example server for libmcp."
+    "instructions": "Example server for libkamak."
   }
 }
 
@@ -240,7 +240,7 @@ expect JSONRPCResultResponse result:ReadResourceResult
       {
         "uri": "info://server",
         "mimeType": "text/plain",
-        "text": "libmcp example server"
+        "text": "libkamak example server"
       }
     ]
   }

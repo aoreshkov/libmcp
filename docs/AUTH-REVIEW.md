@@ -1,20 +1,20 @@
-# libmcp authorization module: brief for an independent review
+# libkamak authorization module: brief for an independent review
 
-libmcp is a C17 SDK for the [Model Context Protocol](https://modelcontextprotocol.io) (MCP). It
+libkamak is a C17 SDK for the [Model Context Protocol](https://modelcontextprotocol.io) (MCP). It
 supports protocol revision 2026-07-28 and the 2025-11-25 legacy era. This brief asks for an
 independent security review of its authorization module. That review is the last exit criterion of
 phase P5 in [PLAN.md](PLAN.md) and must be done before 1.0.
 
-- **Repository:** <https://github.com/aoreshkov/libmcp>
+- **Repository:** <https://github.com/aoreshkov/libkamak>
 - **Commit under review:** fixed when the review starts. The module has had an internal pre-review
   by the authors' tooling, and its fixes are in. A later whole-SDK review made these changes to
   the module, which are worth a look:
   - The resource server and the OAuth client share one loopback-host test,
-    `mcp__http_host_is_loopback` in `src/transport/http_parser.c`. The resource server now accepts
+    `kamak__http_host_is_loopback` in `src/transport/http_parser.c`. The resource server now accepts
     any `127.x.y.z`, as the client already did.
   - The resource server leaves trailing slashes out of the derived metadata URI, as the client does.
-  - The loopback helper's wait ends with `MCP_ERR_IO` when `accept` fails in a lasting way, such as
-    running out of descriptors (`mcp__sock_accept_retry` in `src/transport/sock.h`).
+  - The loopback helper's wait ends with `KAMAK_ERR_IO` when `accept` fails in a lasting way, such as
+    running out of descriptors (`kamak__sock_accept_retry` in `src/transport/sock.h`).
   - New tests: the redirect's `state`, repeated parameters and `iss`, and a test authorization
     server that checks the PKCE S256 challenge.
 - **Licence:** Apache-2.0
@@ -27,9 +27,9 @@ About 3,800 lines in all.
 
 | Part | Files | What it does |
 |---|---|---|
-| Resource server | `src/auth/rs.c`, `src/auth/auth_internal.h`, `include/mcp/auth.h`, `mcp__http_host_is_loopback` in `src/transport/http_parser.c`; the hooks in `src/transport/http.c` (`mcp__auth_rs_*`, `respond_auth`) | Bearer checks for an MCP server. Serves the Protected Resource Metadata (RFC 9728). Answers `400`, `401` and `403` per RFC 6750. Hands the token to the integrator's `verify` callback, then checks audience (RFC 8707) and expiry itself. Binds the subject into MRTR `requestState` and legacy sessions. |
-| OAuth 2.1 client | `src/auth/oauth_client.c`, `src/auth/oauth_internal.h`, `include/mcp/oauth.h`; the hooks in `src/transport/http_client.c` (`auth_headers`, `run_auth`, the 401/403 handling, `WWW-Authenticate` capture) | Discovery: PRM, then RFC 8414 or OpenID metadata. Then PKCE S256, `state`, RFC 9207 `iss`, RFC 8707 `resource`, pre-registered clients, Client ID Metadata Documents, Dynamic Client Registration (RFC 7591), refresh, and step-up on `insufficient_scope`. Tokens are held in memory and reported to the application for storage. libcurl does all HTTPS. |
-| Loopback redirect helper | `src/auth/loopback.c`, the loopback part of `include/mcp/oauth.h`, `src/transport/sock.h` | The RFC 8252 §7.3 redirect listener on `127.0.0.1`, and a browser launcher: `xdg-open` through `sh`, `/usr/bin/open`, or `ShellExecuteW`. |
+| Resource server | `src/auth/rs.c`, `src/auth/auth_internal.h`, `include/kamak/auth.h`, `kamak__http_host_is_loopback` in `src/transport/http_parser.c`; the hooks in `src/transport/http.c` (`kamak__auth_rs_*`, `respond_auth`) | Bearer checks for an MCP server. Serves the Protected Resource Metadata (RFC 9728). Answers `400`, `401` and `403` per RFC 6750. Hands the token to the integrator's `verify` callback, then checks audience (RFC 8707) and expiry itself. Binds the subject into MRTR `requestState` and legacy sessions. |
+| OAuth 2.1 client | `src/auth/oauth_client.c`, `src/auth/oauth_internal.h`, `include/kamak/oauth.h`; the hooks in `src/transport/http_client.c` (`auth_headers`, `run_auth`, the 401/403 handling, `WWW-Authenticate` capture) | Discovery: PRM, then RFC 8414 or OpenID metadata. Then PKCE S256, `state`, RFC 9207 `iss`, RFC 8707 `resource`, pre-registered clients, Client ID Metadata Documents, Dynamic Client Registration (RFC 7591), refresh, and step-up on `insufficient_scope`. Tokens are held in memory and reported to the application for storage. libcurl does all HTTPS. |
+| Loopback redirect helper | `src/auth/loopback.c`, the loopback part of `include/kamak/oauth.h`, `src/transport/sock.h` | The RFC 8252 §7.3 redirect listener on `127.0.0.1`, and a browser launcher: `xdg-open` through `sh`, `/usr/bin/open`, or `ShellExecuteW`. |
 
 Out of scope:
 - the rest of the SDK (the JSON-RPC engines, the HTTP/1.1 parser, which has its own fuzzing, and stdio);
@@ -73,7 +73,7 @@ against it. The main points:
     expected `state`, compared after percent and form decoding. Any other request gets an error
     page, and the wait goes on.
   - Up to 8 connections at once, 10 s per connection, 5 minutes per wait.
-  - `mcp_oauth_loopback_cancel()` may be called from any thread.
+  - `kamak_oauth_loopback_cancel()` may be called from any thread.
   - The launcher accepts only `http` and `https` URLs made of RFC 3986 characters. Its URL never
     passes through a parser: on POSIX it is a positional parameter of `sh`.
 
@@ -108,7 +108,7 @@ against it. The main points:
 
 ## Known limits and decisions
 
-- **Blocking flow:** the OAuth flow blocks `mcp_client_poll()`. This is accepted for 1.0, and a
+- **Blocking flow:** the OAuth flow blocks `kamak_client_poll()`. This is accepted for 1.0, and a
   non-blocking form is reserved as an addition. See PLAN.md §11.
 - **Not implemented:** the 2025-03-26 back-compat auth scenarios (no PRM, fallback endpoints) and
   the auth extensions (client credentials, enterprise-managed authorization, DPoP, workload
@@ -134,8 +134,8 @@ Windows builds with MSVC, clang-cl or MinGW. The conformance runs also need Node
 ```sh
 cmake --preset asan && cmake --build build/asan     # ASan + UBSan
 ctest --preset asan
-build/asan/tests/mcp_unit_tests --filter='oauth*'    # OAuth client and loopback
-build/asan/tests/mcp_unit_tests --filter='*auth*'    # resource server
+build/asan/tests/kamak_unit_tests --filter='oauth*'    # OAuth client and loopback
+build/asan/tests/kamak_unit_tests --filter='*auth*'    # resource server
 tests/conformance/run_client.sh                      # auth/* client scenarios, MCP conformance suite
 ```
 

@@ -18,7 +18,7 @@ Checks: >
   readability-redundant-*,
   -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
 WarningsAsErrors: '*'
-HeaderFilterRegex: '(include/mcp|src)/.*'
+HeaderFilterRegex: '(include/kamak|src)/.*'
 CheckOptions:
   - key: bugprone-reserved-identifier.AllowedIdentifiers
     value: ''

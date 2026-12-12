@@ -31,10 +31,10 @@ so it can be proposed as an official SDK later.
    Every public declaration needs a Doxygen comment: `mkdir -p build/docs && doxygen docs/api/Doxyfile` must finish
    without a warning (CI pins Doxygen 1.15.0, in `.github/scripts/install-doxygen.sh`). After a
    merge, the `pages` workflow publishes the reference of `main` to
-   <https://aoreshkov.github.io/libmcp/>. To compare the ABI with `main` as CI does
+   <https://aoreshkov.github.io/libkamak/>. To compare the ABI with `main` as CI does
    (libabigail's `abidiff`): `scripts/abi_check.sh origin/main`.
    A change that users see also updates the [user guide](docs/guide/README.md). Its C blocks are
-   compiled with the tests (target `mcp_guide_snippets`): each chapter's blocks form one C file,
+   compiled with the tests (target `kamak_guide_snippets`): each chapter's blocks form one C file,
    so they hold declarations and definitions only.
 4. Add a line under `Unreleased` in [CHANGELOG.md](CHANGELOG.md) for any user-visible change.
 5. Open a pull request and fill in the template. CI runs the full platform, sanitizer, fuzz,
@@ -43,8 +43,8 @@ so it can be proposed as an official SDK later.
 ## Coding standard (summary)
 
 - C17 implementation; public headers C11, and usable from C++11 on (`tests/headers/cxx.cpp` is built as C++11, 17 and 20). No VLAs, no compiler extensions in headers.
-- Public symbols `mcp_*`, internal `mcp__*` (hidden). Macros `MCP_*`.
-- Every fallible function returns `mcp_status`; no `errno`, no global state, no `abort()` in the library.
+- Public symbols `kamak_*`, internal `kamak__*` (hidden). Macros `KAMAK_*`.
+- Every fallible function returns `kamak_status`; no `errno`, no global state, no `abort()` in the library.
 - All size arithmetic through the checked helpers in `src/core/internal.h`.
 - No direct `malloc`/`free`/stdio in portable code (`scripts/check_freestanding.cmake` enforces it).
 - Document ownership of every pointer parameter (borrowed vs. transferred) in the header.

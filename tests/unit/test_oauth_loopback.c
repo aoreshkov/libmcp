@@ -18,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "mcp/oauth.h"
+#include "kamak/oauth.h"
 #include "sys.h"
 #include "utest.h"
 
@@ -120,14 +120,14 @@ enum browser_mode {
 
 typedef struct browser {
     enum browser_mode mode;
-    mcp_oauth_loopback *lb;
+    kamak_oauth_loopback *lb;
     uint16_t port;
     const char *query; /* the redirect's query */
     int opened;
-    mcp_status open_result;
+    kamak_status open_result;
     int status[6];
     char page[2048]; /* the redirect's answer */
-    mcp__thread th;
+    kamak__thread th;
     bool running;
 } browser;
 
@@ -140,7 +140,7 @@ static void browse(void *arg)
     char resp[2048];
     if (b->mode == BROWSER_CANCEL) {
         sleep_ms(50);
-        mcp_oauth_loopback_cancel(b->lb);
+        kamak_oauth_loopback_cancel(b->lb);
         return;
     }
     tsock idle = TBAD;
@@ -199,40 +199,40 @@ static void browse(void *arg)
     }
 }
 
-static mcp_status open_url(void *user, const char *url)
+static kamak_status open_url(void *user, const char *url)
 {
     browser *b = user;
     b->opened++;
-    if (strncmp(url, "https://as.example/authorize?", 29) != 0 || b->open_result != MCP_OK) {
-        return b->open_result != MCP_OK ? b->open_result : MCP_ERR_PROTOCOL;
+    if (strncmp(url, "https://as.example/authorize?", 29) != 0 || b->open_result != KAMAK_OK) {
+        return b->open_result != KAMAK_OK ? b->open_result : KAMAK_ERR_PROTOCOL;
     }
     if (b->mode != BROWSER_NONE) {
-        b->running = mcp__thread_create(&b->th, browse, b) == MCP_OK;
+        b->running = kamak__thread_create(&b->th, browse, b) == KAMAK_OK;
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 static void browser_join(browser *b)
 {
     if (b->running) {
-        mcp__thread_join(&b->th);
+        kamak__thread_join(&b->th);
         b->running = false;
     }
 }
 
-static mcp_oauth_loopback *make_loopback(uint32_t timeout_ms)
+static kamak_oauth_loopback *make_loopback(uint32_t timeout_ms)
 {
     memset(&g_br, 0, sizeof g_br);
-    mcp_oauth_loopback_options o = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+    kamak_oauth_loopback_options o = KAMAK_OAUTH_LOOPBACK_OPTIONS_INIT;
     o.timeout_ms = timeout_ms;
     o.open_url = open_url;
     o.user = &g_br;
-    mcp_oauth_loopback *lb = NULL;
-    if (mcp_oauth_loopback_create(&o, &lb) != MCP_OK) {
+    kamak_oauth_loopback *lb = NULL;
+    if (kamak_oauth_loopback_create(&o, &lb) != KAMAK_OK) {
         return NULL;
     }
     g_br.lb = lb;
-    g_br.port = port_of(mcp_oauth_loopback_redirect_uri(lb));
+    g_br.port = port_of(kamak_oauth_loopback_redirect_uri(lb));
     return lb;
 }
 
@@ -240,26 +240,26 @@ static mcp_oauth_loopback *make_loopback(uint32_t timeout_ms)
 
 UTEST(oauth_loopback, options_are_validated)
 {
-    mcp_oauth_loopback *lb = NULL;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_loopback_create(NULL, NULL));
+    kamak_oauth_loopback *lb = NULL;
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_loopback_create(NULL, NULL));
     static const char *const bad_paths[] = {"",     "callback", "/a b",        "/a?x",
                                             "/a#x", "/a%20",    "/caf\xc3\xa9"};
     for (size_t i = 0; i < sizeof bad_paths / sizeof bad_paths[0]; i++) {
-        mcp_oauth_loopback_options o = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+        kamak_oauth_loopback_options o = KAMAK_OAUTH_LOOPBACK_OPTIONS_INIT;
         o.path = bad_paths[i];
-        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_loopback_create(&o, &lb));
+        EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_loopback_create(&o, &lb));
         EXPECT_TRUE(lb == NULL);
     }
-    mcp_oauth_loopback_options o = MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+    kamak_oauth_loopback_options o = KAMAK_OAUTH_LOOPBACK_OPTIONS_INIT;
     o.struct_size = 0;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_loopback_create(&o, &lb));
-    o.struct_size = (uint32_t)(sizeof o + 8); /* from a newer libmcp */
-    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_loopback_create(&o, &lb));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_loopback_create(&o, &lb));
+    o.struct_size = (uint32_t)(sizeof o + 8); /* from a newer libkamak */
+    EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_oauth_loopback_create(&o, &lb));
     EXPECT_TRUE(lb == NULL);
 
     /* The defaults: a port the system chose, "/callback". */
-    ASSERT_EQ(MCP_OK, mcp_oauth_loopback_create(NULL, &lb));
-    const char *uri = mcp_oauth_loopback_redirect_uri(lb);
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_loopback_create(NULL, &lb));
+    const char *uri = kamak_oauth_loopback_redirect_uri(lb);
     EXPECT_EQ(0, strncmp(uri, "http://127.0.0.1:", 17));
     uint16_t port = port_of(uri);
     EXPECT_NE(0, port);
@@ -269,46 +269,46 @@ UTEST(oauth_loopback, options_are_validated)
 
     /* What authorize refuses before showing anything. */
     char out[256];
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
-              mcp_oauth_loopback_authorize(lb, "https://as.example/a?state=s",
-                                           "http://127.0.0.1:1/callback", out, sizeof out));
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
-              mcp_oauth_loopback_authorize(lb, "https://as.example/a?x=1", uri, out, sizeof out));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT,
+              kamak_oauth_loopback_authorize(lb, "https://as.example/a?state=s",
+                                             "http://127.0.0.1:1/callback", out, sizeof out));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT,
+              kamak_oauth_loopback_authorize(lb, "https://as.example/a?x=1", uri, out, sizeof out));
     EXPECT_EQ(
-        MCP_ERR_INVALID_ARGUMENT,
-        mcp_oauth_loopback_authorize(lb, "https://as.example/a?state=", uri, out, sizeof out));
+        KAMAK_ERR_INVALID_ARGUMENT,
+        kamak_oauth_loopback_authorize(lb, "https://as.example/a?state=", uri, out, sizeof out));
     EXPECT_EQ(
-        MCP_ERR_INVALID_ARGUMENT,
-        mcp_oauth_loopback_authorize(lb, "https://as.example/a#?state=s", uri, out, sizeof out));
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT,
-              mcp_oauth_loopback_authorize(lb, "https://as.example/a?state=s", uri, NULL, 0));
+        KAMAK_ERR_INVALID_ARGUMENT,
+        kamak_oauth_loopback_authorize(lb, "https://as.example/a#?state=s", uri, out, sizeof out));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT,
+              kamak_oauth_loopback_authorize(lb, "https://as.example/a?state=s", uri, NULL, 0));
     EXPECT_EQ(
-        MCP_ERR_INVALID_ARGUMENT,
-        mcp_oauth_loopback_authorize(NULL, "https://as.example/a?state=s", uri, out, sizeof out));
-    mcp_oauth_loopback_destroy(lb);
+        KAMAK_ERR_INVALID_ARGUMENT,
+        kamak_oauth_loopback_authorize(NULL, "https://as.example/a?state=s", uri, out, sizeof out));
+    kamak_oauth_loopback_destroy(lb);
 
     /* A fixed port and path; the port can be taken again once it is free, not before. */
-    o = (mcp_oauth_loopback_options)MCP_OAUTH_LOOPBACK_OPTIONS_INIT;
+    o = (kamak_oauth_loopback_options)KAMAK_OAUTH_LOOPBACK_OPTIONS_INIT;
     o.port = port;
     o.path = "/oauth/cb-1.x_~";
-    ASSERT_EQ(MCP_OK, mcp_oauth_loopback_create(&o, &lb));
+    ASSERT_EQ(KAMAK_OK, kamak_oauth_loopback_create(&o, &lb));
     (void)snprintf(want, sizeof want, "http://127.0.0.1:%u/oauth/cb-1.x_~", (unsigned)port);
-    EXPECT_STREQ(want, mcp_oauth_loopback_redirect_uri(lb));
-    mcp_oauth_loopback *second = NULL;
-    EXPECT_EQ(MCP_ERR_IO, mcp_oauth_loopback_create(&o, &second));
+    EXPECT_STREQ(want, kamak_oauth_loopback_redirect_uri(lb));
+    kamak_oauth_loopback *second = NULL;
+    EXPECT_EQ(KAMAK_ERR_IO, kamak_oauth_loopback_create(&o, &second));
     EXPECT_TRUE(second == NULL);
-    mcp_oauth_loopback_destroy(lb);
+    kamak_oauth_loopback_destroy(lb);
 
-    EXPECT_TRUE(mcp_oauth_loopback_redirect_uri(NULL) == NULL);
-    mcp_oauth_loopback_cancel(NULL);
-    mcp_oauth_loopback_destroy(NULL);
+    EXPECT_TRUE(kamak_oauth_loopback_redirect_uri(NULL) == NULL);
+    kamak_oauth_loopback_cancel(NULL);
+    kamak_oauth_loopback_destroy(NULL);
 }
 
 UTEST(oauth_loopback, captures_the_redirect)
 {
-    mcp_oauth_loopback *lb = make_loopback(10000);
+    kamak_oauth_loopback *lb = make_loopback(10000);
     ASSERT_TRUE(lb != NULL);
-    const char *uri = mcp_oauth_loopback_redirect_uri(lb);
+    const char *uri = kamak_oauth_loopback_redirect_uri(lb);
 
     /*
      * Stray requests are refused and the wait goes on: another path, a forged
@@ -318,9 +318,9 @@ UTEST(oauth_loopback, captures_the_redirect)
     g_br.mode = BROWSER_STRAYS;
     g_br.query = "code=abc&state=a%2bb%2f&iss=https%3A%2F%2Fas.example";
     char out[512];
-    EXPECT_EQ(MCP_OK, mcp_oauth_loopback_authorize(
-                          lb, "https://as.example/authorize?client_id=c&state=a%2Bb%2F&x=1", uri,
-                          out, sizeof out));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_loopback_authorize(
+                            lb, "https://as.example/authorize?client_id=c&state=a%2Bb%2F&x=1", uri,
+                            out, sizeof out));
     browser_join(&g_br);
     EXPECT_EQ(1, g_br.opened);
     EXPECT_EQ(404, g_br.status[0]);
@@ -340,8 +340,8 @@ UTEST(oauth_loopback, captures_the_redirect)
     /* The same helper, again: a denial is passed on for the OAuth client to report. */
     g_br.mode = BROWSER_REDIRECT;
     g_br.query = "error=access_denied&state=s2";
-    EXPECT_EQ(MCP_OK, mcp_oauth_loopback_authorize(lb, "https://as.example/authorize?state=s2", uri,
-                                                   out, sizeof out));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_loopback_authorize(lb, "https://as.example/authorize?state=s2",
+                                                       uri, out, sizeof out));
     browser_join(&g_br);
     (void)snprintf(want, sizeof want, "%s?%s", uri, g_br.query);
     EXPECT_STREQ(want, out);
@@ -349,13 +349,13 @@ UTEST(oauth_loopback, captures_the_redirect)
 
     /* A redirect URL longer than the buffer. */
     g_br.query = "code=abc&state=s3";
-    EXPECT_EQ(MCP_ERR_BUFFER_TOO_SMALL,
-              mcp_oauth_loopback_authorize(lb, "https://as.example/authorize?state=s3", uri, out,
-                                           strlen(uri) + 4));
+    EXPECT_EQ(KAMAK_ERR_BUFFER_TOO_SMALL,
+              kamak_oauth_loopback_authorize(lb, "https://as.example/authorize?state=s3", uri, out,
+                                             strlen(uri) + 4));
     browser_join(&g_br);
     EXPECT_EQ(500, g_br.status[5]);
     EXPECT_STREQ("", out);
-    mcp_oauth_loopback_destroy(lb);
+    kamak_oauth_loopback_destroy(lb);
 }
 
 UTEST(oauth_loopback, outlasts_a_local_flood)
@@ -365,69 +365,69 @@ UTEST(oauth_loopback, outlasts_a_local_flood)
      * connects; each slot would hold for 10 s. The redirect still arrives well
      * within the 5 s wait, because new connections replace silent ones.
      */
-    mcp_oauth_loopback *lb = make_loopback(5000);
+    kamak_oauth_loopback *lb = make_loopback(5000);
     ASSERT_TRUE(lb != NULL);
-    const char *uri = mcp_oauth_loopback_redirect_uri(lb);
+    const char *uri = kamak_oauth_loopback_redirect_uri(lb);
     g_br.mode = BROWSER_FLOOD;
     g_br.query = "code=abc&state=f1";
     char out[512];
-    uint64_t t0 = mcp__mono_ms();
-    EXPECT_EQ(MCP_OK, mcp_oauth_loopback_authorize(lb, "https://as.example/authorize?state=f1", uri,
-                                                   out, sizeof out));
+    uint64_t t0 = kamak__mono_ms();
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_loopback_authorize(lb, "https://as.example/authorize?state=f1",
+                                                       uri, out, sizeof out));
     browser_join(&g_br);
     EXPECT_EQ(200, g_br.status[5]);
-    EXPECT_LT(mcp__mono_ms() - t0, (uint64_t)4000);
+    EXPECT_LT(kamak__mono_ms() - t0, (uint64_t)4000);
 
     /* A client that half-closes right after its request is still answered. */
     g_br.mode = BROWSER_HALF;
     g_br.query = "code=abc&state=h1";
-    EXPECT_EQ(MCP_OK, mcp_oauth_loopback_authorize(lb, "https://as.example/authorize?state=h1", uri,
-                                                   out, sizeof out));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_loopback_authorize(lb, "https://as.example/authorize?state=h1",
+                                                       uri, out, sizeof out));
     browser_join(&g_br);
     char want[512];
     (void)snprintf(want, sizeof want, "%s?%s", uri, g_br.query);
     EXPECT_STREQ(want, out);
     EXPECT_TRUE(strncmp(g_br.page, "HTTP/1.1 200", 12) == 0);
-    mcp_oauth_loopback_destroy(lb);
+    kamak_oauth_loopback_destroy(lb);
 }
 
 UTEST(oauth_loopback, times_out_and_cancels)
 {
-    mcp_oauth_loopback *lb = make_loopback(200);
+    kamak_oauth_loopback *lb = make_loopback(200);
     ASSERT_TRUE(lb != NULL);
-    const char *uri = mcp_oauth_loopback_redirect_uri(lb);
+    const char *uri = kamak_oauth_loopback_redirect_uri(lb);
     const char *url = "https://as.example/authorize?state=s";
     char out[256];
 
     /* Nobody comes back. */
-    uint64_t t0 = mcp__mono_ms();
-    EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
-    EXPECT_GE(mcp__mono_ms() - t0, (uint64_t)190);
+    uint64_t t0 = kamak__mono_ms();
+    EXPECT_EQ(KAMAK_ERR_TIMEOUT, kamak_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
+    EXPECT_GE(kamak__mono_ms() - t0, (uint64_t)190);
     EXPECT_EQ(1, g_br.opened);
 
     /* Cancelled before the wait: the URL is not shown, and the next wait is not cancelled. */
-    mcp_oauth_loopback_cancel(lb);
-    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
+    kamak_oauth_loopback_cancel(lb);
+    EXPECT_EQ(KAMAK_ERR_CANCELLED, kamak_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
     EXPECT_EQ(1, g_br.opened);
-    EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
+    EXPECT_EQ(KAMAK_ERR_TIMEOUT, kamak_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
     EXPECT_EQ(2, g_br.opened);
 
     /* Cancelled from another thread during the wait, well before the timeout. */
-    mcp_oauth_loopback_destroy(lb);
+    kamak_oauth_loopback_destroy(lb);
     lb = make_loopback(60000);
     ASSERT_TRUE(lb != NULL);
-    uri = mcp_oauth_loopback_redirect_uri(lb);
+    uri = kamak_oauth_loopback_redirect_uri(lb);
     g_br.mode = BROWSER_CANCEL;
-    t0 = mcp__mono_ms();
-    EXPECT_EQ(MCP_ERR_CANCELLED, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
+    t0 = kamak__mono_ms();
+    EXPECT_EQ(KAMAK_ERR_CANCELLED, kamak_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
     browser_join(&g_br);
-    EXPECT_LT(mcp__mono_ms() - t0, (uint64_t)30000);
+    EXPECT_LT(kamak__mono_ms() - t0, (uint64_t)30000);
 
     /* The URL could not be shown: its status is returned. */
     g_br.mode = BROWSER_NONE;
-    g_br.open_result = MCP_ERR_UNSUPPORTED;
-    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
-    mcp_oauth_loopback_destroy(lb);
+    g_br.open_result = KAMAK_ERR_UNSUPPORTED;
+    EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_oauth_loopback_authorize(lb, url, uri, out, sizeof out));
+    kamak_oauth_loopback_destroy(lb);
 }
 
 #if defined(__linux__)
@@ -437,15 +437,15 @@ UTEST(oauth_loopback, times_out_and_cancels)
 
 /*
  * Out of descriptors, accept fails and leaves the connection queued, so the
- * listener stays readable: the wait ends with MCP_ERR_IO instead of polling
+ * listener stays readable: the wait ends with KAMAK_ERR_IO instead of polling
  * it again until the timeout. Run in a child, whose descriptors can be used up.
  */
 UTEST(oauth_loopback, ends_when_accept_keeps_failing)
 {
-    mcp_oauth_loopback *lb = make_loopback(5000);
+    kamak_oauth_loopback *lb = make_loopback(5000);
     ASSERT_TRUE(lb != NULL);
-    const char *uri = mcp_oauth_loopback_redirect_uri(lb);
-    uint64_t t0 = mcp__mono_ms();
+    const char *uri = kamak_oauth_loopback_redirect_uri(lb);
+    uint64_t t0 = kamak__mono_ms();
     pid_t pid = fork();
     ASSERT_NE(-1, (int)pid);
     if (pid == 0) {
@@ -463,9 +463,9 @@ UTEST(oauth_loopback, ends_when_accept_keeps_failing)
             _exit(4);
         }
         char out[256];
-        mcp_status st = mcp_oauth_loopback_authorize(lb, "https://as.example/authorize?state=s",
-                                                     uri, out, sizeof out);
-        _exit(st == MCP_ERR_IO ? 0 : st == MCP_ERR_TIMEOUT ? 5 : 6);
+        kamak_status st = kamak_oauth_loopback_authorize(lb, "https://as.example/authorize?state=s",
+                                                         uri, out, sizeof out);
+        _exit(st == KAMAK_ERR_IO ? 0 : st == KAMAK_ERR_TIMEOUT ? 5 : 6);
     }
     sleep_ms(100);
     tsock s = tconnect(g_br.port); /* queued; the child cannot accept it */
@@ -474,11 +474,11 @@ UTEST(oauth_loopback, ends_when_accept_keeps_failing)
     EXPECT_EQ((int)pid, (int)waitpid(pid, &status, 0));
     EXPECT_TRUE(WIFEXITED(status));
     EXPECT_EQ(0, WEXITSTATUS(status));
-    EXPECT_LT(mcp__mono_ms() - t0, (uint64_t)4000);
+    EXPECT_LT(kamak__mono_ms() - t0, (uint64_t)4000);
     if (s != TBAD) {
         tclose(s);
     }
-    mcp_oauth_loopback_destroy(lb);
+    kamak_oauth_loopback_destroy(lb);
 }
 #endif
 
@@ -494,9 +494,9 @@ UTEST(oauth_loopback, opens_only_web_urls)
         "https://a.example/a\\b",  "https://a.example/`id`",
         "https://a.example/{x}",   "https://a.example/a^b",
     };
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_open_browser(NULL));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_open_browser(NULL));
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
-        EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_oauth_open_browser(bad[i]));
+        EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_oauth_open_browser(bad[i]));
     }
 }
 
@@ -525,7 +525,7 @@ UTEST(oauth_loopback, launches_xdg_open)
     (void)snprintf(path, sizeof path, "%s:/usr/bin:/bin", dir);
     ASSERT_EQ(0, setenv("PATH", path, 1));
     const char *url = "https://as.example/authorize?a=1&b=$(id);c='x'&d=%22";
-    EXPECT_EQ(MCP_OK, mcp_oauth_open_browser(url));
+    EXPECT_EQ(KAMAK_OK, kamak_oauth_open_browser(url));
     char got[256] = "";
     for (int i = 0; i < 500 && got[0] == '\0'; i++) { /* it runs in the background */
         f = fopen(opened, "r");
@@ -542,9 +542,9 @@ UTEST(oauth_loopback, launches_xdg_open)
     /* No xdg-open on PATH, also when the application ignores SIGCHLD (no exit status). */
     (void)snprintf(path, sizeof path, "%s/none", dir);
     ASSERT_EQ(0, setenv("PATH", path, 1));
-    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_open_browser(url));
+    EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_oauth_open_browser(url));
     void (*prev)(int) = signal(SIGCHLD, SIG_IGN);
-    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_oauth_open_browser(url));
+    EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_oauth_open_browser(url));
     (void)signal(SIGCHLD, prev);
 
     if (saved != NULL) {

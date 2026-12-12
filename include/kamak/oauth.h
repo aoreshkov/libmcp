@@ -3,8 +3,8 @@
  * @file oauth.h
  * @brief Authorization: the MCP client as an OAuth 2.1 client.
  *
- * Available when #MCP_HAS_HTTP_CLIENT is 1. Pass an ::mcp_oauth_client in
- * ::mcp_http_client_options.oauth: the transport then sends its access token
+ * Available when #KAMAK_HAS_HTTP_CLIENT is 1. Pass an ::kamak_oauth_client in
+ * ::kamak_http_client_options.oauth: the transport then sends its access token
  * with every request and, when the server answers `401` or `403` with a Bearer
  * challenge, authorizes and sends the request again. Authorizing means:
  *
@@ -17,7 +17,7 @@
  *    equal that entry exactly, and `code_challenge_methods_supported` must
  *    include `S256`.
  *  - The client's identity at that issuer: pre-registered credentials
- *    (::mcp_oauth_client_options.credentials), else a Client ID Metadata
+ *    (::kamak_oauth_client_options.credentials), else a Client ID Metadata
  *    Document URL where the server supports it, else Dynamic Client
  *    Registration (RFC 7591). Registrations are kept per issuer and never
  *    shown to another authorization server.
@@ -33,7 +33,7 @@
  *  - Refresh tokens: after `401`, a refresh token is tried first. A token
  *    endpoint that cannot be reached fails the request without asking the user.
  *  - The user is asked at most once per request: a server that refuses the
- *    token just authorized fails the request with #MCP_ERR_UNAUTHORIZED.
+ *    token just authorized fails the request with #KAMAK_ERR_UNAUTHORIZED.
  *  - Transport security: tokens go only to an `https` server URL, or `http` on
  *    a loopback host (`localhost`, `127.x.y.z`, `[::1]`). Metadata, issuers
  *    and endpoints must be `https`; `http` to a loopback host is accepted only
@@ -42,55 +42,55 @@
  *    can still name any `https` URL for discovery; the client sends it no
  *    credential of another authorization server.
  *
- * The flow runs inside mcp_client_poll() and blocks it: discovery,
+ * The flow runs inside kamak_client_poll() and blocks it: discovery,
  * registration and token requests are synchronous, and so is
- * ::mcp_oauth_client_options.authorize, which must show the authorization URL
+ * ::kamak_oauth_client_options.authorize, which must show the authorization URL
  * to the user and wait for the redirect. To authorize before connecting, for
- * example from a worker thread, call mcp_oauth_client_authorize().
+ * example from a worker thread, call kamak_oauth_client_authorize().
  *
  * Tokens and registrations live in memory. To keep them across runs, save
- * what ::mcp_oauth_client_options.save_tokens and
- * ::mcp_oauth_client_options.save_registration report, and give it back with
- * mcp_oauth_client_set_tokens() and mcp_oauth_client_set_registration() after
- * creating the next client. libmcp writes nothing to disk itself: access
+ * what ::kamak_oauth_client_options.save_tokens and
+ * ::kamak_oauth_client_options.save_registration report, and give it back with
+ * kamak_oauth_client_set_tokens() and kamak_oauth_client_set_registration() after
+ * creating the next client. libkamak writes nothing to disk itself: access
  * tokens, refresh tokens and client secrets are credentials, so keep them
  * where only the user can read them, such as the platform's keychain or a
  * file with owner-only permissions.
  *
- * An ::mcp_oauth_client is not thread-safe. It may serve several transports
+ * An ::kamak_oauth_client is not thread-safe. It may serve several transports
  * of one thread; their servers are told apart by URL. Tokens and client
  * secrets are wiped from memory when they are freed.
  *
  * The callbacks (`authorize`, `save_tokens`, `save_registration`, `log`,
- * `configure`) run during a flow. From them, mcp_oauth_client_authorize(),
- * mcp_oauth_client_set_tokens() and mcp_oauth_client_set_registration() fail
- * with #MCP_ERR_INVALID_ARGUMENT, and mcp_oauth_client_destroy() frees the
+ * `configure`) run during a flow. From them, kamak_oauth_client_authorize(),
+ * kamak_oauth_client_set_tokens() and kamak_oauth_client_set_registration() fail
+ * with #KAMAK_ERR_INVALID_ARGUMENT, and kamak_oauth_client_destroy() frees the
  * client only when the flow returns. Do not destroy or poll a transport that
  * uses the client from them.
  *
- * For a native application, ::mcp_oauth_loopback provides the redirect URI
+ * For a native application, ::kamak_oauth_loopback provides the redirect URI
  * and the `authorize` callback: it listens at `127.0.0.1` (RFC 8252 §7.3),
  * opens the system browser and captures the redirect. It needs no libcurl.
  */
-#ifndef MCP_OAUTH_H
-#define MCP_OAUTH_H
+#ifndef KAMAK_OAUTH_H
+#define KAMAK_OAUTH_H
 
-#include "mcp/config.h"
-#include "mcp/core.h"
-#include "mcp/protocol.h"
+#include "kamak/config.h"
+#include "kamak/core.h"
+#include "kamak/protocol.h"
 
-MCP_BEGIN_DECLS
+KAMAK_BEGIN_DECLS
 
 /** An OAuth 2.1 client: discovers authorization servers, authorizes, and keeps tokens. */
-typedef struct mcp_oauth_client mcp_oauth_client;
+typedef struct kamak_oauth_client kamak_oauth_client;
 
 /**
  * This client's identity at one authorization server: registered beforehand
- * (::mcp_oauth_client_options.credentials), or by Dynamic Client Registration
- * (::mcp_oauth_client_options.save_registration).
+ * (::kamak_oauth_client_options.credentials), or by Dynamic Client Registration
+ * (::kamak_oauth_client_options.save_registration).
  */
-typedef struct mcp_oauth_credentials {
-    uint32_t struct_size;      /**< sizeof(mcp_oauth_credentials); set by the INIT macro. */
+typedef struct kamak_oauth_credentials {
+    uint32_t struct_size;      /**< sizeof(kamak_oauth_credentials); set by the INIT macro. */
     const char *issuer;        /**< The authorization server's issuer identifier, exactly. */
     const char *client_id;     /**< Required. */
     const char *client_secret; /**< NULL: a public client. */
@@ -100,18 +100,18 @@ typedef struct mcp_oauth_credentials {
      * `token_endpoint_auth_methods_supported`.
      */
     const char *token_endpoint_auth_method;
-} mcp_oauth_credentials;
+} kamak_oauth_credentials;
 
-/** Initializes an ::mcp_oauth_credentials with its defaults. */
-#define MCP_OAUTH_CREDENTIALS_INIT MCP_STRUCT_INIT(mcp_oauth_credentials)
+/** Initializes an ::kamak_oauth_credentials with its defaults. */
+#define KAMAK_OAUTH_CREDENTIALS_INIT KAMAK_STRUCT_INIT(kamak_oauth_credentials)
 
 /**
  * The tokens held for one MCP server: reported by
- * ::mcp_oauth_client_options.save_tokens, given back with
- * mcp_oauth_client_set_tokens().
+ * ::kamak_oauth_client_options.save_tokens, given back with
+ * kamak_oauth_client_set_tokens().
  */
-typedef struct mcp_oauth_tokens {
-    uint32_t struct_size; /**< sizeof(mcp_oauth_tokens); set by the INIT macro. */
+typedef struct kamak_oauth_tokens {
+    uint32_t struct_size; /**< sizeof(kamak_oauth_tokens); set by the INIT macro. */
     /** The MCP server's URL, exactly as the transport was given it. Required. */
     const char *server_url;
     const char *resource;      /**< Its protected resource identifier (RFC 8707). */
@@ -121,40 +121,40 @@ typedef struct mcp_oauth_tokens {
     const char *refresh_token; /**< NULL: none. */
     /** When the access token expires, in seconds since the Unix epoch. 0: not known. */
     int64_t expires_at;
-} mcp_oauth_tokens;
+} kamak_oauth_tokens;
 
-/** Initializes an ::mcp_oauth_tokens with its defaults. */
-#define MCP_OAUTH_TOKENS_INIT MCP_STRUCT_INIT(mcp_oauth_tokens)
+/** Initializes an ::kamak_oauth_tokens with its defaults. */
+#define KAMAK_OAUTH_TOKENS_INIT KAMAK_STRUCT_INIT(kamak_oauth_tokens)
 
 /**
  * Shows @p url, the authorization request, to the user (typically by opening
  * a browser) and waits until the authorization server redirects to
  * @p redirect_uri. Writes the URL of that redirect, query included and
- * NUL-terminated, to @p out (@p cap bytes) and returns #MCP_OK. Any other
+ * NUL-terminated, to @p out (@p cap bytes) and returns #KAMAK_OK. Any other
  * status abandons the authorization: the request fails with
- * #MCP_ERR_UNAUTHORIZED.
+ * #KAMAK_ERR_UNAUTHORIZED.
  */
-typedef mcp_status (*mcp_oauth_authorize_fn)(void *user, const char *url, const char *redirect_uri,
-                                             char *out, size_t cap);
+typedef kamak_status (*kamak_oauth_authorize_fn)(void *user, const char *url,
+                                                 const char *redirect_uri, char *out, size_t cap);
 
-/** Options for mcp_oauth_client_create(). */
-typedef struct mcp_oauth_client_options {
-    uint32_t struct_size; /**< sizeof(mcp_oauth_client_options); set by the INIT macro. */
+/** Options for kamak_oauth_client_create(). */
+typedef struct kamak_oauth_client_options {
+    uint32_t struct_size; /**< sizeof(kamak_oauth_client_options); set by the INIT macro. */
     /**
      * Required: where the authorization server sends the user back. For a
      * native application a loopback URI such as `http://127.0.0.1:8765/callback`.
      * An `https` URI, `http` to a loopback host, or a private-use scheme
      * (`com.example.app:/callback`); plain `http` to any other host is
-     * #MCP_ERR_INVALID_ARGUMENT. No fragment.
+     * #KAMAK_ERR_INVALID_ARGUMENT. No fragment.
      */
     const char *redirect_uri;
-    mcp_oauth_authorize_fn authorize; /**< Required. */
-    void *user;                       /**< Passed to the callbacks. */
+    kamak_oauth_authorize_fn authorize; /**< Required. */
+    void *user;                         /**< Passed to the callbacks. */
     /**
      * Pre-registered clients, one per issuer: @ref credential_count pointers,
-     * each to a struct initialized with #MCP_OAUTH_CREDENTIALS_INIT. Copied.
+     * each to a struct initialized with #KAMAK_OAUTH_CREDENTIALS_INIT. Copied.
      */
-    const mcp_oauth_credentials *const *credentials;
+    const kamak_oauth_credentials *const *credentials;
     size_t credential_count; /**< Number of entries in `credentials`. */
     /**
      * HTTPS URL of this client's Client ID Metadata Document, used as its
@@ -162,7 +162,7 @@ typedef struct mcp_oauth_client_options {
      * `client_id_metadata_document_supported`. NULL: none.
      */
     const char *client_metadata_url;
-    /** `client_name` for Dynamic Client Registration. NULL: "libmcp". */
+    /** `client_name` for Dynamic Client Registration. NULL: "libkamak". */
     const char *client_name;
     /**
      * Never register dynamically. Dynamic Client Registration is a deprecated
@@ -189,18 +189,18 @@ typedef struct mcp_oauth_client_options {
      * when the server's tokens are to be forgotten. @p tokens and its strings
      * are valid only during the call. Optional.
      */
-    void (*save_tokens)(void *user, const mcp_oauth_tokens *tokens);
+    void (*save_tokens)(void *user, const kamak_oauth_tokens *tokens);
     /**
      * Called after Dynamic Client Registration with the new registration,
      * which is valid only during the call. Without it saved and given back, a
-     * new ::mcp_oauth_client registers again. Optional.
+     * new ::kamak_oauth_client registers again. Optional.
      */
-    void (*save_registration)(void *user, const mcp_oauth_credentials *registration);
+    void (*save_registration)(void *user, const kamak_oauth_credentials *registration);
     /**
      * Reports the first Dynamic Client Registration this client makes (a
      * deprecated feature), with @ref user. NULL: not reported.
      */
-    mcp_deprecation_fn on_deprecation;
+    kamak_deprecation_fn on_deprecation;
     /**
      * Refuse authorization servers without RFC 9207 support, whose metadata
      * lacks `authorization_response_iss_parameter_supported`. Without `iss` in
@@ -212,30 +212,30 @@ typedef struct mcp_oauth_client_options {
      * authorization servers do not support RFC 9207 yet.
      */
     bool require_iss;
-} mcp_oauth_client_options;
+} kamak_oauth_client_options;
 
-/** Initializes an ::mcp_oauth_client_options with its defaults. */
-#define MCP_OAUTH_CLIENT_OPTIONS_INIT MCP_STRUCT_INIT(mcp_oauth_client_options)
+/** Initializes an ::kamak_oauth_client_options with its defaults. */
+#define KAMAK_OAUTH_CLIENT_OPTIONS_INIT KAMAK_STRUCT_INIT(kamak_oauth_client_options)
 
 /**
- * Creates an OAuth client. Fails with #MCP_ERR_UNSUPPORTED when libmcp was
- * built without libcurl, and with #MCP_ERR_INVALID_ARGUMENT when
+ * Creates an OAuth client. Fails with #KAMAK_ERR_UNSUPPORTED when libkamak was
+ * built without libcurl, and with #KAMAK_ERR_INVALID_ARGUMENT when
  * `redirect_uri` or `authorize` is missing or a URL is malformed.
  */
-MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_create(const mcp_oauth_client_options *options,
-                                                         mcp_oauth_client **out);
+KAMAK_NODISCARD KAMAK_API kamak_status
+kamak_oauth_client_create(const kamak_oauth_client_options *options, kamak_oauth_client **out);
 
 /** Frees the client and wipes its tokens and secrets. NULL is ignored. */
-MCP_API void mcp_oauth_client_destroy(mcp_oauth_client *client);
+KAMAK_API void kamak_oauth_client_destroy(kamak_oauth_client *client);
 
 /**
  * Authorizes for the MCP server at @p server_url now, without waiting for it
  * to refuse a request: discovers its metadata at the well-known URIs and runs
- * the flow. Returns #MCP_OK when a token is held, else
- * #MCP_ERR_UNAUTHORIZED (or #MCP_ERR_NO_MEMORY).
+ * the flow. Returns #KAMAK_OK when a token is held, else
+ * #KAMAK_ERR_UNAUTHORIZED (or #KAMAK_ERR_NO_MEMORY).
  */
-MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_authorize(mcp_oauth_client *client,
-                                                            const char *server_url);
+KAMAK_NODISCARD KAMAK_API kamak_status kamak_oauth_client_authorize(kamak_oauth_client *client,
+                                                                    const char *server_url);
 
 /**
  * Gives the client tokens saved earlier for @p tokens->server_url, replacing
@@ -246,7 +246,7 @@ MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_authorize(mcp_oauth_client *cl
  * protected resource metadata later names another issuer or resource makes
  * the client drop them.
  *
- * Fails with #MCP_ERR_INVALID_ARGUMENT when `server_url` is missing, or when a
+ * Fails with #KAMAK_ERR_INVALID_ARGUMENT when `server_url` is missing, or when a
  * token is given without `resource` and `issuer`, `server_url` is not an
  * https URL (http only for loopback hosts), `resource` does not name the
  * server (the same origin, and a path prefix of its URL), `issuer` is not an
@@ -254,18 +254,18 @@ MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_authorize(mcp_oauth_client *cl
  * hosts), or a token or `scope` holds characters a token or scope cannot.
  * Also fails so when called from one of the client's callbacks.
  */
-MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_set_tokens(mcp_oauth_client *client,
-                                                             const mcp_oauth_tokens *tokens);
+KAMAK_NODISCARD KAMAK_API kamak_status
+kamak_oauth_client_set_tokens(kamak_oauth_client *client, const kamak_oauth_tokens *tokens);
 
 /**
  * Gives the client a registration saved earlier, replacing any it holds for
  * @p registration->issuer (pre-registered credentials included). Copied.
- * Fails with #MCP_ERR_INVALID_ARGUMENT when `issuer` or `client_id` is missing
+ * Fails with #KAMAK_ERR_INVALID_ARGUMENT when `issuer` or `client_id` is missing
  * or empty, or `token_endpoint_auth_method` is not one of those listed for it
  * (a secret method without `client_secret` included).
  */
-MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_set_registration(
-    mcp_oauth_client *client, const mcp_oauth_credentials *registration);
+KAMAK_NODISCARD KAMAK_API kamak_status kamak_oauth_client_set_registration(
+    kamak_oauth_client *client, const kamak_oauth_credentials *registration);
 
 /* ---- Loopback redirect helper (RFC 8252) ------------------------------------------------- */
 
@@ -274,24 +274,24 @@ MCP_NODISCARD MCP_API mcp_status mcp_oauth_client_set_registration(
  * redirect URI, `http://127.0.0.1:<port><path>`. Available in every build.
  *
  * @code
- * mcp_oauth_loopback *lb = NULL;
- * mcp_status st = mcp_oauth_loopback_create(NULL, &lb);    // a free port, "/callback"
- * mcp_oauth_client_options o = MCP_OAUTH_CLIENT_OPTIONS_INIT;
- * o.redirect_uri = mcp_oauth_loopback_redirect_uri(lb);
- * o.authorize = mcp_oauth_loopback_authorize;
+ * kamak_oauth_loopback *lb = NULL;
+ * kamak_status st = kamak_oauth_loopback_create(NULL, &lb);    // a free port, "/callback"
+ * kamak_oauth_client_options o = KAMAK_OAUTH_CLIENT_OPTIONS_INIT;
+ * o.redirect_uri = kamak_oauth_loopback_redirect_uri(lb);
+ * o.authorize = kamak_oauth_loopback_authorize;
  * o.user = lb;
  * @endcode
  *
- * It listens from mcp_oauth_loopback_create() until
- * mcp_oauth_loopback_destroy(), so the redirect URI stays the same for every
- * authorization of the OAuth client. Only mcp_oauth_loopback_cancel() may be
+ * It listens from kamak_oauth_loopback_create() until
+ * kamak_oauth_loopback_destroy(), so the redirect URI stays the same for every
+ * authorization of the OAuth client. Only kamak_oauth_loopback_cancel() may be
  * called from another thread.
  */
-typedef struct mcp_oauth_loopback mcp_oauth_loopback;
+typedef struct kamak_oauth_loopback kamak_oauth_loopback;
 
-/** Options for mcp_oauth_loopback_create(). */
-typedef struct mcp_oauth_loopback_options {
-    uint32_t struct_size; /**< sizeof(mcp_oauth_loopback_options); set by the INIT macro. */
+/** Options for kamak_oauth_loopback_create(). */
+typedef struct kamak_oauth_loopback_options {
+    uint32_t struct_size; /**< sizeof(kamak_oauth_loopback_options); set by the INIT macro. */
     /**
      * The port to listen on. 0: one the system chooses. Authorization servers
      * must accept any port in a loopback redirect URI (RFC 8252 §7.3); give a
@@ -300,75 +300,76 @@ typedef struct mcp_oauth_loopback_options {
     uint16_t port;
     /** The redirect URI's path: `/`, then letters, digits, `-._~` and `/`. NULL: "/callback". */
     const char *path;
-    /** How long mcp_oauth_loopback_authorize() waits for the redirect. 0: 5 minutes. */
+    /** How long kamak_oauth_loopback_authorize() waits for the redirect. 0: 5 minutes. */
     uint32_t timeout_ms;
     /**
      * Shows the authorization URL to the user, for example by opening a
-     * browser or printing it. Returns #MCP_OK once it is shown; another status
-     * ends the authorization with that status. NULL: mcp_oauth_open_browser().
+     * browser or printing it. Returns #KAMAK_OK once it is shown; another status
+     * ends the authorization with that status. NULL: kamak_oauth_open_browser().
      */
-    mcp_status (*open_url)(void *user, const char *url);
+    kamak_status (*open_url)(void *user, const char *url);
     void *user; /**< Passed to open_url. */
-} mcp_oauth_loopback_options;
+} kamak_oauth_loopback_options;
 
-/** Initializes an ::mcp_oauth_loopback_options with its defaults. */
-#define MCP_OAUTH_LOOPBACK_OPTIONS_INIT MCP_STRUCT_INIT(mcp_oauth_loopback_options)
+/** Initializes an ::kamak_oauth_loopback_options with its defaults. */
+#define KAMAK_OAUTH_LOOPBACK_OPTIONS_INIT KAMAK_STRUCT_INIT(kamak_oauth_loopback_options)
 
 /**
  * Starts listening at `127.0.0.1`. @p options may be NULL for the defaults.
- * Fails with #MCP_ERR_INVALID_ARGUMENT for a malformed path, and with
- * #MCP_ERR_IO when the port cannot be bound (for example, a fixed port that
+ * Fails with #KAMAK_ERR_INVALID_ARGUMENT for a malformed path, and with
+ * #KAMAK_ERR_IO when the port cannot be bound (for example, a fixed port that
  * is in use).
  */
-MCP_NODISCARD MCP_API mcp_status
-mcp_oauth_loopback_create(const mcp_oauth_loopback_options *options, mcp_oauth_loopback **out);
+KAMAK_NODISCARD KAMAK_API kamak_status kamak_oauth_loopback_create(
+    const kamak_oauth_loopback_options *options, kamak_oauth_loopback **out);
 
 /** Stops listening and frees the helper. NULL is ignored. */
-MCP_API void mcp_oauth_loopback_destroy(mcp_oauth_loopback *loopback);
+KAMAK_API void kamak_oauth_loopback_destroy(kamak_oauth_loopback *loopback);
 
 /**
  * The redirect URI, `http://127.0.0.1:<port><path>`, for
- * ::mcp_oauth_client_options.redirect_uri. Valid until the helper is
+ * ::kamak_oauth_client_options.redirect_uri. Valid until the helper is
  * destroyed.
  */
-MCP_API const char *mcp_oauth_loopback_redirect_uri(const mcp_oauth_loopback *loopback);
+KAMAK_API const char *kamak_oauth_loopback_redirect_uri(const kamak_oauth_loopback *loopback);
 
 /**
- * An ::mcp_oauth_authorize_fn, with the helper as its @p loopback (the
+ * An ::kamak_oauth_authorize_fn, with the helper as its @p loopback (the
  * client's `user`). An application that needs `user` for its other callbacks
  * calls this from its own `authorize` callback instead.
  *
- * Shows @p url (see ::mcp_oauth_loopback_options.open_url), then waits for
+ * Shows @p url (see ::kamak_oauth_loopback_options.open_url), then waits for
  * the browser's request to the redirect URI that carries the `state` of
  * @p url. That request is answered with a page that sends the user back to
  * the application, and its URL is written to @p out. Other requests (another
  * path or `state`, another method, a `Host` other than the redirect URI's)
  * are refused, and the wait goes on.
  *
- * Returns #MCP_OK; #MCP_ERR_TIMEOUT or #MCP_ERR_CANCELLED; the status of
- * `open_url`; #MCP_ERR_BUFFER_TOO_SMALL when the redirect URL does not fit;
- * #MCP_ERR_INVALID_ARGUMENT when @p redirect_uri is not the helper's or
- * @p url has no `state`; or #MCP_ERR_IO. One wait at a time.
+ * Returns #KAMAK_OK; #KAMAK_ERR_TIMEOUT or #KAMAK_ERR_CANCELLED; the status of
+ * `open_url`; #KAMAK_ERR_BUFFER_TOO_SMALL when the redirect URL does not fit;
+ * #KAMAK_ERR_INVALID_ARGUMENT when @p redirect_uri is not the helper's or
+ * @p url has no `state`; or #KAMAK_ERR_IO. One wait at a time.
  */
-MCP_NODISCARD MCP_API mcp_status mcp_oauth_loopback_authorize(void *loopback, const char *url,
-                                                              const char *redirect_uri, char *out,
-                                                              size_t cap);
+KAMAK_NODISCARD KAMAK_API kamak_status kamak_oauth_loopback_authorize(void *loopback,
+                                                                      const char *url,
+                                                                      const char *redirect_uri,
+                                                                      char *out, size_t cap);
 
 /**
- * Ends the wait in progress with #MCP_ERR_CANCELLED, or the next one if none
+ * Ends the wait in progress with #KAMAK_ERR_CANCELLED, or the next one if none
  * is in progress, for example when the user gives up. Any thread may call it.
  */
-MCP_API void mcp_oauth_loopback_cancel(mcp_oauth_loopback *loopback);
+KAMAK_API void kamak_oauth_loopback_cancel(kamak_oauth_loopback *loopback);
 
 /**
  * Opens an `http` or `https` @p url in the user's default browser, without
  * waiting for it: `ShellExecuteW` on Windows, `open` on macOS, `xdg-open`
- * elsewhere. Fails with #MCP_ERR_INVALID_ARGUMENT for another scheme or a
- * character other than visible ASCII, with #MCP_ERR_UNSUPPORTED when there is
- * no `xdg-open`, and with #MCP_ERR_IO when the launcher fails.
+ * elsewhere. Fails with #KAMAK_ERR_INVALID_ARGUMENT for another scheme or a
+ * character other than visible ASCII, with #KAMAK_ERR_UNSUPPORTED when there is
+ * no `xdg-open`, and with #KAMAK_ERR_IO when the launcher fails.
  */
-MCP_NODISCARD MCP_API mcp_status mcp_oauth_open_browser(const char *url);
+KAMAK_NODISCARD KAMAK_API kamak_status kamak_oauth_open_browser(const char *url);
 
-MCP_END_DECLS
+KAMAK_END_DECLS
 
-#endif /* MCP_OAUTH_H */
+#endif /* KAMAK_OAUTH_H */

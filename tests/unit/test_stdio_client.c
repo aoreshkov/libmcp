@@ -23,20 +23,20 @@
 #endif
 
 #include "ext_loop.h"
-#include "mcp/client.h"
-#include "mcp/server.h"
-#include "mcp/stdio.h"
+#include "kamak/client.h"
+#include "kamak/server.h"
+#include "kamak/stdio.h"
 #include "utest.h"
 
-static mcp_status accept_all(mcp_client_input *in, void *user)
+static kamak_status accept_all(kamak_client_input *in, void *user)
 {
     (void)user;
-    return mcp_client_input_respond(in, MCP_STR("{\"action\":\"accept\",\"content\":{}}"));
+    return kamak_client_input_respond(in, KAMAK_STR("{\"action\":\"accept\",\"content\":{}}"));
 }
 
 static int g_progress;
 
-static void on_progress(mcp_client_request *rq, double progress, double total, mcp_str message,
+static void on_progress(kamak_client_request *rq, double progress, double total, kamak_str message,
                         void *user)
 {
     (void)rq;
@@ -47,67 +47,70 @@ static void on_progress(mcp_client_request *rq, double progress, double total, m
     g_progress++;
 }
 
-static mcp_client *client_for(mcp_client_transport *tr)
+static kamak_client *client_for(kamak_client_transport *tr)
 {
-    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
-    o.info.name = MCP_STR("stdio-test");
-    o.info.version = MCP_STR("1");
+    kamak_client_options o = KAMAK_CLIENT_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("stdio-test");
+    o.info.version = KAMAK_STR("1");
     o.on_elicit = accept_all;
     o.request_timeout_ms = 10000;
-    mcp_client *c = NULL;
-    return mcp_client_create(&o, tr, &c) == MCP_OK ? c : NULL;
+    kamak_client *c = NULL;
+    return kamak_client_create(&o, tr, &c) == KAMAK_OK ? c : NULL;
 }
 
-static mcp_client *launch(const char *const *argv)
+static kamak_client *launch(const char *const *argv)
 {
-    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    kamak_stdio_client_options so = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
     so.argv = argv;
     so.shutdown_timeout_ms = 500;
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    if (mcp_stdio_client_transport_create(&so, &tr) != MCP_OK) {
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    if (kamak_stdio_client_transport_create(&so, &tr) != KAMAK_OK) {
         return NULL;
     }
     return client_for(&tr);
 }
 
 /* The text of content item i of a tools/call result, or "" if absent. */
-static mcp_str nth_text(const mcp_client_request *rq, size_t i)
+static kamak_str nth_text(const kamak_client_request *rq, size_t i)
 {
-    const mcp_json *content = mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("content"));
-    mcp_str t = MCP_STR("");
-    if (mcp_json_get_string(mcp_json_obj_get(mcp_json_arr_get(content, i), MCP_STR("text")), &t) !=
-        MCP_OK) {
-        t = MCP_STR("");
+    const kamak_json *content =
+        kamak_json_obj_get(kamak_client_request_result(rq), KAMAK_STR("content"));
+    kamak_str t = KAMAK_STR("");
+    if (kamak_json_get_string(kamak_json_obj_get(kamak_json_arr_get(content, i), KAMAK_STR("text")),
+                              &t) != KAMAK_OK) {
+        t = KAMAK_STR("");
     }
     return t;
 }
 
-static bool first_text(const mcp_client_request *rq, const char *want)
+static bool first_text(const kamak_client_request *rq, const char *want)
 {
-    return mcp_str_eq(nth_text(rq, 0), mcp_str_from_cstr(want));
+    return kamak_str_eq(nth_text(rq, 0), kamak_str_from_cstr(want));
 }
 
-static size_t content_count(const mcp_client_request *rq)
+static size_t content_count(const kamak_client_request *rq)
 {
-    return mcp_json_size(mcp_json_obj_get(mcp_client_request_result(rq), MCP_STR("content")));
+    return kamak_json_size(
+        kamak_json_obj_get(kamak_client_request_result(rq), KAMAK_STR("content")));
 }
 
 /* Calls a tool without arguments and waits; NULL if it failed. */
-static mcp_client_request *call(mcp_client *c, const char *tool)
+static kamak_client_request *call(kamak_client *c, const char *tool)
 {
-    mcp_client_request *rq = NULL;
-    if (mcp_client_call_tool(c, mcp_str_from_cstr(tool), MCP_STR(""), NULL, &rq) != MCP_OK) {
+    kamak_client_request *rq = NULL;
+    if (kamak_client_call_tool(c, kamak_str_from_cstr(tool), KAMAK_STR(""), NULL, &rq) !=
+        KAMAK_OK) {
         return NULL;
     }
-    if (mcp_client_wait(rq) != MCP_OK) {
-        mcp_client_request_free(rq);
+    if (kamak_client_wait(rq) != KAMAK_OK) {
+        kamak_client_request_free(rq);
         return NULL;
     }
     return rq;
 }
 
 /* The last component of a path, either separator. */
-static mcp_str last_component(const char *path)
+static kamak_str last_component(const char *path)
 {
     size_t n = strlen(path);
     while (n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\')) {
@@ -117,73 +120,73 @@ static mcp_str last_component(const char *path)
     while (start > 0 && path[start - 1] != '/' && path[start - 1] != '\\') {
         start--;
     }
-    return (mcp_str){path + start, n - start};
+    return (kamak_str){path + start, n - start};
 }
 
 UTEST(stdio_client, newer_options_are_unsupported)
 {
     static const char *const argv[] = {"server", NULL};
-    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    kamak_stdio_client_options so = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
     so.argv = argv;
     so.struct_size = (uint32_t)(sizeof so + 8);
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_stdio_client_transport_create(&so, &tr));
-    /* An output transport not set to MCP_CLIENT_TRANSPORT_INIT is refused before any launch. */
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_stdio_client_transport_create(&so, &tr));
+    /* An output transport not set to KAMAK_CLIENT_TRANSPORT_INIT is refused before any launch. */
     so.struct_size = (uint32_t)sizeof so;
     tr.struct_size = 0;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_stdio_client_transport_create(&so, &tr));
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_stdio_client_transport_create(&so, NULL));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_stdio_client_transport_create(&so, &tr));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_stdio_client_transport_create(&so, NULL));
 }
 
 UTEST(stdio_client, calls_rounds_progress_and_cancel)
 {
-    static const char *const argv[] = {MCP_TEST_STDIO_PEER, NULL};
-    mcp_client *c = launch(argv);
+    static const char *const argv[] = {KAMAK_TEST_STDIO_PEER, NULL};
+    kamak_client *c = launch(argv);
     ASSERT_TRUE(c != NULL);
-    mcp_client_request *rq = NULL;
-    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &rq));
-    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
-    mcp_client_request_free(rq);
+    kamak_client_request *rq = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_client_discover(c, NULL, &rq));
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(rq));
+    kamak_client_request_free(rq);
 
     /* Several requests in flight, answered out of order by id. */
-    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    kamak_client_request_options o = KAMAK_CLIENT_REQUEST_OPTIONS_INIT;
     o.on_progress = on_progress;
     g_progress = 0;
-    mcp_client_request *a = NULL;
-    mcp_client_request *b = NULL;
-    ASSERT_EQ(MCP_OK,
-              mcp_client_call_tool(c, MCP_STR("echo"), MCP_STR("{\"text\":\"one\"}"), &o, &a));
-    ASSERT_EQ(MCP_OK,
-              mcp_client_call_tool(c, MCP_STR("echo"), MCP_STR("{\"text\":\"two\"}"), &o, &b));
-    EXPECT_EQ(MCP_OK, mcp_client_wait(b));
-    EXPECT_EQ(MCP_OK, mcp_client_wait(a));
+    kamak_client_request *a = NULL;
+    kamak_client_request *b = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_client_call_tool(c, KAMAK_STR("echo"),
+                                               KAMAK_STR("{\"text\":\"one\"}"), &o, &a));
+    ASSERT_EQ(KAMAK_OK, kamak_client_call_tool(c, KAMAK_STR("echo"),
+                                               KAMAK_STR("{\"text\":\"two\"}"), &o, &b));
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(b));
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(a));
     EXPECT_TRUE(first_text(a, "one"));
     EXPECT_TRUE(first_text(b, "two"));
     EXPECT_EQ(2, g_progress);
-    mcp_client_request_free(a);
-    mcp_client_request_free(b);
+    kamak_client_request_free(a);
+    kamak_client_request_free(b);
 
-    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("confirm"), MCP_STR(""), NULL, &rq));
-    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    ASSERT_EQ(KAMAK_OK, kamak_client_call_tool(c, KAMAK_STR("confirm"), KAMAK_STR(""), NULL, &rq));
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(rq));
     EXPECT_TRUE(first_text(rq, "confirmed"));
-    mcp_client_request_free(rq);
+    kamak_client_request_free(rq);
 
     /* notifications/cancelled reaches the server. */
-    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("park"), MCP_STR(""), NULL, &rq));
-    mcp_client_request_cancel(rq);
-    mcp_client_request_free(rq);
-    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("finish"), MCP_STR(""), NULL, &rq));
-    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    ASSERT_EQ(KAMAK_OK, kamak_client_call_tool(c, KAMAK_STR("park"), KAMAK_STR(""), NULL, &rq));
+    kamak_client_request_cancel(rq);
+    kamak_client_request_free(rq);
+    ASSERT_EQ(KAMAK_OK, kamak_client_call_tool(c, KAMAK_STR("finish"), KAMAK_STR(""), NULL, &rq));
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(rq));
     EXPECT_TRUE(first_text(rq, "cancelled"));
-    mcp_client_request_free(rq);
-    mcp_client_destroy(c);
+    kamak_client_request_free(rq);
+    kamak_client_destroy(c);
 }
 
 UTEST(stdio_client, large_messages_both_ways)
 {
     /* Larger than any pipe buffer, so writes and reads take several rounds. */
-    static const char *const argv[] = {MCP_TEST_STDIO_PEER, NULL};
-    mcp_client *c = launch(argv);
+    static const char *const argv[] = {KAMAK_TEST_STDIO_PEER, NULL};
+    kamak_client *c = launch(argv);
     ASSERT_TRUE(c != NULL);
     enum { BIG = 300000 };
     static char args[BIG + 16];
@@ -194,26 +197,27 @@ UTEST(stdio_client, large_messages_both_ways)
     k += BIG;
     args[k++] = '"';
     args[k++] = '}';
-    mcp_client_request *rq = NULL;
-    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("echo"), (mcp_str){args, k}, NULL, &rq));
-    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
-    mcp_str t = nth_text(rq, 0);
+    kamak_client_request *rq = NULL;
+    ASSERT_EQ(KAMAK_OK,
+              kamak_client_call_tool(c, KAMAK_STR("echo"), (kamak_str){args, k}, NULL, &rq));
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(rq));
+    kamak_str t = nth_text(rq, 0);
     EXPECT_EQ((size_t)BIG, t.len);
     EXPECT_TRUE(t.len == BIG && t.ptr[0] == 'x' && t.ptr[BIG - 1] == 'x');
-    mcp_client_request_free(rq);
-    mcp_client_destroy(c);
+    kamak_client_request_free(rq);
+    kamak_client_destroy(c);
 }
 
 UTEST(stdio_client, an_external_loop_drives_the_client)
 {
-    static const char *const argv[] = {MCP_TEST_STDIO_PEER, NULL};
-    mcp_client *c = launch(argv);
+    static const char *const argv[] = {KAMAK_TEST_STDIO_PEER, NULL};
+    kamak_client *c = launch(argv);
     ASSERT_TRUE(c != NULL);
     ext_loop_stats s = {0};
-    mcp_client_request *rq = NULL;
-    ASSERT_EQ(MCP_OK, mcp_client_discover(c, NULL, &rq));
-    EXPECT_EQ(MCP_OK, ext_loop_until_done(c, rq, &s, 10000));
-    mcp_client_request_free(rq);
+    kamak_client_request *rq = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_client_discover(c, NULL, &rq));
+    EXPECT_EQ(KAMAK_OK, ext_loop_until_done(c, rq, &s, 10000));
+    kamak_client_request_free(rq);
     EXPECT_TRUE(s.max_fds >= 1);
     EXPECT_TRUE(s.woken >= 1);
 
@@ -227,28 +231,29 @@ UTEST(stdio_client, an_external_loop_drives_the_client)
     k += BIG;
     args[k++] = '"';
     args[k++] = '}';
-    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("echo"), (mcp_str){args, k}, NULL, &rq));
-    EXPECT_EQ(MCP_OK, ext_loop_until_done(c, rq, &s, 10000));
+    ASSERT_EQ(KAMAK_OK,
+              kamak_client_call_tool(c, KAMAK_STR("echo"), (kamak_str){args, k}, NULL, &rq));
+    EXPECT_EQ(KAMAK_OK, ext_loop_until_done(c, rq, &s, 10000));
     EXPECT_EQ((size_t)BIG, nth_text(rq, 0).len);
-    mcp_client_request_free(rq);
+    kamak_client_request_free(rq);
     EXPECT_EQ((size_t)2, s.max_fds);
 #if defined(_WIN32)
     EXPECT_TRUE(s.saw_handles);
 #endif
 
-    mcp_client_destroy(c);
+    kamak_client_destroy(c);
 
     /* The server's exit wakes the loop, and the poll reports it. */
-    static const char *const quits[] = {MCP_TEST_STDIO_PEER, "exit-after-line", NULL};
+    static const char *const quits[] = {KAMAK_TEST_STDIO_PEER, "exit-after-line", NULL};
     c = launch(quits);
     ASSERT_TRUE(c != NULL);
     ext_loop_stats q = {0};
-    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
-    EXPECT_EQ(MCP_ERR_IO, ext_loop_until_done(c, rq, &q, 10000));
-    EXPECT_EQ(MCP_ERR_IO, mcp_client_request_status(rq));
+    ASSERT_EQ(KAMAK_OK, kamak_client_list_tools(c, KAMAK_STR(""), NULL, &rq));
+    EXPECT_EQ(KAMAK_ERR_IO, ext_loop_until_done(c, rq, &q, 10000));
+    EXPECT_EQ(KAMAK_ERR_IO, kamak_client_request_status(rq));
     EXPECT_TRUE(q.woken >= 1);
-    mcp_client_request_free(rq);
-    mcp_client_destroy(c);
+    kamak_client_request_free(rq);
+    kamak_client_destroy(c);
 }
 
 /* Progress values seen, in order; a nested wait may run from the callback. */
@@ -257,11 +262,11 @@ static struct {
     int count;
     int out_of_order;
     int nest_at;
-    mcp_client_request *nested;
-    mcp_status nested_status;
+    kamak_client_request *nested;
+    kamak_status nested_status;
 } g_burst;
 
-static void on_burst(mcp_client_request *rq, double progress, double total, mcp_str message,
+static void on_burst(kamak_client_request *rq, double progress, double total, kamak_str message,
                      void *user)
 {
     (void)rq;
@@ -275,79 +280,79 @@ static void on_burst(mcp_client_request *rq, double progress, double total, mcp_
     g_burst.count++;
     if (g_burst.nested != NULL && g_burst.count == g_burst.nest_at) {
         /* Polls again from inside a delivered line: the rest must follow in order, once. */
-        mcp_client_request *n = g_burst.nested;
+        kamak_client_request *n = g_burst.nested;
         g_burst.nested = NULL;
-        g_burst.nested_status = mcp_client_wait(n);
+        g_burst.nested_status = kamak_client_wait(n);
     }
 }
 
 UTEST(stdio_client, many_lines_per_read_arrive_once_in_order)
 {
-    static const char *const argv[] = {MCP_TEST_STDIO_PEER, NULL};
-    mcp_client *c = launch(argv);
+    static const char *const argv[] = {KAMAK_TEST_STDIO_PEER, NULL};
+    kamak_client *c = launch(argv);
     ASSERT_TRUE(c != NULL);
-    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    kamak_client_request_options o = KAMAK_CLIENT_REQUEST_OPTIONS_INIT;
     o.on_progress = on_burst;
     memset(&g_burst, 0, sizeof g_burst);
-    mcp_client_request *rq = NULL;
-    ASSERT_EQ(MCP_OK,
-              mcp_client_call_tool(c, MCP_STR("burst"), MCP_STR("{\"count\":20000}"), &o, &rq));
-    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    kamak_client_request *rq = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_client_call_tool(c, KAMAK_STR("burst"),
+                                               KAMAK_STR("{\"count\":20000}"), &o, &rq));
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(rq));
     EXPECT_TRUE(first_text(rq, "done"));
     EXPECT_EQ(20000, g_burst.count);
     EXPECT_EQ(0, g_burst.out_of_order);
-    mcp_client_request_free(rq);
-    mcp_client_destroy(c);
+    kamak_client_request_free(rq);
+    kamak_client_destroy(c);
 }
 
 UTEST(stdio_client, a_nested_poll_keeps_line_order)
 {
-    static const char *const argv[] = {MCP_TEST_STDIO_PEER, NULL};
-    mcp_client *c = launch(argv);
+    static const char *const argv[] = {KAMAK_TEST_STDIO_PEER, NULL};
+    kamak_client *c = launch(argv);
     ASSERT_TRUE(c != NULL);
-    mcp_client_request_options o = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    kamak_client_request_options o = KAMAK_CLIENT_REQUEST_OPTIONS_INIT;
     o.on_progress = on_burst;
     memset(&g_burst, 0, sizeof g_burst);
-    mcp_client_request *a = NULL;
-    mcp_client_request *b = NULL;
-    ASSERT_EQ(MCP_OK,
-              mcp_client_call_tool(c, MCP_STR("burst"), MCP_STR("{\"count\":5000}"), &o, &a));
-    ASSERT_EQ(MCP_OK,
-              mcp_client_call_tool(c, MCP_STR("echo"), MCP_STR("{\"text\":\"b\"}"), NULL, &b));
+    kamak_client_request *a = NULL;
+    kamak_client_request *b = NULL;
+    ASSERT_EQ(KAMAK_OK,
+              kamak_client_call_tool(c, KAMAK_STR("burst"), KAMAK_STR("{\"count\":5000}"), &o, &a));
+    ASSERT_EQ(KAMAK_OK, kamak_client_call_tool(c, KAMAK_STR("echo"), KAMAK_STR("{\"text\":\"b\"}"),
+                                               NULL, &b));
     /* The server answers b after a's burst, so waiting for b from a's 100th
      * progress line delivers the other 4900 inside the callback. */
     g_burst.nest_at = 100;
     g_burst.nested = b;
-    g_burst.nested_status = MCP_ERR_INTERNAL;
-    EXPECT_EQ(MCP_OK, mcp_client_wait(a));
-    EXPECT_EQ(MCP_OK, g_burst.nested_status);
+    g_burst.nested_status = KAMAK_ERR_INTERNAL;
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(a));
+    EXPECT_EQ(KAMAK_OK, g_burst.nested_status);
     EXPECT_TRUE(first_text(a, "done"));
     EXPECT_TRUE(first_text(b, "b"));
     EXPECT_EQ(5000, g_burst.count);
     EXPECT_EQ(0, g_burst.out_of_order);
-    mcp_client_request_free(a);
-    mcp_client_request_free(b);
-    mcp_client_destroy(c);
+    kamak_client_request_free(a);
+    kamak_client_request_free(b);
+    kamak_client_destroy(c);
 }
 
 UTEST(stdio_client, a_flood_of_empty_lines_is_skipped)
 {
-    static const char *const argv[] = {MCP_TEST_STDIO_PEER, "blank-lines", NULL};
-    mcp_client *c = launch(argv);
+    static const char *const argv[] = {KAMAK_TEST_STDIO_PEER, "blank-lines", NULL};
+    kamak_client *c = launch(argv);
     ASSERT_TRUE(c != NULL);
-    mcp_client_request *rq = NULL;
-    ASSERT_EQ(MCP_OK,
-              mcp_client_call_tool(c, MCP_STR("echo"), MCP_STR("{\"text\":\"after\"}"), NULL, &rq));
-    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    kamak_client_request *rq = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_client_call_tool(c, KAMAK_STR("echo"),
+                                               KAMAK_STR("{\"text\":\"after\"}"), NULL, &rq));
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(rq));
     EXPECT_TRUE(first_text(rq, "after"));
-    mcp_client_request_free(rq);
-    mcp_client_destroy(c);
+    kamak_client_request_free(rq);
+    kamak_client_destroy(c);
 }
 
 UTEST(stdio_client, arguments_reach_the_server_unchanged)
 {
     /* Each needs quoting or escaping on Windows. */
-    static const char *const argv[] = {MCP_TEST_STDIO_PEER,
+    static const char *const argv[] = {KAMAK_TEST_STDIO_PEER,
                                        "serve",
                                        "plain",
                                        "two words",
@@ -359,27 +364,27 @@ UTEST(stdio_client, arguments_reach_the_server_unchanged)
                                        "tab\there",
                                        "\"",
                                        NULL};
-    mcp_client *c = launch(argv);
+    kamak_client *c = launch(argv);
     ASSERT_TRUE(c != NULL);
-    mcp_client_request *rq = call(c, "args");
+    kamak_client_request *rq = call(c, "args");
     ASSERT_TRUE(rq != NULL);
     size_t want = sizeof argv / sizeof argv[0] - 3; /* without the program, "serve" and NULL */
     EXPECT_EQ(want, content_count(rq));
     for (size_t i = 0; i < want; i++) {
-        mcp_str got = nth_text(rq, i);
-        EXPECT_TRUE(mcp_str_eq(got, mcp_str_from_cstr(argv[i + 2])));
-        if (!mcp_str_eq(got, mcp_str_from_cstr(argv[i + 2]))) {
+        kamak_str got = nth_text(rq, i);
+        EXPECT_TRUE(kamak_str_eq(got, kamak_str_from_cstr(argv[i + 2])));
+        if (!kamak_str_eq(got, kamak_str_from_cstr(argv[i + 2]))) {
             printf("argument %zu: got [%.*s], want [%s]\n", i, (int)got.len, got.ptr, argv[i + 2]);
         }
     }
-    mcp_client_request_free(rq);
-    mcp_client_destroy(c);
+    kamak_client_request_free(rq);
+    kamak_client_destroy(c);
 }
 
 UTEST(stdio_client, working_directory_and_environment)
 {
     /* The peer's own directory as the working directory. */
-    static const char peer[] = MCP_TEST_STDIO_PEER;
+    static const char peer[] = KAMAK_TEST_STDIO_PEER;
     char dir[sizeof peer];
     memcpy(dir, peer, sizeof peer);
     char *sep = strrchr(dir, '/');
@@ -390,7 +395,7 @@ UTEST(stdio_client, working_directory_and_environment)
     ASSERT_TRUE(sep != NULL);
     *sep = '\0';
 
-    static const char *const argv[] = {MCP_TEST_STDIO_PEER, NULL};
+    static const char *const argv[] = {KAMAK_TEST_STDIO_PEER, NULL};
 #if defined(_WIN32)
     /*
      * Windows programs expect SystemRoot, and the peer finds the DLLs it
@@ -402,83 +407,83 @@ UTEST(stdio_client, working_directory_and_environment)
     const char *pa = getenv("PATH");       // NOLINT(concurrency-mt-unsafe)
     (void)snprintf(sysroot, sizeof sysroot, "SystemRoot=%s", sr != NULL ? sr : "C:\\Windows");
     (void)snprintf(path, sizeof path, "PATH=%s", pa != NULL ? pa : "");
-    const char *envp[] = {"MCP_TEST_VAR=from the test", sysroot, path, NULL};
+    const char *envp[] = {"KAMAK_TEST_VAR=from the test", sysroot, path, NULL};
 #else
-    const char *envp[] = {"MCP_TEST_VAR=from the test", NULL};
+    const char *envp[] = {"KAMAK_TEST_VAR=from the test", NULL};
 #endif
-    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    kamak_stdio_client_options so = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
     so.argv = argv;
     so.envp = envp;
     so.cwd = dir;
     so.shutdown_timeout_ms = 500;
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    mcp_status st = mcp_stdio_client_transport_create(&so, &tr);
-    if (st == MCP_ERR_UNSUPPORTED) {
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    kamak_status st = kamak_stdio_client_transport_create(&so, &tr);
+    if (st == KAMAK_ERR_UNSUPPORTED) {
         return; /* no posix_spawn_file_actions_addchdir_np in this C library */
     }
-    ASSERT_EQ(MCP_OK, st);
-    mcp_client *c = client_for(&tr);
+    ASSERT_EQ(KAMAK_OK, st);
+    kamak_client *c = client_for(&tr);
     ASSERT_TRUE(c != NULL);
 
-    mcp_client_request *rq = call(c, "cwd");
+    kamak_client_request *rq = call(c, "cwd");
     ASSERT_TRUE(rq != NULL);
-    mcp_str got = nth_text(rq, 0);
+    kamak_str got = nth_text(rq, 0);
     char cwd[4096];
     ASSERT_LT(got.len, sizeof cwd);
     memcpy(cwd, got.ptr, got.len);
     cwd[got.len] = '\0';
     /* Compare the last component: symbolic links and drive spellings may differ. */
-    EXPECT_TRUE(mcp_str_eq(last_component(cwd), last_component(dir)));
-    mcp_client_request_free(rq);
+    EXPECT_TRUE(kamak_str_eq(last_component(cwd), last_component(dir)));
+    kamak_client_request_free(rq);
 
     rq = call(c, "env");
     ASSERT_TRUE(rq != NULL);
     EXPECT_TRUE(first_text(rq, "from the test"));
-    mcp_client_request_free(rq);
-    mcp_client_destroy(c);
+    kamak_client_request_free(rq);
+    kamak_client_destroy(c);
 }
 
 UTEST(stdio_client, server_exit_fails_requests)
 {
-    static const char *const argv[] = {MCP_TEST_STDIO_PEER, "exit-after-line", NULL};
-    mcp_client *c = launch(argv);
+    static const char *const argv[] = {KAMAK_TEST_STDIO_PEER, "exit-after-line", NULL};
+    kamak_client *c = launch(argv);
     ASSERT_TRUE(c != NULL);
-    mcp_client_request *rq = NULL;
-    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
-    EXPECT_EQ(MCP_ERR_IO, mcp_client_wait(rq));
-    mcp_client_request_free(rq);
+    kamak_client_request *rq = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_client_list_tools(c, KAMAK_STR(""), NULL, &rq));
+    EXPECT_EQ(KAMAK_ERR_IO, kamak_client_wait(rq));
+    kamak_client_request_free(rq);
     /* Later requests fail at once. */
-    ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
-    EXPECT_EQ(MCP_ERR_IO, mcp_client_wait(rq));
-    mcp_client_request_free(rq);
-    mcp_client_destroy(c);
+    ASSERT_EQ(KAMAK_OK, kamak_client_list_tools(c, KAMAK_STR(""), NULL, &rq));
+    EXPECT_EQ(KAMAK_ERR_IO, kamak_client_wait(rq));
+    kamak_client_request_free(rq);
+    kamak_client_destroy(c);
 }
 
 UTEST(stdio_client, stubborn_server_is_terminated)
 {
     /* Ignores EOF on stdin (and SIGTERM): destroy escalates to SIGKILL or TerminateJobObject. */
-    static const char *const argv[] = {MCP_TEST_STDIO_PEER, "stubborn", NULL};
-    mcp_client *c = launch(argv);
+    static const char *const argv[] = {KAMAK_TEST_STDIO_PEER, "stubborn", NULL};
+    kamak_client *c = launch(argv);
     ASSERT_TRUE(c != NULL);
-    mcp_client_destroy(c);
+    kamak_client_destroy(c);
 }
 
-/* Creating the transport fails with want, or a request on it fails with MCP_ERR_IO. */
-static void expect_launch_failure(int *utest_result, const char *const *argv, mcp_status want)
+/* Creating the transport fails with want, or a request on it fails with KAMAK_ERR_IO. */
+static void expect_launch_failure(int *utest_result, const char *const *argv, kamak_status want)
 {
-    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    kamak_stdio_client_options so = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
     so.argv = argv;
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    mcp_status st = mcp_stdio_client_transport_create(&so, &tr);
-    if (st == MCP_OK) {
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    kamak_status st = kamak_stdio_client_transport_create(&so, &tr);
+    if (st == KAMAK_OK) {
         /* posix_spawn may report a missing program only through the child's exit. */
-        mcp_client *c = client_for(&tr);
+        kamak_client *c = client_for(&tr);
         ASSERT_TRUE(c != NULL);
-        mcp_client_request *rq = NULL;
-        ASSERT_EQ(MCP_OK, mcp_client_list_tools(c, MCP_STR(""), NULL, &rq));
-        EXPECT_EQ(MCP_ERR_IO, mcp_client_wait(rq));
-        mcp_client_request_free(rq);
-        mcp_client_destroy(c);
+        kamak_client_request *rq = NULL;
+        ASSERT_EQ(KAMAK_OK, kamak_client_list_tools(c, KAMAK_STR(""), NULL, &rq));
+        EXPECT_EQ(KAMAK_ERR_IO, kamak_client_wait(rq));
+        kamak_client_request_free(rq);
+        kamak_client_destroy(c);
     } else {
         EXPECT_EQ(want, st);
     }
@@ -487,38 +492,38 @@ static void expect_launch_failure(int *utest_result, const char *const *argv, mc
 UTEST(stdio_client, launch_errors)
 {
     static const char *const missing[] = {"/nonexistent/mcp-server", NULL};
-    expect_launch_failure(utest_result, missing, MCP_ERR_NOT_FOUND);
-    static const char *const not_on_path[] = {"libmcp-no-such-server-7f3a", NULL};
-    expect_launch_failure(utest_result, not_on_path, MCP_ERR_NOT_FOUND);
+    expect_launch_failure(utest_result, missing, KAMAK_ERR_NOT_FOUND);
+    static const char *const not_on_path[] = {"libkamak-no-such-server-7f3a", NULL};
+    expect_launch_failure(utest_result, not_on_path, KAMAK_ERR_NOT_FOUND);
 
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    mcp_stdio_client_options none = MCP_STDIO_CLIENT_OPTIONS_INIT;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_stdio_client_transport_create(&none, &tr));
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    kamak_stdio_client_options none = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_stdio_client_transport_create(&none, &tr));
     static const char *const empty[] = {NULL};
     none.argv = empty;
-    EXPECT_EQ(MCP_ERR_INVALID_ARGUMENT, mcp_stdio_client_transport_create(&none, &tr));
+    EXPECT_EQ(KAMAK_ERR_INVALID_ARGUMENT, kamak_stdio_client_transport_create(&none, &tr));
 }
 
 #if defined(_WIN32)
 UTEST(stdio_client, windows_refuses_batch_files_and_descriptors)
 {
     /* cmd.exe would reparse the arguments of a batch file. */
-    static const char script[] = "mcp_stdio_client_test.cmd";
+    static const char script[] = "kamak_stdio_client_test.cmd";
     FILE *f = fopen(script, "w");
     ASSERT_TRUE(f != NULL);
     (void)fputs("@echo off\r\n", f);
     (void)fclose(f);
-    static const char *const argv[] = {".\\mcp_stdio_client_test.cmd", "a&b", NULL};
-    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    static const char *const argv[] = {".\\kamak_stdio_client_test.cmd", "a&b", NULL};
+    kamak_stdio_client_options so = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
     so.argv = argv;
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_stdio_client_transport_create(&so, &tr));
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_stdio_client_transport_create(&so, &tr));
     (void)remove(script);
 
-    mcp_stdio_client_options fds = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    kamak_stdio_client_options fds = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
     fds.read_fd = 0;
     fds.write_fd = 1;
-    EXPECT_EQ(MCP_ERR_UNSUPPORTED, mcp_stdio_client_transport_create(&fds, &tr));
+    EXPECT_EQ(KAMAK_ERR_UNSUPPORTED, kamak_stdio_client_transport_create(&fds, &tr));
 }
 #endif
 
@@ -533,42 +538,42 @@ static void sleep_ms(unsigned ms)
 }
 
 /* A client that speaks 2025-11-25 only: it initializes without a probe. */
-static mcp_client *legacy_client(mcp_client_transport *tr, uint32_t timeout_ms)
+static kamak_client *legacy_client(kamak_client_transport *tr, uint32_t timeout_ms)
 {
-    const mcp_str versions[] = {MCP_STR("2025-11-25")};
-    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
-    o.info.name = MCP_STR("stdio-test");
-    o.info.version = MCP_STR("1");
+    const kamak_str versions[] = {KAMAK_STR("2025-11-25")};
+    kamak_client_options o = KAMAK_CLIENT_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("stdio-test");
+    o.info.version = KAMAK_STR("1");
     o.versions = versions;
     o.version_count = 1;
     o.request_timeout_ms = timeout_ms;
-    mcp_client *c = NULL;
-    return mcp_client_create(&o, tr, &c) == MCP_OK ? c : NULL;
+    kamak_client *c = NULL;
+    return kamak_client_create(&o, tr, &c) == KAMAK_OK ? c : NULL;
 }
 
 /* The peer in one of its scripted modes, which answer only a 2025-11-25 initialize. */
-static mcp_client *launch_scripted(const char *mode, uint32_t timeout_ms)
+static kamak_client *launch_scripted(const char *mode, uint32_t timeout_ms)
 {
-    const char *const argv[] = {MCP_TEST_STDIO_PEER, mode, NULL};
-    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    const char *const argv[] = {KAMAK_TEST_STDIO_PEER, mode, NULL};
+    kamak_stdio_client_options so = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
     so.argv = argv;
     so.shutdown_timeout_ms = 500;
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    if (mcp_stdio_client_transport_create(&so, &tr) != MCP_OK) {
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    if (kamak_stdio_client_transport_create(&so, &tr) != KAMAK_OK) {
         return NULL;
     }
     return legacy_client(&tr, timeout_ms);
 }
 
 /* Sends a ping and polls until the session is up, so the ping is on the wire. */
-static mcp_client_request *ping_when_ready(mcp_client *c)
+static kamak_client_request *ping_when_ready(kamak_client *c)
 {
-    mcp_client_request *rq = NULL;
-    if (mcp_client_ping(c, NULL, &rq) != MCP_OK) {
+    kamak_client_request *rq = NULL;
+    if (kamak_client_ping(c, NULL, &rq) != KAMAK_OK) {
         return NULL;
     }
-    for (int i = 0; i < 100 && mcp_client_server_capabilities(c) == NULL; i++) {
-        if (mcp_client_poll(c, 50) != MCP_OK) {
+    for (int i = 0; i < 100 && kamak_client_server_capabilities(c) == NULL; i++) {
+        if (kamak_client_poll(c, 50) != KAMAK_OK) {
             break;
         }
     }
@@ -577,27 +582,27 @@ static mcp_client_request *ping_when_ready(mcp_client *c)
 
 UTEST(stdio_client, answers_written_before_the_server_stops_reading_arrive)
 {
-    mcp_client *c = launch_scripted("close-stdin", 10000);
+    kamak_client *c = launch_scripted("close-stdin", 10000);
     ASSERT_TRUE(c != NULL);
-    mcp_client_request *a = ping_when_ready(c);
+    kamak_client_request *a = ping_when_ready(c);
     ASSERT_TRUE(a != NULL);
     sleep_ms(500); /* the peer has closed its stdin and answered, unread */
     /* This write fails, but the answer already written must still be read. */
-    mcp_client_request *b = NULL;
-    if (mcp_client_ping(c, NULL, &b) == MCP_OK) {
-        EXPECT_EQ(MCP_ERR_IO, mcp_client_wait(b));
-        mcp_client_request_free(b);
+    kamak_client_request *b = NULL;
+    if (kamak_client_ping(c, NULL, &b) == KAMAK_OK) {
+        EXPECT_EQ(KAMAK_ERR_IO, kamak_client_wait(b));
+        kamak_client_request_free(b);
     }
-    EXPECT_EQ(MCP_OK, mcp_client_wait(a));
-    mcp_client_request_free(a);
-    mcp_client_destroy(c);
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(a));
+    kamak_client_request_free(a);
+    kamak_client_destroy(c);
 }
 
 UTEST(stdio_client, sends_to_a_server_that_stops_reading_are_capped)
 {
-    mcp_client *c = launch_scripted("deaf", 10000);
+    kamak_client *c = launch_scripted("deaf", 10000);
     ASSERT_TRUE(c != NULL);
-    mcp_client_request *first = ping_when_ready(c);
+    kamak_client_request *first = ping_when_ready(c);
     ASSERT_TRUE(first != NULL);
     enum { BIG = 1 << 20, MAX = 64 };
     char *args = malloc(BIG + 16);
@@ -605,39 +610,39 @@ UTEST(stdio_client, sends_to_a_server_that_stops_reading_are_capped)
     (void)snprintf(args, BIG + 16, "{\"text\":\"");
     memset(args + 9, 'x', BIG);
     memcpy(args + 9 + BIG, "\"}", 3);
-    mcp_client_request *rq[MAX] = {0};
+    kamak_client_request *rq[MAX] = {0};
     int n = 0;
     bool refused = false;
     while (n < MAX && !refused) {
-        mcp_status st =
-            mcp_client_call_tool(c, MCP_STR("echo"), mcp_str_from_cstr(args), NULL, &rq[n]);
-        EXPECT_EQ(MCP_OK, st);
-        if (st != MCP_OK) {
+        kamak_status st =
+            kamak_client_call_tool(c, KAMAK_STR("echo"), kamak_str_from_cstr(args), NULL, &rq[n]);
+        EXPECT_EQ(KAMAK_OK, st);
+        if (st != KAMAK_OK) {
             break;
         }
-        refused = mcp_client_request_done(rq[n]) &&
-                  mcp_client_request_status(rq[n]) == MCP_ERR_LIMIT_EXCEEDED;
+        refused = kamak_client_request_done(rq[n]) &&
+                  kamak_client_request_status(rq[n]) == KAMAK_ERR_LIMIT_EXCEEDED;
         n++;
     }
     EXPECT_TRUE(refused);
     EXPECT_LE(n, 40); /* 32 MiB, plus what the pipe holds */
     for (int i = 0; i < n; i++) {
-        mcp_client_request_free(rq[i]);
+        kamak_client_request_free(rq[i]);
     }
     free(args);
-    mcp_client_request_free(first);
-    mcp_client_destroy(c);
+    kamak_client_request_free(first);
+    kamak_client_destroy(c);
 }
 
 UTEST(stdio_client, a_flooding_server_does_not_hold_off_timeouts)
 {
-    mcp_client *c = launch_scripted("flood", 300);
+    kamak_client *c = launch_scripted("flood", 300);
     ASSERT_TRUE(c != NULL);
-    mcp_client_request *rq = ping_when_ready(c);
+    kamak_client_request *rq = ping_when_ready(c);
     ASSERT_TRUE(rq != NULL);
-    EXPECT_EQ(MCP_ERR_TIMEOUT, mcp_client_wait(rq));
-    mcp_client_request_free(rq);
-    mcp_client_destroy(c);
+    EXPECT_EQ(KAMAK_ERR_TIMEOUT, kamak_client_wait(rq));
+    kamak_client_request_free(rq);
+    kamak_client_destroy(c);
 }
 
 #if !defined(_WIN32)
@@ -648,11 +653,11 @@ UTEST(stdio_client, descriptors_stay_the_callers_when_creation_fails)
     int closed = dup(p[1]);
     ASSERT_GE(closed, 0);
     ASSERT_EQ(0, close(closed));
-    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    kamak_stdio_client_options so = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
     so.read_fd = p[0];
     so.write_fd = closed; /* not open: setting it up fails */
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    EXPECT_EQ(MCP_ERR_IO, mcp_stdio_client_transport_create(&so, &tr));
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    EXPECT_EQ(KAMAK_ERR_IO, kamak_stdio_client_transport_create(&so, &tr));
     EXPECT_NE(-1, fcntl(p[0], F_GETFD)); /* still open, and still ours to close */
     (void)close(p[0]);
     (void)close(p[1]);
@@ -660,21 +665,21 @@ UTEST(stdio_client, descriptors_stay_the_callers_when_creation_fails)
 
 typedef struct sock_server {
     int fd;
-    mcp_server *srv;
-    mcp_status st;
+    kamak_server *srv;
+    kamak_status st;
 } sock_server;
 
-static mcp_status sock_read(void *user, void *buf, size_t cap, size_t *got)
+static kamak_status sock_read(void *user, void *buf, size_t cap, size_t *got)
 {
     ssize_t n = recv(((sock_server *)user)->fd, buf, cap, 0);
     if (n < 0) {
-        return MCP_ERR_IO;
+        return KAMAK_ERR_IO;
     }
     *got = (size_t)n;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-static mcp_status sock_write(void *user, const void *buf, size_t len)
+static kamak_status sock_write(void *user, const void *buf, size_t len)
 {
     const char *p = buf;
     while (len != 0) {
@@ -684,22 +689,22 @@ static mcp_status sock_write(void *user, const void *buf, size_t len)
         ssize_t n = send(((sock_server *)user)->fd, p, len, 0);
 #  endif
         if (n <= 0) {
-            return MCP_ERR_IO;
+            return KAMAK_ERR_IO;
         }
         p += n;
         len -= (size_t)n;
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 static void *serve_sock(void *arg)
 {
     sock_server *s = arg;
-    mcp_stdio_options so = MCP_STDIO_OPTIONS_INIT;
+    kamak_stdio_options so = KAMAK_STDIO_OPTIONS_INIT;
     so.read_fn = sock_read;
     so.write_fn = sock_write;
     so.io_user = s;
-    s->st = mcp_stdio_serve(s->srv, &so);
+    s->st = kamak_stdio_serve(s->srv, &so);
     return NULL;
 }
 
@@ -707,32 +712,32 @@ UTEST(stdio_client, one_descriptor_for_both_directions)
 {
     int sv[2];
     ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    o.info.name = MCP_STR("sock");
-    o.info.version = MCP_STR("1");
-    sock_server s = {sv[1], NULL, MCP_ERR_INTERNAL};
-    ASSERT_EQ(MCP_OK, mcp_server_create(&o, &s.srv));
-    ASSERT_EQ(MCP_OK, mcp_server_start(s.srv));
+    kamak_server_options o = KAMAK_SERVER_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("sock");
+    o.info.version = KAMAK_STR("1");
+    sock_server s = {sv[1], NULL, KAMAK_ERR_INTERNAL};
+    ASSERT_EQ(KAMAK_OK, kamak_server_create(&o, &s.srv));
+    ASSERT_EQ(KAMAK_OK, kamak_server_start(s.srv));
     pthread_t th;
     ASSERT_EQ(0, pthread_create(&th, NULL, serve_sock, &s));
 
-    mcp_stdio_client_options so = MCP_STDIO_CLIENT_OPTIONS_INIT;
+    kamak_stdio_client_options so = KAMAK_STDIO_CLIENT_OPTIONS_INIT;
     so.read_fd = sv[0];
     so.write_fd = sv[0];
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
-    ASSERT_EQ(MCP_OK, mcp_stdio_client_transport_create(&so, &tr));
-    mcp_client *c = legacy_client(&tr, 10000);
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
+    ASSERT_EQ(KAMAK_OK, kamak_stdio_client_transport_create(&so, &tr));
+    kamak_client *c = legacy_client(&tr, 10000);
     ASSERT_TRUE(c != NULL);
-    mcp_client_request *rq = NULL;
-    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq));
-    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
-    mcp_client_request_free(rq);
+    kamak_client_request *rq = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_client_ping(c, NULL, &rq));
+    EXPECT_EQ(KAMAK_OK, kamak_client_wait(rq));
+    kamak_client_request_free(rq);
     /* The socket is shut down for writing, so the server sees the end of input, then closed once.
      */
-    mcp_client_destroy(c);
+    kamak_client_destroy(c);
     ASSERT_EQ(0, pthread_join(th, NULL));
-    EXPECT_EQ(MCP_OK, s.st);
-    mcp_server_destroy(s.srv);
+    EXPECT_EQ(KAMAK_OK, s.st);
+    kamak_server_destroy(s.srv);
     EXPECT_EQ(-1, fcntl(sv[0], F_GETFD));
     (void)close(sv[1]);
 }

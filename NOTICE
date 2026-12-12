@@ -1,5 +1,5 @@
-libmcp: a C implementation of the Model Context Protocol
-Copyright the libmcp contributors.
+libkamak: a C implementation of the Model Context Protocol
+Copyright the libkamak contributors.
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 Documentation (excluding the specification files under spec/ and

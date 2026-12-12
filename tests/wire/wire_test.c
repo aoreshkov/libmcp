@@ -2,7 +2,7 @@
 /*
  * Golden wire tests for a stdio server.
  *
- *   mcp_wire_test --server PATH --schema spec/2026-07-28/schema.json tests/wire/2026-07-28.cases
+ *   kamak_wire_test --server PATH --schema spec/2026-07-28/schema.json tests/wire/2026-07-28.cases
  *
  * Starts the server, writes each case's messages to its standard input, and
  * checks every message it writes back:
@@ -1087,7 +1087,7 @@ static int run_suite(const char *server_path, const schema_check *sc, const case
 
 static int usage(void)
 {
-    (void)fputs("usage: mcp_wire_test --server PATH --schema FILE CASES\n", stderr);
+    (void)fputs("usage: kamak_wire_test --server PATH --schema FILE CASES\n", stderr);
     return 2;
 }
 

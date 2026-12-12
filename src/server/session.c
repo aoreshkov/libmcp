@@ -4,7 +4,7 @@
  * multi round-trip adapter that turns a handler's input requests into real
  * server-to-client requests and calls the handler again with the responses.
  *
- * A legacy call that returned MCP_INPUT_REQUIRED sits on its session's
+ * A legacy call that returned KAMAK_INPUT_REQUIRED sits on its session's
  * `waiting` list while the client answers. Taking it off that list (under the
  * session lock) transfers the handler's reference: exactly one of the last
  * response, a cancellation or the session's end continues or finishes it.
@@ -18,19 +18,19 @@
 /* Lifecycle                                                                 */
 /* ------------------------------------------------------------------------- */
 
-mcp_status mcp_session_create(mcp_server *srv, mcp_session **out)
+kamak_status kamak_session_create(kamak_server *srv, kamak_session **out)
 {
     if (out != NULL) {
         *out = NULL;
     }
     if (srv == NULL || out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     uint8_t raw[16];
-    MCP__TRY(mcp__server_random(srv, raw, sizeof raw));
-    mcp_session *s = mcp__calloc(srv->alloc, 1, sizeof *s);
+    KAMAK__TRY(kamak__server_random(srv, raw, sizeof raw));
+    kamak_session *s = kamak__calloc(srv->alloc, 1, sizeof *s);
     if (s == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     static const char hex[] = "0123456789abcdef";
     for (size_t i = 0; i < sizeof raw; i++) {
@@ -39,38 +39,38 @@ mcp_status mcp_session_create(mcp_server *srv, mcp_session **out)
     }
     s->id[32] = '\0';
     s->srv = srv;
-    mcp__atomic_store(&s->refs, 1);
-    mcp__atomic_store(&s->log_level, (long)MCP_LOG_DEBUG);
+    kamak__atomic_store(&s->refs, 1);
+    kamak__atomic_store(&s->log_level, (long)KAMAK_LOG_DEBUG);
     *out = s;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-void mcp__session_ref(mcp_session *s)
+void kamak__session_ref(kamak_session *s)
 {
-    mcp__atomic_add(&s->refs, 1);
+    kamak__atomic_add(&s->refs, 1);
 }
 
-void mcp__session_unref(mcp_session *s)
+void kamak__session_unref(kamak_session *s)
 {
-    if (s == NULL || mcp__atomic_add(&s->refs, -1) != 0) {
+    if (s == NULL || kamak__atomic_add(&s->refs, -1) != 0) {
         return;
     }
-    const mcp_allocator *alloc = s->srv->alloc;
+    const kamak_allocator *alloc = s->srv->alloc;
     for (size_t i = 0; i < s->uri_count; i++) {
-        mcp__free(alloc, s->uris[i]);
+        kamak__free(alloc, s->uris[i]);
     }
-    mcp__free(alloc, (void *)s->uris);
-    mcp__free(alloc, s->uri_lens);
-    mcp_json_doc_free(s->init_doc);
-    mcp__free(alloc, s);
+    kamak__free(alloc, (void *)s->uris);
+    kamak__free(alloc, s->uri_lens);
+    kamak_json_doc_free(s->init_doc);
+    kamak__free(alloc, s);
 }
 
-static void resume(mcp_call *c);
+static void resume(kamak_call *c);
 
 /* Under s->lock: unlinks c from the waiting list. */
-static void unlink_waiting_locked(mcp_session *s, mcp_call *c)
+static void unlink_waiting_locked(kamak_session *s, kamak_call *c)
 {
-    for (mcp_call **p = &s->waiting; *p != NULL; p = &(*p)->wnext) {
+    for (kamak_call **p = &s->waiting; *p != NULL; p = &(*p)->wnext) {
         if (*p == c) {
             *p = c->wnext;
             break;
@@ -81,12 +81,12 @@ static void unlink_waiting_locked(mcp_session *s, mcp_call *c)
 }
 
 /* Under s->lock: takes c off the waiting list if it can continue now. */
-static bool claim_ready_locked(mcp_session *s, mcp_call *c)
+static bool claim_ready_locked(kamak_session *s, kamak_call *c)
 {
     if (!c->waiting || c->sending) {
         return false;
     }
-    if (!c->has_error && c->pending_left != 0 && mcp__atomic_load(&c->cancelled) == 0) {
+    if (!c->has_error && c->pending_left != 0 && kamak__atomic_load(&c->cancelled) == 0) {
         return false;
     }
     unlink_waiting_locked(s, c);
@@ -95,14 +95,14 @@ static bool claim_ready_locked(mcp_session *s, mcp_call *c)
 
 /* Under s->lock: cancels calls matching id (all if NULL); returns the waiting
    ones that can be finished now, chained through `chain`. */
-static mcp_call *cancel_locked(mcp_session *s, const mcp_json *id)
+static kamak_call *cancel_locked(kamak_session *s, const kamak_json *id)
 {
-    mcp_call *chain = NULL;
-    for (mcp_call *c = s->calls; c != NULL; c = c->snext) {
-        if (id != NULL && !mcp_json_equal(c->id, id)) {
+    kamak_call *chain = NULL;
+    for (kamak_call *c = s->calls; c != NULL; c = c->snext) {
+        if (id != NULL && !kamak_json_equal(c->id, id)) {
             continue;
         }
-        mcp__atomic_store(&c->cancelled, 1);
+        kamak__atomic_store(&c->cancelled, 1);
         if (claim_ready_locked(s, c)) {
             c->chain = chain;
             chain = c;
@@ -111,31 +111,31 @@ static mcp_call *cancel_locked(mcp_session *s, const mcp_json *id)
     return chain;
 }
 
-static void resume_chain(mcp_call *chain)
+static void resume_chain(kamak_call *chain)
 {
     while (chain != NULL) {
-        mcp_call *next = chain->chain;
+        kamak_call *next = chain->chain;
         chain->chain = NULL;
         resume(chain);
         chain = next;
     }
 }
 
-void mcp_session_destroy(mcp_session *s)
+void kamak_session_destroy(kamak_session *s)
 {
     if (s == NULL) {
         return;
     }
-    mcp_server *srv = s->srv;
-    mcp__spin_lock(&s->lock);
+    kamak_server *srv = s->srv;
+    kamak__spin_lock(&s->lock);
     s->closed = true;
-    mcp_call *chain = cancel_locked(s, NULL);
-    mcp__spin_unlock(&s->lock);
+    kamak_call *chain = cancel_locked(s, NULL);
+    kamak__spin_unlock(&s->lock);
     resume_chain(chain);
-    mcp_session_set_sink(s, NULL);
+    kamak_session_set_sink(s, NULL);
 
     bool linked = false;
-    mcp__spin_lock(&srv->sessions_lock);
+    kamak__spin_lock(&srv->sessions_lock);
     if (s->in_server) {
         if (s->prev != NULL) {
             s->prev->next = s->next;
@@ -149,109 +149,112 @@ void mcp_session_destroy(mcp_session *s)
         s->in_server = false;
         linked = true;
     }
-    mcp__spin_unlock(&srv->sessions_lock);
+    kamak__spin_unlock(&srv->sessions_lock);
     if (linked) {
-        mcp__session_unref(s); /* the server list's reference */
+        kamak__session_unref(s); /* the server list's reference */
     }
-    mcp__session_unref(s);
+    kamak__session_unref(s);
 }
 
-void mcp_session_set_sink(mcp_session *s, const mcp_sink *sink)
+void kamak_session_set_sink(kamak_session *s, const kamak_sink *sink)
 {
     if (s == NULL) {
         return;
     }
-    mcp__spin_lock(&s->lock);
+    kamak__spin_lock(&s->lock);
     unsigned old = s->notify_at;
-    while (mcp__atomic_load(&s->notify_users[1 - old]) != 0) {
+    while (kamak__atomic_load(&s->notify_users[1 - old]) != 0) {
         /* Another thread is replacing the sink too, and waits for its senders. */
-        mcp__spin_unlock(&s->lock);
-        mcp__cpu_relax();
-        mcp__spin_lock(&s->lock);
+        kamak__spin_unlock(&s->lock);
+        kamak__cpu_relax();
+        kamak__spin_lock(&s->lock);
         old = s->notify_at;
     }
     bool set = sink != NULL && sink->send != NULL && !s->closed;
-    s->notify[1 - old] = set ? *sink : (mcp_sink){NULL, NULL, NULL};
+    s->notify[1 - old] = set ? *sink : (kamak_sink){NULL, NULL, NULL};
     s->notify_at = 1 - old;
-    mcp__spin_unlock(&s->lock);
-    while (mcp__atomic_load(&s->notify_users[old]) != 0) {
-        mcp__cpu_relax(); /* the engine cannot sleep */
+    kamak__spin_unlock(&s->lock);
+    while (kamak__atomic_load(&s->notify_users[old]) != 0) {
+        kamak__cpu_relax(); /* the engine cannot sleep */
     }
 }
 
-bool mcp_session_is_active(const mcp_session *s)
+bool kamak_session_is_active(const kamak_session *s)
 {
     if (s == NULL) {
         return false;
     }
     /* The lock is not part of the value. */
-    mcp_session *m = (mcp_session *)(uintptr_t)s; // NOLINT(performance-no-int-to-ptr)
-    mcp__spin_lock(&m->lock);
+    kamak_session *m = (kamak_session *)(uintptr_t)s; // NOLINT(performance-no-int-to-ptr)
+    kamak__spin_lock(&m->lock);
     bool active = m->active && !m->closed;
-    mcp__spin_unlock(&m->lock);
+    kamak__spin_unlock(&m->lock);
     return active;
 }
 
-mcp_str mcp_session_id(const mcp_session *s)
+kamak_str kamak_session_id(const kamak_session *s)
 {
-    return mcp_session_is_active(s) ? (mcp_str){s->id, 32} : (mcp_str){"", 0};
+    return kamak_session_is_active(s) ? (kamak_str){s->id, 32} : (kamak_str){"", 0};
 }
 
-mcp_str mcp_session_protocol_version(const mcp_session *s)
+kamak_str kamak_session_protocol_version(const kamak_session *s)
 {
-    return mcp_session_is_active(s) ? (mcp_str){s->version, s->version_len} : (mcp_str){"", 0};
+    return kamak_session_is_active(s) ? (kamak_str){s->version, s->version_len}
+                                      : (kamak_str){"", 0};
 }
 
 /* ------------------------------------------------------------------------- */
 /* Activation (initialize)                                                   */
 /* ------------------------------------------------------------------------- */
 
-mcp_status mcp__session_activate(mcp_session *s, mcp_str version, const mcp_json *caps,
-                                 const mcp_json *client_info, unsigned server_caps)
+kamak_status kamak__session_activate(kamak_session *s, kamak_str version, const kamak_json *caps,
+                                     const kamak_json *client_info, unsigned server_caps)
 {
-    mcp_server *srv = s->srv;
+    kamak_server *srv = s->srv;
     if (version.len >= sizeof s->version) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
-    mcp_json_builder *b = NULL;
-    MCP__TRY(mcp_json_builder_create(srv->alloc, &b));
-    mcp_json_mut *o = mcp_json_mut_object(b);
-    mcp_status st = mcp_json_mut_obj_put(b, o, MCP_STR("capabilities"), mcp_json_mut_copy(b, caps));
-    if (st == MCP_OK && client_info != NULL) {
-        st = mcp_json_mut_obj_put(b, o, MCP_STR("clientInfo"), mcp_json_mut_copy(b, client_info));
+    kamak_json_builder *b = NULL;
+    KAMAK__TRY(kamak_json_builder_create(srv->alloc, &b));
+    kamak_json_mut *o = kamak_json_mut_object(b);
+    kamak_status st =
+        kamak_json_mut_obj_put(b, o, KAMAK_STR("capabilities"), kamak_json_mut_copy(b, caps));
+    if (st == KAMAK_OK && client_info != NULL) {
+        st = kamak_json_mut_obj_put(b, o, KAMAK_STR("clientInfo"),
+                                    kamak_json_mut_copy(b, client_info));
     }
-    mcp_json_doc *doc = NULL;
-    if (st == MCP_OK) {
-        st = mcp__json_freeze(b, o, srv->alloc, &doc);
+    kamak_json_doc *doc = NULL;
+    if (st == KAMAK_OK) {
+        st = kamak__json_freeze(b, o, srv->alloc, &doc);
     }
-    mcp_json_builder_free(b);
-    MCP__TRY(st);
+    kamak_json_builder_free(b);
+    KAMAK__TRY(st);
 
-    mcp__spin_lock(&s->lock);
+    kamak__spin_lock(&s->lock);
     if (s->active || s->closed) {
-        mcp__spin_unlock(&s->lock);
-        mcp_json_doc_free(doc);
-        return MCP_ERR_INVALID_ARGUMENT;
+        kamak__spin_unlock(&s->lock);
+        kamak_json_doc_free(doc);
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     memcpy(s->version, version.ptr, version.len);
     s->version[version.len] = '\0';
     s->version_len = version.len;
     s->init_doc = doc;
-    s->caps = mcp_json_obj_get(mcp_json_doc_root(doc), MCP_STR("capabilities"));
-    s->client_info = mcp_json_obj_get(mcp_json_doc_root(doc), MCP_STR("clientInfo"));
-    s->caps_bits = mcp__client_caps_bits(s->caps);
+    s->caps = kamak_json_obj_get(kamak_json_doc_root(doc), KAMAK_STR("capabilities"));
+    s->client_info = kamak_json_obj_get(kamak_json_doc_root(doc), KAMAK_STR("clientInfo"));
+    s->caps_bits = kamak__client_caps_bits(s->caps);
     s->server_caps = server_caps;
     s->active = true;
-    mcp__spin_unlock(&s->lock);
+    kamak__spin_unlock(&s->lock);
 
     /* A destroy since s->lock was released saw in_server false and will not unlink, so a
      * closed session is not linked. Lock order: sessions_lock, then s->lock. */
-    mcp__spin_lock(&srv->sessions_lock);
-    mcp__spin_lock(&s->lock);
+    kamak__spin_lock(&srv->sessions_lock);
+    kamak__spin_lock(&s->lock);
     bool closed = s->closed;
-    mcp__spin_unlock(&s->lock);
+    kamak__spin_unlock(&s->lock);
     if (!closed) {
-        mcp__session_ref(s); /* the server list's reference */
+        kamak__session_ref(s); /* the server list's reference */
         s->next = srv->sessions;
         if (srv->sessions != NULL) {
             srv->sessions->prev = s;
@@ -259,25 +262,25 @@ mcp_status mcp__session_activate(mcp_session *s, mcp_str version, const mcp_json
         srv->sessions = s;
         s->in_server = true;
     }
-    mcp__spin_unlock(&srv->sessions_lock);
-    return closed ? MCP_ERR_INVALID_ARGUMENT : MCP_OK;
+    kamak__spin_unlock(&srv->sessions_lock);
+    return closed ? KAMAK_ERR_INVALID_ARGUMENT : KAMAK_OK;
 }
 
-void mcp__session_set_ready(mcp_session *s)
+void kamak__session_set_ready(kamak_session *s)
 {
-    mcp__spin_lock(&s->lock);
+    kamak__spin_lock(&s->lock);
     s->ready = true;
-    mcp__spin_unlock(&s->lock);
+    kamak__spin_unlock(&s->lock);
 }
 
 /* ------------------------------------------------------------------------- */
 /* Resource subscriptions (resources/subscribe)                               */
 /* ------------------------------------------------------------------------- */
 
-static bool watches_locked(const mcp_session *s, mcp_str uri, size_t *index)
+static bool watches_locked(const kamak_session *s, kamak_str uri, size_t *index)
 {
     for (size_t i = 0; i < s->uri_count; i++) {
-        if (mcp_str_eq((mcp_str){s->uris[i], s->uri_lens[i]}, uri)) {
+        if (kamak_str_eq((kamak_str){s->uris[i], s->uri_lens[i]}, uri)) {
             *index = i;
             return true;
         }
@@ -285,23 +288,23 @@ static bool watches_locked(const mcp_session *s, mcp_str uri, size_t *index)
     return false;
 }
 
-#define MCP__SESSION_MAX_URIS 1024
+#define KAMAK__SESSION_MAX_URIS 1024
 
-mcp_status mcp__session_subscribe(mcp_session *s, mcp_str uri, bool on)
+kamak_status kamak__session_subscribe(kamak_session *s, kamak_str uri, bool on)
 {
-    const mcp_allocator *alloc = s->srv->alloc;
+    const kamak_allocator *alloc = s->srv->alloc;
     char *copy = NULL;
     if (on) {
-        copy = mcp__malloc(alloc, uri.len + 1);
+        copy = kamak__malloc(alloc, uri.len + 1);
         if (copy == NULL) {
-            return MCP_ERR_NO_MEMORY;
+            return KAMAK_ERR_NO_MEMORY;
         }
         memcpy(copy, uri.ptr, uri.len);
         copy[uri.len] = '\0';
     }
-    mcp_status st = MCP_OK;
+    kamak_status st = KAMAK_OK;
     char *drop = copy;
-    mcp__spin_lock(&s->lock);
+    kamak__spin_lock(&s->lock);
     size_t at = 0;
     bool present = watches_locked(s, uri, &at);
     if (!on && present) {
@@ -312,35 +315,35 @@ mcp_status mcp__session_subscribe(mcp_session *s, mcp_str uri, bool on)
     } else if (on && !present) {
         if (s->uri_count == s->uri_cap) {
             size_t cap = s->uri_cap != 0 ? s->uri_cap * 2 : 4;
-            if (cap > MCP__SESSION_MAX_URIS) {
-                cap = MCP__SESSION_MAX_URIS;
+            if (cap > KAMAK__SESSION_MAX_URIS) {
+                cap = KAMAK__SESSION_MAX_URIS;
             }
-            char **u = s->uri_count < cap ? (char **)mcp__malloc(alloc, cap * sizeof *u) : NULL;
-            size_t *l = u != NULL ? mcp__malloc(alloc, cap * sizeof *l) : NULL;
+            char **u = s->uri_count < cap ? (char **)kamak__malloc(alloc, cap * sizeof *u) : NULL;
+            size_t *l = u != NULL ? kamak__malloc(alloc, cap * sizeof *l) : NULL;
             if (l == NULL) {
-                mcp__free(alloc, (void *)u);
-                st = s->uri_count < cap ? MCP_ERR_NO_MEMORY : MCP_ERR_LIMIT_EXCEEDED;
+                kamak__free(alloc, (void *)u);
+                st = s->uri_count < cap ? KAMAK_ERR_NO_MEMORY : KAMAK_ERR_LIMIT_EXCEEDED;
             } else {
                 if (s->uri_count != 0) {
                     memcpy((void *)u, (const void *)s->uris, s->uri_count * sizeof *u);
                     memcpy(l, s->uri_lens, s->uri_count * sizeof *l);
                 }
-                mcp__free(alloc, (void *)s->uris);
-                mcp__free(alloc, s->uri_lens);
+                kamak__free(alloc, (void *)s->uris);
+                kamak__free(alloc, s->uri_lens);
                 s->uris = u;
                 s->uri_lens = l;
                 s->uri_cap = cap;
             }
         }
-        if (st == MCP_OK) {
+        if (st == KAMAK_OK) {
             s->uris[s->uri_count] = copy;
             s->uri_lens[s->uri_count] = uri.len;
             s->uri_count++;
             drop = NULL;
         }
     }
-    mcp__spin_unlock(&s->lock);
-    mcp__free(alloc, drop);
+    kamak__spin_unlock(&s->lock);
+    kamak__free(alloc, drop);
     return st;
 }
 
@@ -348,13 +351,13 @@ mcp_status mcp__session_subscribe(mcp_session *s, mcp_str uri, bool on)
 /* Calls of the session                                                      */
 /* ------------------------------------------------------------------------- */
 
-void mcp__session_add_call(mcp_session *s, mcp_call *call)
+void kamak__session_add_call(kamak_session *s, kamak_call *call)
 {
-    mcp__session_ref(s);
+    kamak__session_ref(s);
     call->session = s;
-    mcp__spin_lock(&s->lock);
+    kamak__spin_lock(&s->lock);
     if (s->closed) {
-        mcp__atomic_store(&call->cancelled, 1);
+        kamak__atomic_store(&call->cancelled, 1);
     }
     call->sprev = NULL;
     call->snext = s->calls;
@@ -363,16 +366,16 @@ void mcp__session_add_call(mcp_session *s, mcp_call *call)
     }
     s->calls = call;
     call->in_session = true;
-    mcp__spin_unlock(&s->lock);
+    kamak__spin_unlock(&s->lock);
 }
 
-void mcp__session_remove_call(mcp_call *call)
+void kamak__session_remove_call(kamak_call *call)
 {
-    mcp_session *s = call->session;
+    kamak_session *s = call->session;
     if (s == NULL) {
         return;
     }
-    mcp__spin_lock(&s->lock);
+    kamak__spin_lock(&s->lock);
     if (call->in_session) {
         if (call->sprev != NULL) {
             call->sprev->snext = call->snext;
@@ -388,26 +391,26 @@ void mcp__session_remove_call(mcp_call *call)
     if (call->waiting) {
         unlink_waiting_locked(s, call);
     }
-    mcp__spin_unlock(&s->lock);
+    kamak__spin_unlock(&s->lock);
 }
 
-void mcp__session_cancel(mcp_session *s, const mcp_json *id)
+void kamak__session_cancel(kamak_session *s, const kamak_json *id)
 {
-    mcp__spin_lock(&s->lock);
-    mcp_call *chain = cancel_locked(s, id);
-    mcp__spin_unlock(&s->lock);
+    kamak__spin_lock(&s->lock);
+    kamak_call *chain = cancel_locked(s, id);
+    kamak__spin_unlock(&s->lock);
     resume_chain(chain);
 }
 
-void mcp__session_abandon(mcp_call *call)
+void kamak__session_abandon(kamak_call *call)
 {
-    mcp_session *s = call->session;
+    kamak_session *s = call->session;
     if (s == NULL) {
         return;
     }
-    mcp__spin_lock(&s->lock);
+    kamak__spin_lock(&s->lock);
     bool claimed = claim_ready_locked(s, call);
-    mcp__spin_unlock(&s->lock);
+    kamak__spin_unlock(&s->lock);
     if (claimed) {
         resume(call);
     }
@@ -417,204 +420,207 @@ void mcp__session_abandon(mcp_call *call)
 /* The multi round-trip adapter                                              */
 /* ------------------------------------------------------------------------- */
 
-static mcp_status run_handler(mcp_call *c)
+static kamak_status run_handler(kamak_call *c)
 {
     return c->entry->fn(c, c->entry->user);
 }
 
 /* Continues a call taken off the waiting list. */
-static void resume(mcp_call *c)
+static void resume(kamak_call *c)
 {
-    if (mcp__atomic_load(&c->cancelled) != 0 || c->has_error) {
-        mcp__call_finish(c, MCP_ERR_PROTOCOL);
-        mcp__call_release(c);
+    if (kamak__atomic_load(&c->cancelled) != 0 || c->has_error) {
+        kamak__call_finish(c, KAMAK_ERR_PROTOCOL);
+        kamak__call_release(c);
         return;
     }
-    if (mcp__call_next_round(c, true) != MCP_OK) {
-        (void)mcp_call_fail(c, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
-        mcp__call_finish(c, MCP_ERR_PROTOCOL);
-        mcp__call_release(c);
+    if (kamak__call_next_round(c, true) != KAMAK_OK) {
+        (void)kamak_call_fail(c, KAMAK_RPC_INTERNAL_ERROR, KAMAK_STR("Internal error"), NULL);
+        kamak__call_finish(c, KAMAK_ERR_PROTOCOL);
+        kamak__call_release(c);
         return;
     }
-    mcp_status st = run_handler(c);
-    if (st != MCP_PENDING) {
-        mcp__call_settle(c, st);
+    kamak_status st = run_handler(c);
+    if (st != KAMAK_PENDING) {
+        kamak__call_settle(c, st);
     }
 }
 
 /* One serialized JSON-RPC request. */
-static mcp_status request_text(mcp_server *srv, int64_t id, mcp_str method, const mcp_json *params,
-                               char **text, size_t *len)
+static kamak_status request_text(kamak_server *srv, int64_t id, kamak_str method,
+                                 const kamak_json *params, char **text, size_t *len)
 {
-    mcp_json_builder *b = NULL;
-    MCP__TRY(mcp_json_builder_create(srv->alloc, &b));
-    mcp_json_mut *msg = mcp__rpc_envelope(b, NULL);
-    mcp_status st = mcp_json_mut_obj_put(b, msg, MCP_STR("id"), mcp_json_mut_int64(b, id));
-    if (st == MCP_OK) {
-        st = mcp_json_mut_obj_put(b, msg, MCP_STR("method"), mcp_json_mut_string(b, method));
+    kamak_json_builder *b = NULL;
+    KAMAK__TRY(kamak_json_builder_create(srv->alloc, &b));
+    kamak_json_mut *msg = kamak__rpc_envelope(b, NULL);
+    kamak_status st = kamak_json_mut_obj_put(b, msg, KAMAK_STR("id"), kamak_json_mut_int64(b, id));
+    if (st == KAMAK_OK) {
+        st = kamak_json_mut_obj_put(b, msg, KAMAK_STR("method"), kamak_json_mut_string(b, method));
     }
-    if (st == MCP_OK && params != NULL) {
-        st = mcp_json_mut_obj_put(b, msg, MCP_STR("params"), mcp_json_mut_copy(b, params));
+    if (st == KAMAK_OK && params != NULL) {
+        st = kamak_json_mut_obj_put(b, msg, KAMAK_STR("params"), kamak_json_mut_copy(b, params));
     }
-    if (st == MCP_OK) {
-        st = mcp_json_mut_write(b, msg, srv->alloc, text, len);
+    if (st == KAMAK_OK) {
+        st = kamak_json_mut_write(b, msg, srv->alloc, text, len);
     }
-    mcp_json_builder_free(b);
+    kamak_json_builder_free(b);
     return st;
 }
 
 /*
  * Sends the call's input requests to the client and puts it on the waiting
- * list. MCP_OK: the waiting state (or whoever took it since) owns the
+ * list. KAMAK_OK: the waiting state (or whoever took it since) owns the
  * handler's reference. Otherwise the call is untouched and still the caller's.
  */
-static mcp_status send_inputs(mcp_call *c)
+static kamak_status send_inputs(kamak_call *c)
 {
-    mcp_server *srv = c->srv;
-    mcp_session *s = c->session;
-    const mcp_allocator *alloc = srv->alloc;
-    mcp_json_doc *reqs = NULL;
-    MCP__TRY(mcp__json_freeze(c->b, c->input_requests, alloc, &reqs));
-    const mcp_json *root = mcp_json_doc_root(reqs);
+    kamak_server *srv = c->srv;
+    kamak_session *s = c->session;
+    const kamak_allocator *alloc = srv->alloc;
+    kamak_json_doc *reqs = NULL;
+    KAMAK__TRY(kamak__json_freeze(c->b, c->input_requests, alloc, &reqs));
+    const kamak_json *root = kamak_json_doc_root(reqs);
     size_t n = c->input_request_count;
     size_t keys_len = 0;
-    mcp_json_iter it;
-    const mcp_json *v;
-    mcp_str key;
-    if (mcp_json_obj_iter_init(root, &it)) {
-        while (mcp_json_obj_iter_next(&it, &key) != NULL) {
+    kamak_json_iter it;
+    const kamak_json *v;
+    kamak_str key;
+    if (kamak_json_obj_iter_init(root, &it)) {
+        while (kamak_json_obj_iter_next(&it, &key) != NULL) {
             keys_len += key.len;
         }
     }
-    mcp__free(alloc, c->pending);
-    mcp__free(alloc, c->pending_keys);
-    c->pending = mcp__calloc(alloc, n, sizeof *c->pending);
-    c->pending_keys = mcp__malloc(alloc, keys_len + 1);
-    char **texts = (char **)mcp__calloc(alloc, n, sizeof *texts);
-    size_t *lens = mcp__calloc(alloc, n, sizeof *lens);
-    mcp_status st = (c->pending != NULL && c->pending_keys != NULL && texts != NULL && lens != NULL)
-                        ? MCP_OK
-                        : MCP_ERR_NO_MEMORY;
-    mcp_json_builder_free(c->resp_b);
+    kamak__free(alloc, c->pending);
+    kamak__free(alloc, c->pending_keys);
+    c->pending = kamak__calloc(alloc, n, sizeof *c->pending);
+    c->pending_keys = kamak__malloc(alloc, keys_len + 1);
+    char **texts = (char **)kamak__calloc(alloc, n, sizeof *texts);
+    size_t *lens = kamak__calloc(alloc, n, sizeof *lens);
+    kamak_status st =
+        (c->pending != NULL && c->pending_keys != NULL && texts != NULL && lens != NULL)
+            ? KAMAK_OK
+            : KAMAK_ERR_NO_MEMORY;
+    kamak_json_builder_free(c->resp_b);
     c->resp_b = NULL;
     c->resp_obj = NULL;
-    if (st == MCP_OK) {
-        st = mcp_json_builder_create(alloc, &c->resp_b);
+    if (st == KAMAK_OK) {
+        st = kamak_json_builder_create(alloc, &c->resp_b);
     }
-    if (st == MCP_OK) {
-        c->resp_obj = mcp_json_mut_object(c->resp_b);
-        st = mcp_json_builder_status(c->resp_b);
+    if (st == KAMAK_OK) {
+        c->resp_obj = kamak_json_mut_object(c->resp_b);
+        st = kamak_json_builder_status(c->resp_b);
     }
     size_t i = 0;
     size_t off = 0;
-    if (st == MCP_OK && mcp_json_obj_iter_init(root, &it)) {
-        while (st == MCP_OK && i < n && (v = mcp_json_obj_iter_next(&it, &key)) != NULL) {
-            mcp_str method;
-            if (mcp_json_get_string(mcp_json_obj_get(v, MCP_STR("method")), &method) != MCP_OK) {
-                st = MCP_ERR_INTERNAL;
+    if (st == KAMAK_OK && kamak_json_obj_iter_init(root, &it)) {
+        while (st == KAMAK_OK && i < n && (v = kamak_json_obj_iter_next(&it, &key)) != NULL) {
+            kamak_str method;
+            if (kamak_json_get_string(kamak_json_obj_get(v, KAMAK_STR("method")), &method) !=
+                KAMAK_OK) {
+                st = KAMAK_ERR_INTERNAL;
                 break;
             }
             memcpy(c->pending_keys + off, key.ptr, key.len);
-            c->pending[i].key = (mcp_str){c->pending_keys + off, key.len};
-            c->pending[i].id = mcp__atomic_add(&s->next_request_id, 1);
+            c->pending[i].key = (kamak_str){c->pending_keys + off, key.len};
+            c->pending[i].id = kamak__atomic_add(&s->next_request_id, 1);
             off += key.len;
-            st = request_text(srv, c->pending[i].id, method, mcp_json_obj_get(v, MCP_STR("params")),
-                              &texts[i], &lens[i]);
+            st = request_text(srv, c->pending[i].id, method,
+                              kamak_json_obj_get(v, KAMAK_STR("params")), &texts[i], &lens[i]);
             i++;
         }
     }
-    if (st == MCP_OK && i != n) {
-        st = MCP_ERR_INTERNAL;
+    if (st == KAMAK_OK && i != n) {
+        st = KAMAK_ERR_INTERNAL;
     }
-    mcp_sink sink = c->sink;
-    if (st == MCP_OK) {
+    kamak_sink sink = c->sink;
+    if (st == KAMAK_OK) {
         c->pending_count = n;
         c->pending_left = n;
-        mcp__spin_lock(&s->lock);
-        if (s->closed || mcp__atomic_load(&c->cancelled) != 0) {
-            st = MCP_ERR_CANCELLED;
+        kamak__spin_lock(&s->lock);
+        if (s->closed || kamak__atomic_load(&c->cancelled) != 0) {
+            st = KAMAK_ERR_CANCELLED;
         } else {
             c->waiting = true;
             c->sending = true;
             c->wnext = s->waiting;
             s->waiting = c;
         }
-        mcp__spin_unlock(&s->lock);
+        kamak__spin_unlock(&s->lock);
     }
-    if (st == MCP_OK) {
+    if (st == KAMAK_OK) {
         for (size_t k = 0; k < n; k++) {
-            (void)sink.send(sink.ctx, (mcp_str){texts[k], lens[k]}, 0);
+            (void)sink.send(sink.ctx, (kamak_str){texts[k], lens[k]}, 0);
         }
-        mcp__spin_lock(&s->lock);
+        kamak__spin_lock(&s->lock);
         c->sending = false;
         bool claimed = claim_ready_locked(s, c);
-        mcp__spin_unlock(&s->lock);
+        kamak__spin_unlock(&s->lock);
         if (claimed) {
             resume(c); /* answered, cancelled or failed while we were sending */
         }
     }
     for (size_t k = 0; texts != NULL && k < n; k++) {
-        mcp_free(alloc, texts[k]);
+        kamak_free(alloc, texts[k]);
     }
-    mcp__free(alloc, (void *)texts);
-    mcp__free(alloc, lens);
-    mcp_json_doc_free(reqs);
+    kamak__free(alloc, (void *)texts);
+    kamak__free(alloc, lens);
+    kamak_json_doc_free(reqs);
     return st;
 }
 
-void mcp__call_settle(mcp_call *call, mcp_status st)
+void kamak__call_settle(kamak_call *call, kamak_status st)
 {
     if (call->task != NULL) {
-        mcp__task_settle(call, st);
+        kamak__task_settle(call, st);
         return;
     }
     for (;;) {
-        bool adapt = call->legacy && st == MCP_INPUT_REQUIRED && !call->has_error &&
-                     call->missing_caps == NULL && mcp__atomic_load(&call->cancelled) == 0 &&
-                     call->kind != MCP_CALL_COMPLETION &&
+        bool adapt = call->legacy && st == KAMAK_INPUT_REQUIRED && !call->has_error &&
+                     call->missing_caps == NULL && kamak__atomic_load(&call->cancelled) == 0 &&
+                     call->kind != KAMAK_CALL_COMPLETION &&
                      (call->input_request_count != 0 || call->has_new_state);
         if (!adapt) {
-            mcp__call_finish(call, st);
-            mcp__call_release(call);
+            kamak__call_finish(call, st);
+            kamak__call_release(call);
             return;
         }
         if (call->round + 1 > call->srv->opts.max_input_rounds) {
-            st =
-                mcp_call_fail(call, MCP_RPC_INTERNAL_ERROR, MCP_STR("Too many input rounds"), NULL);
+            st = kamak_call_fail(call, KAMAK_RPC_INTERNAL_ERROR, KAMAK_STR("Too many input rounds"),
+                                 NULL);
             continue;
         }
         if (call->input_request_count == 0) {
             /* Only state: run the next round at once. */
-            if (mcp__call_next_round(call, false) != MCP_OK) {
-                st = mcp_call_fail(call, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
+            if (kamak__call_next_round(call, false) != KAMAK_OK) {
+                st = kamak_call_fail(call, KAMAK_RPC_INTERNAL_ERROR, KAMAK_STR("Internal error"),
+                                     NULL);
                 continue;
             }
             st = run_handler(call);
-            if (st == MCP_PENDING) {
+            if (st == KAMAK_PENDING) {
                 return;
             }
             continue;
         }
-        mcp_status sent = send_inputs(call);
-        if (sent == MCP_OK) {
+        kamak_status sent = send_inputs(call);
+        if (sent == KAMAK_OK) {
             return;
         }
-        st = sent == MCP_ERR_CANCELLED
-                 ? MCP_ERR_CANCELLED
-                 : mcp_call_fail(call, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
+        st = sent == KAMAK_ERR_CANCELLED ? KAMAK_ERR_CANCELLED
+                                         : kamak_call_fail(call, KAMAK_RPC_INTERNAL_ERROR,
+                                                           KAMAK_STR("Internal error"), NULL);
     }
 }
 
-void mcp__session_deliver(mcp_session *s, const mcp_json *id, const mcp_json *result,
-                          const mcp_json *error)
+void kamak__session_deliver(kamak_session *s, const kamak_json *id, const kamak_json *result,
+                            const kamak_json *error)
 {
     int64_t rid;
-    if (mcp_json_get_int64(id, &rid) != MCP_OK) {
+    if (kamak_json_get_int64(id, &rid) != KAMAK_OK) {
         return;
     }
     bool claimed = false;
-    mcp_call *c = NULL;
-    mcp__spin_lock(&s->lock);
+    kamak_call *c = NULL;
+    kamak__spin_lock(&s->lock);
     for (c = s->waiting; c != NULL; c = c->wnext) {
         size_t k = 0;
         while (k < c->pending_count && (c->pending[k].id != rid || c->pending[k].answered)) {
@@ -628,24 +634,25 @@ void mcp__session_deliver(mcp_session *s, const mcp_json *id, const mcp_json *re
         if (c->has_error) {
             /* an earlier response failed the call */
         } else if (error != NULL) {
-            int64_t code = MCP_RPC_INTERNAL_ERROR;
-            mcp_str message = MCP_STR("The client failed an input request");
-            if (mcp_json_get_int64(mcp_json_obj_get(error, MCP_STR("code")), &code) != MCP_OK) {
-                code = MCP_RPC_INTERNAL_ERROR;
+            int64_t code = KAMAK_RPC_INTERNAL_ERROR;
+            kamak_str message = KAMAK_STR("The client failed an input request");
+            if (kamak_json_get_int64(kamak_json_obj_get(error, KAMAK_STR("code")), &code) !=
+                KAMAK_OK) {
+                code = KAMAK_RPC_INTERNAL_ERROR;
             }
-            if (mcp_json_get_string(mcp_json_obj_get(error, MCP_STR("message")), &message) !=
-                MCP_OK) {
-                message = MCP_STR("The client failed an input request");
+            if (kamak_json_get_string(kamak_json_obj_get(error, KAMAK_STR("message")), &message) !=
+                KAMAK_OK) {
+                message = KAMAK_STR("The client failed an input request");
             }
-            (void)mcp_call_fail(c, code, message, NULL);
-        } else if (mcp_json_mut_obj_put(c->resp_b, c->resp_obj, c->pending[k].key,
-                                        mcp_json_mut_copy(c->resp_b, result)) != MCP_OK) {
-            (void)mcp_call_fail(c, MCP_RPC_INTERNAL_ERROR, MCP_STR("Internal error"), NULL);
+            (void)kamak_call_fail(c, code, message, NULL);
+        } else if (kamak_json_mut_obj_put(c->resp_b, c->resp_obj, c->pending[k].key,
+                                          kamak_json_mut_copy(c->resp_b, result)) != KAMAK_OK) {
+            (void)kamak_call_fail(c, KAMAK_RPC_INTERNAL_ERROR, KAMAK_STR("Internal error"), NULL);
         }
         claimed = claim_ready_locked(s, c);
         break;
     }
-    mcp__spin_unlock(&s->lock);
+    kamak__spin_unlock(&s->lock);
     if (claimed) {
         resume(c);
     }
@@ -655,134 +662,134 @@ void mcp__session_deliver(mcp_session *s, const mcp_json *id, const mcp_json *re
 /* Unsolicited notifications                                                 */
 /* ------------------------------------------------------------------------- */
 
-static mcp_status notification_text(mcp_server *srv, mcp_str method, const mcp_json *params,
-                                    char **text, size_t *len)
+static kamak_status notification_text(kamak_server *srv, kamak_str method, const kamak_json *params,
+                                      char **text, size_t *len)
 {
-    mcp_json_builder *b = NULL;
-    MCP__TRY(mcp_json_builder_create(srv->alloc, &b));
-    mcp_json_mut *msg =
-        mcp__rpc_notification(b, method, params != NULL ? mcp_json_mut_copy(b, params) : NULL);
-    mcp_status st = msg != NULL ? mcp_json_mut_write(b, msg, srv->alloc, text, len)
-                                : mcp_json_builder_status(b);
-    mcp_json_builder_free(b);
+    kamak_json_builder *b = NULL;
+    KAMAK__TRY(kamak_json_builder_create(srv->alloc, &b));
+    kamak_json_mut *msg =
+        kamak__rpc_notification(b, method, params != NULL ? kamak_json_mut_copy(b, params) : NULL);
+    kamak_status st = msg != NULL ? kamak_json_mut_write(b, msg, srv->alloc, text, len)
+                                  : kamak_json_builder_status(b);
+    kamak_json_builder_free(b);
     return st;
 }
 
 /* Sends on the session's unsolicited channel, if it has one; with a uri, only if the session
    subscribed to it. Not under the lock: the sink may block. */
-static void send_text(mcp_session *s, mcp_str text, const mcp_str *uri)
+static void send_text(kamak_session *s, kamak_str text, const kamak_str *uri)
 {
     size_t at = 0;
-    mcp__spin_lock(&s->lock);
+    kamak__spin_lock(&s->lock);
     unsigned slot = s->notify_at;
-    mcp_sink sink = s->notify[slot];
+    kamak_sink sink = s->notify[slot];
     bool send = sink.send != NULL && s->active && !s->closed &&
                 (uri == NULL || watches_locked(s, *uri, &at));
     if (send) {
-        mcp__atomic_add(&s->notify_users[slot], 1);
+        kamak__atomic_add(&s->notify_users[slot], 1);
     }
-    mcp__spin_unlock(&s->lock);
+    kamak__spin_unlock(&s->lock);
     if (send) {
         (void)sink.send(sink.ctx, text, 0);
-        mcp__atomic_add(&s->notify_users[slot], -1);
+        kamak__atomic_add(&s->notify_users[slot], -1);
     }
 }
 
 /* References to every active session, for sending outside the server lock. */
-static mcp_status snapshot(mcp_server *srv, mcp_session ***out, size_t *count)
+static kamak_status snapshot(kamak_server *srv, kamak_session ***out, size_t *count)
 {
     *out = NULL;
     *count = 0;
-    mcp__spin_lock(&srv->sessions_lock);
+    kamak__spin_lock(&srv->sessions_lock);
     size_t n = 0;
-    for (mcp_session *s = srv->sessions; s != NULL; s = s->next) {
+    for (kamak_session *s = srv->sessions; s != NULL; s = s->next) {
         n++;
     }
-    mcp_session **v = n != 0 ? (mcp_session **)mcp__malloc(srv->alloc, n * sizeof *v) : NULL;
+    kamak_session **v = n != 0 ? (kamak_session **)kamak__malloc(srv->alloc, n * sizeof *v) : NULL;
     if (n != 0 && v == NULL) {
-        mcp__spin_unlock(&srv->sessions_lock);
-        return MCP_ERR_NO_MEMORY;
+        kamak__spin_unlock(&srv->sessions_lock);
+        return KAMAK_ERR_NO_MEMORY;
     }
     size_t i = 0;
-    for (mcp_session *s = srv->sessions; s != NULL; s = s->next) {
-        mcp__session_ref(s);
+    for (kamak_session *s = srv->sessions; s != NULL; s = s->next) {
+        kamak__session_ref(s);
         v[i++] = s;
     }
-    mcp__spin_unlock(&srv->sessions_lock);
+    kamak__spin_unlock(&srv->sessions_lock);
     *out = v;
     *count = n;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-mcp_status mcp__sessions_list_changed(mcp_server *srv, unsigned lists)
+kamak_status kamak__sessions_list_changed(kamak_server *srv, unsigned lists)
 {
     static const struct {
         unsigned list;
         const char *method;
-    } kinds[] = {{MCP_LIST_TOOLS, MCP_NOTIFICATION_TOOLS_LIST_CHANGED},
-                 {MCP_LIST_PROMPTS, MCP_NOTIFICATION_PROMPTS_LIST_CHANGED},
-                 {MCP_LIST_RESOURCES, MCP_NOTIFICATION_RESOURCES_LIST_CHANGED}};
+    } kinds[] = {{KAMAK_LIST_TOOLS, KAMAK_NOTIFICATION_TOOLS_LIST_CHANGED},
+                 {KAMAK_LIST_PROMPTS, KAMAK_NOTIFICATION_PROMPTS_LIST_CHANGED},
+                 {KAMAK_LIST_RESOURCES, KAMAK_NOTIFICATION_RESOURCES_LIST_CHANGED}};
     lists &= srv->opts.list_changed;
     if (lists == 0) {
-        return MCP_OK;
+        return KAMAK_OK;
     }
-    mcp_session **v = NULL;
+    kamak_session **v = NULL;
     size_t n = 0;
-    MCP__TRY(snapshot(srv, &v, &n));
-    mcp_status result = MCP_OK;
-    for (size_t i = 0; i < MCP__ARRAY_LEN(kinds); i++) {
+    KAMAK__TRY(snapshot(srv, &v, &n));
+    kamak_status result = KAMAK_OK;
+    for (size_t i = 0; i < KAMAK__ARRAY_LEN(kinds); i++) {
         if ((lists & kinds[i].list) == 0 || n == 0) {
             continue;
         }
         char *text = NULL;
         size_t len = 0;
-        mcp_status st =
-            notification_text(srv, mcp_str_from_cstr(kinds[i].method), NULL, &text, &len);
-        for (size_t k = 0; st == MCP_OK && k < n; k++) {
-            send_text(v[k], (mcp_str){text, len}, NULL);
+        kamak_status st =
+            notification_text(srv, kamak_str_from_cstr(kinds[i].method), NULL, &text, &len);
+        for (size_t k = 0; st == KAMAK_OK && k < n; k++) {
+            send_text(v[k], (kamak_str){text, len}, NULL);
         }
-        mcp_free(srv->alloc, text);
-        if (st != MCP_OK) {
+        kamak_free(srv->alloc, text);
+        if (st != KAMAK_OK) {
             result = st;
         }
     }
     for (size_t k = 0; k < n; k++) {
-        mcp__session_unref(v[k]);
+        kamak__session_unref(v[k]);
     }
-    mcp__free(srv->alloc, (void *)v);
+    kamak__free(srv->alloc, (void *)v);
     return result;
 }
 
-mcp_status mcp__sessions_resource_updated(mcp_server *srv, mcp_str uri)
+kamak_status kamak__sessions_resource_updated(kamak_server *srv, kamak_str uri)
 {
-    mcp_session **v = NULL;
+    kamak_session **v = NULL;
     size_t n = 0;
-    MCP__TRY(snapshot(srv, &v, &n));
+    KAMAK__TRY(snapshot(srv, &v, &n));
     char *text = NULL;
     size_t len = 0;
-    mcp_status st = MCP_OK;
+    kamak_status st = KAMAK_OK;
     if (n != 0) {
-        mcp_json_builder *b = NULL;
-        st = mcp_json_builder_create(srv->alloc, &b);
-        if (st == MCP_OK) {
-            mcp_json_mut *params = mcp_json_mut_object(b);
-            st = mcp_json_mut_obj_put(b, params, MCP_STR("uri"), mcp_json_mut_string(b, uri));
-            mcp_json_mut *msg =
-                st == MCP_OK
-                    ? mcp__rpc_notification(b, MCP_STR(MCP_NOTIFICATION_RESOURCES_UPDATED), params)
-                    : NULL;
-            st = msg != NULL ? mcp_json_mut_write(b, msg, srv->alloc, &text, &len)
-                             : mcp_json_builder_status(b);
-            mcp_json_builder_free(b);
+        kamak_json_builder *b = NULL;
+        st = kamak_json_builder_create(srv->alloc, &b);
+        if (st == KAMAK_OK) {
+            kamak_json_mut *params = kamak_json_mut_object(b);
+            st = kamak_json_mut_obj_put(b, params, KAMAK_STR("uri"), kamak_json_mut_string(b, uri));
+            kamak_json_mut *msg =
+                st == KAMAK_OK ? kamak__rpc_notification(
+                                     b, KAMAK_STR(KAMAK_NOTIFICATION_RESOURCES_UPDATED), params)
+                               : NULL;
+            st = msg != NULL ? kamak_json_mut_write(b, msg, srv->alloc, &text, &len)
+                             : kamak_json_builder_status(b);
+            kamak_json_builder_free(b);
         }
     }
     for (size_t k = 0; k < n; k++) {
-        if (st == MCP_OK) {
-            send_text(v[k], (mcp_str){text, len}, &uri);
+        if (st == KAMAK_OK) {
+            send_text(v[k], (kamak_str){text, len}, &uri);
         }
-        mcp__session_unref(v[k]);
+        kamak__session_unref(v[k]);
     }
-    mcp_free(srv->alloc, text);
-    mcp__free(srv->alloc, (void *)v);
+    kamak_free(srv->alloc, text);
+    kamak__free(srv->alloc, (void *)v);
     return st;
 }

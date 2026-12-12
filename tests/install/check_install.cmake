@@ -6,7 +6,7 @@
 #     directories that were installed;
 #   - a static install does not name a host-specific library path in its
 #     exported targets;
-#   - a project using find_package(mcp) configures, builds and runs;
+#   - a project using find_package(kamak) configures, builds and runs;
 #   - so does a program compiled with the flags pkg-config gives (GNU-like
 #     compilers), linked with all of a static library.
 # LIBDIR, INCLUDEDIR and BINDIR are the relative CMAKE_INSTALL_* dirs of the build.
@@ -58,11 +58,11 @@ if(PKG_CONFIG)
   set(ENV{PKG_CONFIG_PATH} "${LIBDIR_FULL}/pkgconfig")
   set(ENV{PKG_CONFIG_LIBDIR} "${LIBDIR_FULL}/pkgconfig")
   foreach(kind libdir includedir)
-    execute_process(COMMAND "${PKG_CONFIG}" --variable=${kind} mcp
+    execute_process(COMMAND "${PKG_CONFIG}" --variable=${kind} kamak
       RESULT_VARIABLE rc OUTPUT_VARIABLE got ERROR_VARIABLE err OUTPUT_STRIP_TRAILING_WHITESPACE)
     if(NOT rc EQUAL 0)
       file(GLOB pcs "${LIBDIR_FULL}/pkgconfig/*")
-      message(FATAL_ERROR "check_install: '${PKG_CONFIG}' --variable=${kind} mcp failed (${rc})\n"
+      message(FATAL_ERROR "check_install: '${PKG_CONFIG}' --variable=${kind} kamak failed (${rc})\n"
         "stdout: ${got}\nstderr: ${err}\nin ${LIBDIR_FULL}/pkgconfig: ${pcs}")
     endif()
     string(TOUPPER "${kind}" upper)
@@ -75,14 +75,14 @@ if(PKG_CONFIG)
       message(FATAL_ERROR "check_install: pkg-config ${kind} is '${got}', not '${${upper}_FULL}'")
     endif()
   endforeach()
-  if(NOT EXISTS "${INCLUDEDIR_FULL}/mcp/mcp.h")
-    message(FATAL_ERROR "check_install: mcp/mcp.h is not in ${INCLUDEDIR_FULL}")
+  if(NOT EXISTS "${INCLUDEDIR_FULL}/kamak/kamak.h")
+    message(FATAL_ERROR "check_install: kamak/kamak.h is not in ${INCLUDEDIR_FULL}")
   endif()
 endif()
 
 # ---- Exported targets of a static install ----------------------------------------
 if(NOT SHARED)
-  file(GLOB targets "${LIBDIR_FULL}/cmake/mcp/mcpTargets*.cmake")
+  file(GLOB targets "${LIBDIR_FULL}/cmake/mcp/kamakTargets*.cmake")
   foreach(f IN LISTS targets)
     file(STRINGS "${f}" lines REGEX "INTERFACE_LINK_LIBRARIES \"")
     foreach(line IN LISTS lines)
@@ -104,19 +104,19 @@ set(cbuild "${WORK_DIR}/consumer")
 run("${CMAKE_COMMAND}" -S "${CONSUMER_DIR}" -B "${cbuild}" -G "${GENERATOR}"
   "-DCMAKE_C_COMPILER=${C_COMPILER}" "-DCMAKE_BUILD_TYPE=${CONFIG}" "-DCMAKE_PREFIX_PATH=${prefix}")
 run("${CMAKE_COMMAND}" --build "${cbuild}" ${config_args})
-find_program(exe mcp_consumer PATHS "${cbuild}" "${cbuild}/${CONFIG}" NO_DEFAULT_PATH)
+find_program(exe kamak_consumer PATHS "${cbuild}" "${cbuild}/${CONFIG}" NO_DEFAULT_PATH)
 if(NOT exe)
   message(FATAL_ERROR "check_install: the consumer was not built")
 endif()
 if(WIN32)
-  # Windows looks for a shared libmcp on the PATH: there is no rpath.
+  # Windows looks for a shared libkamak on the PATH: there is no rpath.
   cmake_path(NATIVE_PATH prefix NORMALIZE prefix_native)
   set(ENV{PATH} "${prefix_native}\\${BINDIR};$ENV{PATH}")
 endif()
 run("${exe}")
 
 # ---- A pkg-config consumer -------------------------------------------------------
-# The flags mcp.pc gives, for a program that links all of libmcp: the lists of
+# The flags kamak.pc gives, for a program that links all of libkamak: the lists of
 # private libraries in it are kept by hand. `pkg-config --static` would also ask
 # for the private libraries of libcurl, whose development files are often not
 # installed, so the static flags are put together here, with a shared libcurl.
@@ -142,7 +142,7 @@ if(PKG_CONFIG AND GNU_LIKE)
   endif()
 
   set(missing "")
-  pkg_config(requires --print-requires-private mcp)
+  pkg_config(requires --print-requires-private kamak)
   string(REGEX MATCHALL "[^\r\n]+" requires "${requires}")
   foreach(req IN LISTS requires)
     execute_process(COMMAND "${PKG_CONFIG}" --exists "${req}" RESULT_VARIABLE rc)
@@ -153,15 +153,15 @@ if(PKG_CONFIG AND GNU_LIKE)
   if(missing)
     message(STATUS "check_install: skipping the pkg-config consumer: no ${missing}.pc")
   else()
-    pkg_config(cflags --cflags mcp)
-    pkg_config(libs --libs mcp)
+    pkg_config(cflags --cflags kamak)
+    pkg_config(libs --libs kamak)
     set(whole "")
     if(SHARED)
       if(NOT WIN32)
         set(whole "-Wl,-rpath,${LIBDIR_FULL}")
       endif()
     else()
-      file(STRINGS "${LIBDIR_FULL}/pkgconfig/mcp.pc" private REGEX "^Libs\\.private:")
+      file(STRINGS "${LIBDIR_FULL}/pkgconfig/kamak.pc" private REGEX "^Libs\\.private:")
       string(REGEX REPLACE "^Libs\\.private:" "" private "${private}")
       string(APPEND libs " ${private}")
       foreach(req IN LISTS requires)
@@ -169,9 +169,9 @@ if(PKG_CONFIG AND GNU_LIKE)
         string(APPEND libs " ${req_libs}")
       endforeach()
       if(APPLE)
-        set(whole "-Wl,-force_load,${LIBDIR_FULL}/libmcp.a")
+        set(whole "-Wl,-force_load,${LIBDIR_FULL}/libkamak.a")
       else()
-        set(whole -Wl,--whole-archive "${LIBDIR_FULL}/libmcp.a" -Wl,--no-whole-archive)
+        set(whole -Wl,--whole-archive "${LIBDIR_FULL}/libkamak.a" -Wl,--no-whole-archive)
       endif()
     endif()
     separate_arguments(env_flags UNIX_COMMAND "$ENV{CFLAGS} $ENV{LDFLAGS}") # e.g. -m32

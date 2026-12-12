@@ -16,11 +16,11 @@
  * Unlike the reference validators, formats are asserted, and instances with a
  * duplicate object key are rejected.
  *
- * It parses with yyjson directly and shares no code with libmcp, so it can
- * check what libmcp emits.
+ * It parses with yyjson directly and shares no code with libkamak, so it can
+ * check what libkamak emits.
  */
-#ifndef MCP_TEST_SCHEMA_CHECK_H
-#define MCP_TEST_SCHEMA_CHECK_H
+#ifndef KAMAK_TEST_SCHEMA_CHECK_H
+#define KAMAK_TEST_SCHEMA_CHECK_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -50,4 +50,4 @@ bool schema_check_format(const char *format, const char *s, size_t len);
 /* Reads a whole file into a NUL-terminated buffer the caller frees. */
 char *schema_check_read_file(const char *path, size_t *len);
 
-#endif /* MCP_TEST_SCHEMA_CHECK_H */
+#endif /* KAMAK_TEST_SCHEMA_CHECK_H */

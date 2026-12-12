@@ -6,20 +6,20 @@
 #include "http_parser.h"
 #include "utest.h"
 
-static const mcp__http_limits LIM = {8192, 100, 4096};
+static const kamak__http_limits LIM = {8192, 100, 4096};
 
-static mcp__http_parse parse(const char *s, mcp__http_request_head *h)
+static kamak__http_parse parse(const char *s, kamak__http_request_head *h)
 {
-    return mcp__http_parse_head(s, strlen(s), &LIM, h);
+    return kamak__http_parse_head(s, strlen(s), &LIM, h);
 }
 
 static int status_of(const char *s)
 {
-    mcp__http_request_head h;
-    return parse(s, &h) == MCP__HTTP_ERROR ? h.status : 0;
+    kamak__http_request_head h;
+    return parse(s, &h) == KAMAK__HTTP_ERROR ? h.status : 0;
 }
 
-static bool str_is(mcp_str s, const char *c)
+static bool str_is(kamak_str s, const char *c)
 {
     return s.len == strlen(c) && memcmp(s.ptr, c, s.len) == 0;
 }
@@ -33,8 +33,8 @@ UTEST(http_parser, parses_a_post)
                       "X-Empty:\r\n"
                       "\r\n"
                       "{\"a\":\"body\"}";
-    mcp__http_request_head h;
-    ASSERT_EQ(MCP__HTTP_DONE, parse(req, &h));
+    kamak__http_request_head h;
+    ASSERT_EQ(KAMAK__HTTP_DONE, parse(req, &h));
     EXPECT_TRUE(str_is(h.method, "POST"));
     EXPECT_TRUE(str_is(h.target, "/mcp?x=1"));
     EXPECT_TRUE(str_is(h.path, "/mcp"));
@@ -47,8 +47,8 @@ UTEST(http_parser, parses_a_post)
     EXPECT_TRUE(h.keep_alive);
     EXPECT_FALSE(h.expect_continue);
     EXPECT_EQ(strlen(req) - 12, h.head_len);
-    EXPECT_TRUE(mcp__http_find(h.headers, h.header_count, MCP_STR("content-TYPE")) != NULL);
-    EXPECT_TRUE(mcp__http_find(h.headers, h.header_count, MCP_STR("Accept")) == NULL);
+    EXPECT_TRUE(kamak__http_find(h.headers, h.header_count, KAMAK_STR("content-TYPE")) != NULL);
+    EXPECT_TRUE(kamak__http_find(h.headers, h.header_count, KAMAK_STR("Accept")) == NULL);
 }
 
 UTEST(http_parser, every_prefix_needs_more)
@@ -56,16 +56,16 @@ UTEST(http_parser, every_prefix_needs_more)
     const char *req = "\r\nPUT /a HTTP/1.0\r\nHost: h\r\nConnection: keep-alive\r\n"
                       "Expect: 100-continue\r\n\r\n";
     size_t len = strlen(req);
-    mcp__http_request_head h;
+    kamak__http_request_head h;
     for (size_t i = 0; i < len; i++) {
         /* A copy of exactly i bytes, so ASan catches reads past the end. */
         char *p = malloc(i + 1);
         ASSERT_TRUE(p != NULL);
         memcpy(p, req, i);
-        EXPECT_EQ(MCP__HTTP_NEED_MORE, mcp__http_parse_head(p, i, &LIM, &h));
+        EXPECT_EQ(KAMAK__HTTP_NEED_MORE, kamak__http_parse_head(p, i, &LIM, &h));
         free(p);
     }
-    ASSERT_EQ(MCP__HTTP_DONE, parse(req, &h));
+    ASSERT_EQ(KAMAK__HTTP_DONE, parse(req, &h));
     EXPECT_EQ(0, h.minor);
     EXPECT_TRUE(h.keep_alive);
     EXPECT_FALSE(h.expect_continue); /* not for HTTP/1.0 */
@@ -74,13 +74,13 @@ UTEST(http_parser, every_prefix_needs_more)
 
 UTEST(http_parser, connection_semantics)
 {
-    mcp__http_request_head h;
-    ASSERT_EQ(MCP__HTTP_DONE,
+    kamak__http_request_head h;
+    ASSERT_EQ(KAMAK__HTTP_DONE,
               parse("GET / HTTP/1.1\r\nHost: h\r\nConnection: x, Close\r\n\r\n", &h));
     EXPECT_FALSE(h.keep_alive);
-    ASSERT_EQ(MCP__HTTP_DONE, parse("GET / HTTP/1.0\r\n\r\n", &h));
+    ASSERT_EQ(KAMAK__HTTP_DONE, parse("GET / HTTP/1.0\r\n\r\n", &h));
     EXPECT_FALSE(h.keep_alive);
-    ASSERT_EQ(MCP__HTTP_DONE,
+    ASSERT_EQ(KAMAK__HTTP_DONE,
               parse("POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-Continue\r\n\r\n", &h));
     EXPECT_TRUE(h.expect_continue);
 }
@@ -134,32 +134,33 @@ UTEST(http_parser, rejects_smuggling_vectors)
 
 UTEST(http_parser, enforces_limits)
 {
-    mcp__http_limits lim = {64, 2, 16};
-    mcp__http_request_head h;
+    kamak__http_limits lim = {64, 2, 16};
+    kamak__http_request_head h;
     const char *long_target = "GET /aaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\n\r\n";
-    ASSERT_EQ(MCP__HTTP_ERROR, mcp__http_parse_head(long_target, strlen(long_target), &lim, &h));
+    ASSERT_EQ(KAMAK__HTTP_ERROR,
+              kamak__http_parse_head(long_target, strlen(long_target), &lim, &h));
     EXPECT_EQ(414, h.status);
     const char *many = "GET / HTTP/1.1\r\nHost: h\r\nA: 1\r\nB: 2\r\n\r\n";
-    ASSERT_EQ(MCP__HTTP_ERROR, mcp__http_parse_head(many, strlen(many), &lim, &h));
+    ASSERT_EQ(KAMAK__HTTP_ERROR, kamak__http_parse_head(many, strlen(many), &lim, &h));
     EXPECT_EQ(431, h.status);
     const char *big =
         "GET / HTTP/1.1\r\nHost: hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh\r\n";
-    ASSERT_EQ(MCP__HTTP_ERROR, mcp__http_parse_head(big, strlen(big), &lim, &h));
+    ASSERT_EQ(KAMAK__HTTP_ERROR, kamak__http_parse_head(big, strlen(big), &lim, &h));
     EXPECT_EQ(431, h.status);
     /* An endless request line without a target limit hit: 414 at the head limit. */
-    mcp__http_limits lim2 = {32, 2, 1024};
+    kamak__http_limits lim2 = {32, 2, 1024};
     const char *endless = "GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    ASSERT_EQ(MCP__HTTP_ERROR, mcp__http_parse_head(endless, strlen(endless), &lim2, &h));
+    ASSERT_EQ(KAMAK__HTTP_ERROR, kamak__http_parse_head(endless, strlen(endless), &lim2, &h));
     EXPECT_EQ(414, h.status);
 }
 
 UTEST(http_parser, helpers)
 {
-    EXPECT_TRUE(mcp__http_list_has(MCP_STR("a, b ,\tC"), MCP_STR("c")));
-    EXPECT_TRUE(mcp__http_list_has(MCP_STR("close"), MCP_STR("close")));
-    EXPECT_FALSE(mcp__http_list_has(MCP_STR("closed"), MCP_STR("close")));
-    EXPECT_FALSE(mcp__http_list_has(MCP_STR(""), MCP_STR("close")));
-    EXPECT_STREQ("OK", mcp__http_reason(200));
-    EXPECT_STREQ("Content Too Large", mcp__http_reason(413));
-    EXPECT_STREQ("Unknown", mcp__http_reason(299));
+    EXPECT_TRUE(kamak__http_list_has(KAMAK_STR("a, b ,\tC"), KAMAK_STR("c")));
+    EXPECT_TRUE(kamak__http_list_has(KAMAK_STR("close"), KAMAK_STR("close")));
+    EXPECT_FALSE(kamak__http_list_has(KAMAK_STR("closed"), KAMAK_STR("close")));
+    EXPECT_FALSE(kamak__http_list_has(KAMAK_STR(""), KAMAK_STR("close")));
+    EXPECT_STREQ("OK", kamak__http_reason(200));
+    EXPECT_STREQ("Content Too Large", kamak__http_reason(413));
+    EXPECT_STREQ("Unknown", kamak__http_reason(299));
 }

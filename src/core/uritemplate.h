@@ -5,7 +5,7 @@
  *
  * Supported: every operator (none, +, #, ., /, ;, ?, &), comma-separated
  * variable lists and the prefix modifier (":n", enforced as a maximum length).
- * The explode modifier ("*") is rejected with MCP_ERR_UNSUPPORTED.
+ * The explode modifier ("*") is rejected with KAMAK_ERR_UNSUPPORTED.
  *
  * Matching rules (expansion is ambiguous in general, so matching picks one
  * reading): the defined variables of an expression must be a leading subset of
@@ -14,32 +14,33 @@
  * Backtracking is bounded, so adversarial URIs cannot cause blow-ups.
  * Freestanding-clean.
  */
-#ifndef MCP_URITEMPLATE_H
-#define MCP_URITEMPLATE_H
+#ifndef KAMAK_URITEMPLATE_H
+#define KAMAK_URITEMPLATE_H
 
 #include "internal.h"
 
-typedef struct mcp__uritemplate mcp__uritemplate;
+typedef struct kamak__uritemplate kamak__uritemplate;
 
-typedef struct mcp__uri_var {
-    mcp_str name;  /* borrowed from the template */
-    mcp_str value; /* raw (still percent-encoded) slice of the matched URI */
+typedef struct kamak__uri_var {
+    kamak_str name;  /* borrowed from the template */
+    kamak_str value; /* raw (still percent-encoded) slice of the matched URI */
     bool defined;
-} mcp__uri_var;
+} kamak__uri_var;
 
-#define MCP__URITEMPLATE_MAX_VARS 32
+#define KAMAK__URITEMPLATE_MAX_VARS 32
 
-MCP__HIDDEN mcp_status mcp__uritemplate_compile(const mcp_allocator *alloc, mcp_str tmpl,
-                                                mcp__uritemplate **out);
-MCP__HIDDEN void mcp__uritemplate_free(mcp__uritemplate *t);
+KAMAK__HIDDEN kamak_status kamak__uritemplate_compile(const kamak_allocator *alloc, kamak_str tmpl,
+                                                      kamak__uritemplate **out);
+KAMAK__HIDDEN void kamak__uritemplate_free(kamak__uritemplate *t);
 
-MCP__HIDDEN size_t mcp__uritemplate_var_count(const mcp__uritemplate *t);
-MCP__HIDDEN mcp_str mcp__uritemplate_var_name(const mcp__uritemplate *t, size_t i);
+KAMAK__HIDDEN size_t kamak__uritemplate_var_count(const kamak__uritemplate *t);
+KAMAK__HIDDEN kamak_str kamak__uritemplate_var_name(const kamak__uritemplate *t, size_t i);
 
-/* vars must have room for mcp__uritemplate_var_count(t) entries. */
-MCP__HIDDEN bool mcp__uritemplate_match(const mcp__uritemplate *t, mcp_str uri, mcp__uri_var *vars);
+/* vars must have room for kamak__uritemplate_var_count(t) entries. */
+KAMAK__HIDDEN bool kamak__uritemplate_match(const kamak__uritemplate *t, kamak_str uri,
+                                            kamak__uri_var *vars);
 
 /* Percent-decodes in into out (capacity >= in.len). Fails on malformed escapes. */
-MCP__HIDDEN mcp_status mcp__pct_decode(mcp_str in, char *out, size_t *out_len);
+KAMAK__HIDDEN kamak_status kamak__pct_decode(kamak_str in, char *out, size_t *out_len);
 
-#endif /* MCP_URITEMPLATE_H */
+#endif /* KAMAK_URITEMPLATE_H */

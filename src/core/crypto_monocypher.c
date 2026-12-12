@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * Crypto backend: vendored Monocypher compiled into this translation unit, with
- * every symbol renamed to mcp__crypto_* (see monocypher_prefix.h).
+ * every symbol renamed to kamak__crypto_* (see monocypher_prefix.h).
  */
 #include "crypto.h"
 
@@ -39,54 +39,55 @@
 #  pragma warning(pop)
 #endif
 
-_Static_assert(sizeof(crypto_blake2b_ctx) <= sizeof(mcp__blake2b), "mcp__blake2b too small");
-_Static_assert(_Alignof(crypto_blake2b_ctx) <= _Alignof(mcp__blake2b), "mcp__blake2b misaligned");
+_Static_assert(sizeof(crypto_blake2b_ctx) <= sizeof(kamak__blake2b), "kamak__blake2b too small");
+_Static_assert(_Alignof(crypto_blake2b_ctx) <= _Alignof(kamak__blake2b),
+               "kamak__blake2b misaligned");
 
-/* mcp__blake2b is opaque, suitably sized and aligned storage for the context. */
-static crypto_blake2b_ctx *b2(mcp__blake2b *ctx)
+/* kamak__blake2b is opaque, suitably sized and aligned storage for the context. */
+static crypto_blake2b_ctx *b2(kamak__blake2b *ctx)
 {
     return (crypto_blake2b_ctx *)(void *)ctx; // NOLINT(bugprone-casting-through-void)
 }
 
-void mcp__aead_seal(uint8_t *cipher, uint8_t tag[MCP__AEAD_TAG_BYTES],
-                    const uint8_t key[MCP__AEAD_KEY_BYTES],
-                    const uint8_t nonce[MCP__AEAD_NONCE_BYTES], const uint8_t *ad, size_t ad_len,
-                    const uint8_t *plain, size_t len)
+void kamak__aead_seal(uint8_t *cipher, uint8_t tag[KAMAK__AEAD_TAG_BYTES],
+                      const uint8_t key[KAMAK__AEAD_KEY_BYTES],
+                      const uint8_t nonce[KAMAK__AEAD_NONCE_BYTES], const uint8_t *ad,
+                      size_t ad_len, const uint8_t *plain, size_t len)
 {
     crypto_aead_lock(cipher, tag, key, nonce, ad, ad_len, plain, len);
 }
 
-bool mcp__aead_open(uint8_t *plain, const uint8_t tag[MCP__AEAD_TAG_BYTES],
-                    const uint8_t key[MCP__AEAD_KEY_BYTES],
-                    const uint8_t nonce[MCP__AEAD_NONCE_BYTES], const uint8_t *ad, size_t ad_len,
-                    const uint8_t *cipher, size_t len)
+bool kamak__aead_open(uint8_t *plain, const uint8_t tag[KAMAK__AEAD_TAG_BYTES],
+                      const uint8_t key[KAMAK__AEAD_KEY_BYTES],
+                      const uint8_t nonce[KAMAK__AEAD_NONCE_BYTES], const uint8_t *ad,
+                      size_t ad_len, const uint8_t *cipher, size_t len)
 {
     /* Monocypher verifies before decrypting and leaves plain untouched on failure. */
     return crypto_aead_unlock(plain, tag, key, nonce, ad, ad_len, cipher, len) == 0;
 }
 
-void mcp__blake2b_init(mcp__blake2b *ctx, size_t hash_size)
+void kamak__blake2b_init(kamak__blake2b *ctx, size_t hash_size)
 {
-    MCP__ASSERT(hash_size >= 1 && hash_size <= 64);
+    KAMAK__ASSERT(hash_size >= 1 && hash_size <= 64);
     crypto_blake2b_init(b2(ctx), hash_size);
 }
 
-void mcp__blake2b_update(mcp__blake2b *ctx, const void *data, size_t len)
+void kamak__blake2b_update(kamak__blake2b *ctx, const void *data, size_t len)
 {
     crypto_blake2b_update(b2(ctx), (const uint8_t *)data, len);
 }
 
-void mcp__blake2b_final(mcp__blake2b *ctx, uint8_t *hash)
+void kamak__blake2b_final(kamak__blake2b *ctx, uint8_t *hash)
 {
     crypto_blake2b_final(b2(ctx), hash);
 }
 
-void mcp__wipe(void *secret, size_t len)
+void kamak__wipe(void *secret, size_t len)
 {
     crypto_wipe(secret, len);
 }
 
-bool mcp__ct_equal(const void *a, const void *b, size_t len)
+bool kamak__ct_equal(const void *a, const void *b, size_t len)
 {
     const volatile uint8_t *x = (const volatile uint8_t *)a;
     const volatile uint8_t *y = (const volatile uint8_t *)b;
