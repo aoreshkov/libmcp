@@ -3,7 +3,7 @@
  * JSON facade backed by yyjson.
  *
  * yyjson is compiled into this translation unit with `yyjson_api` defined as
- * `static`, so none of its symbols escape libmcp. This avoids clashes when an
+ * `static`, so none of its symbols escape libkamak. This avoids clashes when an
  * application links its own copy of yyjson, in both static and shared builds.
  *
  * This file is the replaceable JSON backend and is therefore exempt from the
@@ -55,10 +55,10 @@
 #include <stdlib.h>
 
 #include "internal.h"
-#include "mcp/json.h"
+#include "kamak/json.h"
 
-_Static_assert(sizeof(yyjson_arr_iter) <= sizeof(mcp_json_iter), "mcp_json_iter too small");
-_Static_assert(sizeof(yyjson_obj_iter) <= sizeof(mcp_json_iter), "mcp_json_iter too small");
+_Static_assert(sizeof(yyjson_arr_iter) <= sizeof(kamak_json_iter), "kamak_json_iter too small");
+_Static_assert(sizeof(yyjson_obj_iter) <= sizeof(kamak_json_iter), "kamak_json_iter too small");
 
 /* ------------------------------------------------------------------------- */
 /* Allocator bridge                                                          */
@@ -66,13 +66,13 @@ _Static_assert(sizeof(yyjson_obj_iter) <= sizeof(mcp_json_iter), "mcp_json_iter 
 
 static void *bridge_malloc(void *ctx, size_t size)
 {
-    const mcp_allocator *a = ctx;
+    const kamak_allocator *a = ctx;
     return a->alloc_fn(a->ctx, size != 0 ? size : 1);
 }
 
 static void *bridge_realloc(void *ctx, void *ptr, size_t old_size, size_t size)
 {
-    const mcp_allocator *a = ctx;
+    const kamak_allocator *a = ctx;
     if (ptr == NULL) {
         return bridge_malloc(ctx, size);
     }
@@ -81,15 +81,15 @@ static void *bridge_realloc(void *ctx, void *ptr, size_t old_size, size_t size)
 
 static void bridge_free(void *ctx, void *ptr)
 {
-    const mcp_allocator *a = ctx;
+    const kamak_allocator *a = ctx;
     if (ptr != NULL) {
         a->free_fn(a->ctx, ptr);
     }
 }
 
-static yyjson_alc make_alc(const mcp_allocator *a)
+static yyjson_alc make_alc(const kamak_allocator *a)
 {
-    MCP__ASSERT(a != NULL);
+    KAMAK__ASSERT(a != NULL);
     yyjson_alc alc;
     alc.malloc = bridge_malloc;
     alc.realloc = bridge_realloc;
@@ -103,47 +103,47 @@ static yyjson_alc make_alc(const mcp_allocator *a)
 /* Handles                                                                   */
 /* ------------------------------------------------------------------------- */
 
-struct mcp_json_doc {
+struct kamak_json_doc {
     yyjson_doc *doc;
-    const mcp_allocator *alloc;
+    const kamak_allocator *alloc;
     yyjson_alc alc;
 };
 
-struct mcp_json_builder {
+struct kamak_json_builder {
     yyjson_mut_doc *doc;
-    const mcp_allocator *alloc;
+    const kamak_allocator *alloc;
     yyjson_alc alc;
-    mcp_status status;
+    kamak_status status;
 };
 
 /* Opaque public value types are yyjson values in disguise. */
-static inline yyjson_val *V(const mcp_json *v)
+static inline yyjson_val *V(const kamak_json *v)
 {
     /* Const-dropping cast; uintptr_t avoids -Wcast-qual. */
     return (yyjson_val *)(uintptr_t)v; // NOLINT(performance-no-int-to-ptr)
 }
 
-static inline const mcp_json *PV(yyjson_val *v)
+static inline const kamak_json *PV(yyjson_val *v)
 {
-    return (const mcp_json *)v;
+    return (const kamak_json *)v;
 }
 
-static inline yyjson_mut_val *MV(const mcp_json_mut *v)
+static inline yyjson_mut_val *MV(const kamak_json_mut *v)
 {
     /* Const-dropping cast; uintptr_t avoids -Wcast-qual. */
     return (yyjson_mut_val *)(uintptr_t)v; // NOLINT(performance-no-int-to-ptr)
 }
 
-static inline mcp_json_mut *PMV(yyjson_mut_val *v)
+static inline kamak_json_mut *PMV(yyjson_mut_val *v)
 {
-    return (mcp_json_mut *)v;
+    return (kamak_json_mut *)v;
 }
 
 /* ------------------------------------------------------------------------- */
 /* Parsing                                                                   */
 /* ------------------------------------------------------------------------- */
 
-static void set_error(mcp_json_error *err, mcp_status status, size_t offset, const char *msg)
+static void set_error(kamak_json_error *err, kamak_status status, size_t offset, const char *msg)
 {
     if (err == NULL) {
         return;
@@ -153,22 +153,22 @@ static void set_error(mcp_json_error *err, mcp_status status, size_t offset, con
     (void)snprintf(err->message, sizeof err->message, "%s", msg != NULL ? msg : "");
 }
 
-mcp_status mcp__json_limits_resolve(const mcp_json_limits *in, mcp_json_limits *out)
+kamak_status kamak__json_limits_resolve(const kamak_json_limits *in, kamak_json_limits *out)
 {
-    const mcp_json_limits def = MCP_JSON_LIMITS_INIT;
+    const kamak_json_limits def = KAMAK_JSON_LIMITS_INIT;
     *out = def;
     if (in == NULL) {
-        return MCP_OK;
+        return KAMAK_OK;
     }
     if (in->struct_size < sizeof(uint32_t)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     if (in->struct_size > sizeof *out) {
-        return MCP_ERR_UNSUPPORTED; /* caller compiled against a newer libmcp */
+        return KAMAK_ERR_UNSUPPORTED; /* caller compiled against a newer libkamak */
     }
     memcpy(out, in, in->struct_size);
     out->struct_size = (uint32_t)sizeof *out;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 /*
@@ -176,8 +176,8 @@ mcp_status mcp__json_limits_resolve(const mcp_json_limits *in, mcp_json_limits *
  * anything, so "[[[[..." cannot be used to amplify memory use. String contents
  * are skipped; malformed input is left for the parser to diagnose.
  */
-static mcp_status prescan_depth(const char *s, size_t n, uint32_t max_depth, uint32_t *depth_out,
-                                size_t *bad_offset)
+static kamak_status prescan_depth(const char *s, size_t n, uint32_t max_depth, uint32_t *depth_out,
+                                  size_t *bad_offset)
 {
     uint32_t depth = 0;
     uint32_t max_seen = 0;
@@ -200,7 +200,7 @@ static mcp_status prescan_depth(const char *s, size_t n, uint32_t max_depth, uin
         case '{':
             if (depth == max_depth) {
                 *bad_offset = i;
-                return MCP_ERR_LIMIT_EXCEEDED;
+                return KAMAK_ERR_LIMIT_EXCEEDED;
             }
             depth++;
             if (depth > max_seen) {
@@ -218,7 +218,7 @@ static mcp_status prescan_depth(const char *s, size_t n, uint32_t max_depth, uin
         }
     }
     *depth_out = max_seen;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 static int key_cmp(const void *pa, const void *pb)
@@ -234,16 +234,16 @@ static int key_cmp(const void *pa, const void *pb)
 }
 
 typedef struct walk_scratch {
-    const mcp_allocator *alloc;
+    const kamak_allocator *alloc;
     yyjson_val **keys;
     size_t keys_cap;
 } walk_scratch;
 
-static mcp_status check_object_keys(yyjson_val *obj, walk_scratch *ws)
+static kamak_status check_object_keys(yyjson_val *obj, walk_scratch *ws)
 {
     size_t n = yyjson_obj_size(obj);
     if (n < 2) {
-        return MCP_OK;
+        return KAMAK_OK;
     }
     if (n <= 8) {
         yyjson_val *keys[8];
@@ -254,23 +254,23 @@ static mcp_status check_object_keys(yyjson_val *obj, walk_scratch *ws)
         while ((key = yyjson_obj_iter_next(&it)) != NULL) {
             for (size_t j = 0; j < k; j++) {
                 if (key_cmp((const void *)&keys[j], (const void *)&key) == 0) {
-                    return MCP_ERR_DUPLICATE_KEY;
+                    return KAMAK_ERR_DUPLICATE_KEY;
                 }
             }
             keys[k++] = key;
         }
-        return MCP_OK;
+        return KAMAK_OK;
     }
     if (n > ws->keys_cap) {
         size_t bytes;
-        if (mcp__mul_overflow(n, sizeof(yyjson_val *), &bytes)) {
-            return MCP_ERR_LIMIT_EXCEEDED;
+        if (kamak__mul_overflow(n, sizeof(yyjson_val *), &bytes)) {
+            return KAMAK_ERR_LIMIT_EXCEEDED;
         }
         /* keys_cap passed the same check when it was set, so its size cannot overflow. */
-        yyjson_val **p = (yyjson_val **)mcp__realloc(ws->alloc, (void *)ws->keys,
-                                                     ws->keys_cap * sizeof(yyjson_val *), bytes);
+        yyjson_val **p = (yyjson_val **)kamak__realloc(ws->alloc, (void *)ws->keys,
+                                                       ws->keys_cap * sizeof(yyjson_val *), bytes);
         if (p == NULL) {
-            return MCP_ERR_NO_MEMORY;
+            return KAMAK_ERR_NO_MEMORY;
         }
         ws->keys = p;
         ws->keys_cap = n;
@@ -285,10 +285,10 @@ static mcp_status check_object_keys(yyjson_val *obj, walk_scratch *ws)
     qsort((void *)ws->keys, k, sizeof(yyjson_val *), key_cmp);
     for (size_t j = 1; j < k; j++) {
         if (key_cmp((const void *)&ws->keys[j - 1], (const void *)&ws->keys[j]) == 0) {
-            return MCP_ERR_DUPLICATE_KEY;
+            return KAMAK_ERR_DUPLICATE_KEY;
         }
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 typedef struct walk_frame {
@@ -299,52 +299,52 @@ typedef struct walk_frame {
     } it;
 } walk_frame;
 
-static mcp_status check_value(yyjson_val *v, const mcp_json_limits *lim, walk_scratch *ws,
-                              const char **why)
+static kamak_status check_value(yyjson_val *v, const kamak_json_limits *lim, walk_scratch *ws,
+                                const char **why)
 {
     if (yyjson_is_str(v)) {
         if (yyjson_get_len(v) > lim->max_string_bytes) {
             *why = "string exceeds max_string_bytes";
-            return MCP_ERR_LIMIT_EXCEEDED;
+            return KAMAK_ERR_LIMIT_EXCEEDED;
         }
     } else if (yyjson_is_arr(v)) {
         if (yyjson_arr_size(v) > lim->max_container_items) {
             *why = "array exceeds max_container_items";
-            return MCP_ERR_LIMIT_EXCEEDED;
+            return KAMAK_ERR_LIMIT_EXCEEDED;
         }
     } else if (yyjson_is_obj(v)) {
         if (yyjson_obj_size(v) > lim->max_container_items) {
             *why = "object exceeds max_container_items";
-            return MCP_ERR_LIMIT_EXCEEDED;
+            return KAMAK_ERR_LIMIT_EXCEEDED;
         }
         if (!lim->allow_duplicate_keys) {
-            mcp_status st = check_object_keys(v, ws);
-            if (st != MCP_OK) {
-                *why = st == MCP_ERR_DUPLICATE_KEY ? "duplicate object member name"
-                                                   : "out of memory checking member names";
+            kamak_status st = check_object_keys(v, ws);
+            if (st != KAMAK_OK) {
+                *why = st == KAMAK_ERR_DUPLICATE_KEY ? "duplicate object member name"
+                                                     : "out of memory checking member names";
                 return st;
             }
         }
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 /* Iterative post-parse walk enforcing string, container and key limits. */
-static mcp_status walk_limits(yyjson_val *root, uint32_t depth, const mcp_json_limits *lim,
-                              const mcp_allocator *alloc, const char **why)
+static kamak_status walk_limits(yyjson_val *root, uint32_t depth, const kamak_json_limits *lim,
+                                const kamak_allocator *alloc, const char **why)
 {
     walk_scratch ws = {alloc, NULL, 0};
-    mcp_status st = check_value(root, lim, &ws, why);
-    if (st != MCP_OK || depth == 0) {
-        mcp__free(alloc, (void *)ws.keys);
+    kamak_status st = check_value(root, lim, &ws, why);
+    if (st != KAMAK_OK || depth == 0) {
+        kamak__free(alloc, (void *)ws.keys);
         return st;
     }
 
-    walk_frame *stack = mcp__calloc(alloc, depth, sizeof *stack);
+    walk_frame *stack = kamak__calloc(alloc, depth, sizeof *stack);
     if (stack == NULL) {
-        mcp__free(alloc, (void *)ws.keys);
+        kamak__free(alloc, (void *)ws.keys);
         *why = "out of memory";
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     size_t top = 0;
     stack[0].is_obj = yyjson_is_obj(root);
@@ -355,7 +355,7 @@ static mcp_status walk_limits(yyjson_val *root, uint32_t depth, const mcp_json_l
     }
     top = 1;
 
-    while (top > 0 && st == MCP_OK) {
+    while (top > 0 && st == KAMAK_OK) {
         walk_frame *f = &stack[top - 1];
         yyjson_val *child;
         if (f->is_obj) {
@@ -365,7 +365,7 @@ static mcp_status walk_limits(yyjson_val *root, uint32_t depth, const mcp_json_l
                 continue;
             }
             st = check_value(key, lim, &ws, why);
-            if (st != MCP_OK) {
+            if (st != KAMAK_OK) {
                 break;
             }
             child = yyjson_obj_iter_get_val(key);
@@ -377,13 +377,13 @@ static mcp_status walk_limits(yyjson_val *root, uint32_t depth, const mcp_json_l
             }
         }
         st = check_value(child, lim, &ws, why);
-        if (st != MCP_OK) {
+        if (st != KAMAK_OK) {
             break;
         }
         if (yyjson_is_ctn(child)) {
             if (top >= depth) { /* cannot happen: prescan bounded the depth */
                 *why = "nesting deeper than pre-scan";
-                st = MCP_ERR_INTERNAL;
+                st = KAMAK_ERR_INTERNAL;
                 break;
             }
             walk_frame *nf = &stack[top++];
@@ -395,66 +395,67 @@ static mcp_status walk_limits(yyjson_val *root, uint32_t depth, const mcp_json_l
             }
         }
     }
-    mcp__free(alloc, stack);
-    mcp__free(alloc, (void *)ws.keys);
+    kamak__free(alloc, stack);
+    kamak__free(alloc, (void *)ws.keys);
     return st;
 }
 
 /* yyjson error codes are `static const` objects, not enumerators: no switch. */
-static mcp_status map_read_error(yyjson_read_code code)
+static kamak_status map_read_error(yyjson_read_code code)
 {
     if (code == YYJSON_READ_ERROR_MEMORY_ALLOCATION) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     if (code == YYJSON_READ_ERROR_INVALID_PARAMETER) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
-    return MCP_ERR_PARSE;
+    return KAMAK_ERR_PARSE;
 }
 
-mcp_status mcp_json_parse(const char *data, size_t len, const mcp_json_limits *limits,
-                          const mcp_allocator *alloc, mcp_json_doc **out, mcp_json_error *err)
+kamak_status kamak_json_parse(const char *data, size_t len, const kamak_json_limits *limits,
+                              const kamak_allocator *alloc, kamak_json_doc **out,
+                              kamak_json_error *err)
 {
     if (out != NULL) {
         *out = NULL;
     }
     if (out == NULL || (data == NULL && len != 0)) {
-        set_error(err, MCP_ERR_INVALID_ARGUMENT, 0, "invalid argument");
-        return MCP_ERR_INVALID_ARGUMENT;
+        set_error(err, KAMAK_ERR_INVALID_ARGUMENT, 0, "invalid argument");
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
-    mcp_json_limits lim;
-    mcp_status st = mcp__json_limits_resolve(limits, &lim);
-    if (st != MCP_OK) {
-        set_error(err, st, 0, "invalid mcp_json_limits.struct_size");
+    kamak_json_limits lim;
+    kamak_status st = kamak__json_limits_resolve(limits, &lim);
+    if (st != KAMAK_OK) {
+        set_error(err, st, 0, "invalid kamak_json_limits.struct_size");
         return st;
     }
     if (len > lim.max_input_bytes) {
-        set_error(err, MCP_ERR_LIMIT_EXCEEDED, lim.max_input_bytes,
+        set_error(err, KAMAK_ERR_LIMIT_EXCEEDED, lim.max_input_bytes,
                   "input exceeds max_input_bytes");
-        return MCP_ERR_LIMIT_EXCEEDED;
+        return KAMAK_ERR_LIMIT_EXCEEDED;
     }
     if (len == 0) {
-        set_error(err, MCP_ERR_PARSE, 0, "empty input");
-        return MCP_ERR_PARSE;
+        set_error(err, KAMAK_ERR_PARSE, 0, "empty input");
+        return KAMAK_ERR_PARSE;
     }
-    mcp_str text = {data, len};
-    if (!mcp_utf8_valid(text)) {
-        set_error(err, MCP_ERR_INVALID_UTF8, 0, "input is not valid UTF-8");
-        return MCP_ERR_INVALID_UTF8;
+    kamak_str text = {data, len};
+    if (!kamak_utf8_valid(text)) {
+        set_error(err, KAMAK_ERR_INVALID_UTF8, 0, "input is not valid UTF-8");
+        return KAMAK_ERR_INVALID_UTF8;
     }
     uint32_t depth = 0;
     size_t bad = 0;
     st = prescan_depth(data, len, lim.max_depth, &depth, &bad);
-    if (st != MCP_OK) {
+    if (st != KAMAK_OK) {
         set_error(err, st, bad, "nesting exceeds max_depth");
         return st;
     }
 
-    alloc = mcp__alloc_or_default(alloc);
-    mcp_json_doc *d = mcp__malloc(alloc, sizeof *d);
+    alloc = kamak__alloc_or_default(alloc);
+    kamak_json_doc *d = kamak__malloc(alloc, sizeof *d);
     if (d == NULL) {
-        set_error(err, MCP_ERR_NO_MEMORY, 0, "out of memory");
-        return MCP_ERR_NO_MEMORY;
+        set_error(err, KAMAK_ERR_NO_MEMORY, 0, "out of memory");
+        return KAMAK_ERR_NO_MEMORY;
     }
     d->alloc = alloc;
     d->alc = make_alc(alloc);
@@ -467,32 +468,32 @@ mcp_status mcp_json_parse(const char *data, size_t len, const mcp_json_limits *l
     if (d->doc == NULL) {
         st = map_read_error(rerr.code);
         set_error(err, st, rerr.pos, rerr.msg);
-        mcp__free(alloc, d);
+        kamak__free(alloc, d);
         return st;
     }
 
     const char *why = NULL;
     st = walk_limits(yyjson_doc_get_root(d->doc), depth, &lim, alloc, &why);
-    if (st != MCP_OK) {
+    if (st != KAMAK_OK) {
         set_error(err, st, 0, why);
         yyjson_doc_free(d->doc);
-        mcp__free(alloc, d);
+        kamak__free(alloc, d);
         return st;
     }
     *out = d;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-void mcp_json_doc_free(mcp_json_doc *doc)
+void kamak_json_doc_free(kamak_json_doc *doc)
 {
     if (doc == NULL) {
         return;
     }
     yyjson_doc_free(doc->doc);
-    mcp__free(doc->alloc, doc);
+    kamak__free(doc->alloc, doc);
 }
 
-const mcp_json *mcp_json_doc_root(const mcp_json_doc *doc)
+const kamak_json *kamak_json_doc_root(const kamak_json_doc *doc)
 {
     return doc != NULL ? PV(yyjson_doc_get_root(doc->doc)) : NULL;
 }
@@ -501,89 +502,89 @@ const mcp_json *mcp_json_doc_root(const mcp_json_doc *doc)
 /* Accessors                                                                 */
 /* ------------------------------------------------------------------------- */
 
-mcp_json_type mcp_json_type_of(const mcp_json *v)
+kamak_json_type kamak_json_type_of(const kamak_json *v)
 {
     switch (yyjson_get_type(V(v))) {
     case YYJSON_TYPE_NULL:
-        return MCP_JSON_NULL;
+        return KAMAK_JSON_NULL;
     case YYJSON_TYPE_BOOL:
-        return MCP_JSON_BOOL;
+        return KAMAK_JSON_BOOL;
     case YYJSON_TYPE_NUM:
-        return MCP_JSON_NUMBER;
+        return KAMAK_JSON_NUMBER;
     case YYJSON_TYPE_STR:
-        return MCP_JSON_STRING;
+        return KAMAK_JSON_STRING;
     case YYJSON_TYPE_ARR:
-        return MCP_JSON_ARRAY;
+        return KAMAK_JSON_ARRAY;
     case YYJSON_TYPE_OBJ:
-        return MCP_JSON_OBJECT;
+        return KAMAK_JSON_OBJECT;
     default:
-        return MCP_JSON_INVALID;
+        return KAMAK_JSON_INVALID;
     }
 }
 
-bool mcp_json_is_integer(const mcp_json *v)
+bool kamak_json_is_integer(const kamak_json *v)
 {
     return yyjson_is_int(V(v));
 }
 
-mcp_status mcp_json_get_bool(const mcp_json *v, bool *out)
+kamak_status kamak_json_get_bool(const kamak_json *v, bool *out)
 {
     if (out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     if (!yyjson_is_bool(V(v))) {
-        return MCP_ERR_TYPE_MISMATCH;
+        return KAMAK_ERR_TYPE_MISMATCH;
     }
     *out = yyjson_get_bool(V(v));
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-mcp_status mcp_json_get_int64(const mcp_json *v, int64_t *out)
+kamak_status kamak_json_get_int64(const kamak_json *v, int64_t *out)
 {
     if (out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     if (yyjson_is_sint(V(v))) {
         *out = yyjson_get_sint(V(v));
-        return MCP_OK;
+        return KAMAK_OK;
     }
     if (yyjson_is_uint(V(v))) {
         uint64_t u = yyjson_get_uint(V(v));
         if (u > (uint64_t)INT64_MAX) {
-            return MCP_ERR_OUT_OF_RANGE;
+            return KAMAK_ERR_OUT_OF_RANGE;
         }
         *out = (int64_t)u;
-        return MCP_OK;
+        return KAMAK_OK;
     }
-    return MCP_ERR_TYPE_MISMATCH;
+    return KAMAK_ERR_TYPE_MISMATCH;
 }
 
-mcp_status mcp_json_get_double(const mcp_json *v, double *out)
+kamak_status kamak_json_get_double(const kamak_json *v, double *out)
 {
     if (out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     if (!yyjson_is_num(V(v))) {
-        return MCP_ERR_TYPE_MISMATCH;
+        return KAMAK_ERR_TYPE_MISMATCH;
     }
     *out = yyjson_get_num(V(v));
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-mcp_status mcp_json_get_string(const mcp_json *v, mcp_str *out)
+kamak_status kamak_json_get_string(const kamak_json *v, kamak_str *out)
 {
     if (out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     if (!yyjson_is_str(V(v))) {
-        return MCP_ERR_TYPE_MISMATCH;
+        return KAMAK_ERR_TYPE_MISMATCH;
     }
     out->ptr = yyjson_get_str(V(v));
     out->len = yyjson_get_len(V(v));
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-size_t mcp_json_size(const mcp_json *v)
+size_t kamak_json_size(const kamak_json *v)
 {
     if (yyjson_is_arr(V(v))) {
         return yyjson_arr_size(V(v));
@@ -594,7 +595,7 @@ size_t mcp_json_size(const mcp_json *v)
     return 0;
 }
 
-const mcp_json *mcp_json_obj_get(const mcp_json *obj, mcp_str key)
+const kamak_json *kamak_json_obj_get(const kamak_json *obj, kamak_str key)
 {
     if (!yyjson_is_obj(V(obj)) || (key.ptr == NULL && key.len != 0)) {
         return NULL;
@@ -602,12 +603,12 @@ const mcp_json *mcp_json_obj_get(const mcp_json *obj, mcp_str key)
     return PV(yyjson_obj_getn(V(obj), key.ptr != NULL ? key.ptr : "", key.len));
 }
 
-const mcp_json *mcp_json_arr_get(const mcp_json *arr, size_t index)
+const kamak_json *kamak_json_arr_get(const kamak_json *arr, size_t index)
 {
     return PV(yyjson_arr_get(V(arr), index));
 }
 
-bool mcp_json_arr_iter_init(const mcp_json *arr, mcp_json_iter *it)
+bool kamak_json_arr_iter_init(const kamak_json *arr, kamak_json_iter *it)
 {
     if (it == NULL) {
         return false;
@@ -621,7 +622,7 @@ bool mcp_json_arr_iter_init(const mcp_json *arr, mcp_json_iter *it)
     return true;
 }
 
-const mcp_json *mcp_json_arr_iter_next(mcp_json_iter *it)
+const kamak_json *kamak_json_arr_iter_next(kamak_json_iter *it)
 {
     if (it == NULL) {
         return NULL;
@@ -636,7 +637,7 @@ const mcp_json *mcp_json_arr_iter_next(mcp_json_iter *it)
     return PV(v);
 }
 
-bool mcp_json_obj_iter_init(const mcp_json *obj, mcp_json_iter *it)
+bool kamak_json_obj_iter_init(const kamak_json *obj, kamak_json_iter *it)
 {
     if (it == NULL) {
         return false;
@@ -650,7 +651,7 @@ bool mcp_json_obj_iter_init(const mcp_json *obj, mcp_json_iter *it)
     return true;
 }
 
-const mcp_json *mcp_json_obj_iter_next(mcp_json_iter *it, mcp_str *key)
+const kamak_json *kamak_json_obj_iter_next(kamak_json_iter *it, kamak_str *key)
 {
     if (it == NULL) {
         return NULL;
@@ -672,7 +673,7 @@ const mcp_json *mcp_json_obj_iter_next(mcp_json_iter *it, mcp_str *key)
     return PV(yyjson_obj_iter_get_val(k));
 }
 
-bool mcp_json_equal(const mcp_json *a, const mcp_json *b)
+bool kamak_json_equal(const kamak_json *a, const kamak_json *b)
 {
     if (a == NULL || b == NULL) {
         return a == b;
@@ -680,25 +681,25 @@ bool mcp_json_equal(const mcp_json *a, const mcp_json *b)
     return yyjson_equals(V(a), V(b));
 }
 
-static mcp_status map_write_error(yyjson_write_code code)
+static kamak_status map_write_error(yyjson_write_code code)
 {
     if (code == YYJSON_WRITE_ERROR_MEMORY_ALLOCATION) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     if (code == YYJSON_WRITE_ERROR_INVALID_STRING) {
-        return MCP_ERR_INVALID_UTF8;
+        return KAMAK_ERR_INVALID_UTF8;
     }
-    return MCP_ERR_INVALID_ARGUMENT;
+    return KAMAK_ERR_INVALID_ARGUMENT;
 }
 
-mcp_status mcp_json_write(const mcp_json *v, const mcp_allocator *alloc, char **out,
-                          size_t *out_len)
+kamak_status kamak_json_write(const kamak_json *v, const kamak_allocator *alloc, char **out,
+                              size_t *out_len)
 {
     if (out == NULL || v == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     *out = NULL;
-    alloc = mcp__alloc_or_default(alloc);
+    alloc = kamak__alloc_or_default(alloc);
     yyjson_alc alc = make_alc(alloc);
     yyjson_write_err werr;
     size_t len = 0;
@@ -710,162 +711,162 @@ mcp_status mcp_json_write(const mcp_json *v, const mcp_allocator *alloc, char **
     if (out_len != NULL) {
         *out_len = len;
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 /* ------------------------------------------------------------------------- */
 /* Builder                                                                   */
 /* ------------------------------------------------------------------------- */
 
-mcp_status mcp_json_builder_create(const mcp_allocator *alloc, mcp_json_builder **out)
+kamak_status kamak_json_builder_create(const kamak_allocator *alloc, kamak_json_builder **out)
 {
     if (out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     *out = NULL;
-    alloc = mcp__alloc_or_default(alloc);
-    mcp_json_builder *b = mcp__malloc(alloc, sizeof *b);
+    alloc = kamak__alloc_or_default(alloc);
+    kamak_json_builder *b = kamak__malloc(alloc, sizeof *b);
     if (b == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     b->alloc = alloc;
     b->alc = make_alc(alloc);
-    b->status = MCP_OK;
+    b->status = KAMAK_OK;
     b->doc = yyjson_mut_doc_new(&b->alc);
     if (b->doc == NULL) {
-        mcp__free(alloc, b);
-        return MCP_ERR_NO_MEMORY;
+        kamak__free(alloc, b);
+        return KAMAK_ERR_NO_MEMORY;
     }
     *out = b;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-void mcp_json_builder_free(mcp_json_builder *b)
+void kamak_json_builder_free(kamak_json_builder *b)
 {
     if (b == NULL) {
         return;
     }
     yyjson_mut_doc_free(b->doc);
-    mcp__free(b->alloc, b);
+    kamak__free(b->alloc, b);
 }
 
-mcp_status mcp_json_builder_status(const mcp_json_builder *b)
+kamak_status kamak_json_builder_status(const kamak_json_builder *b)
 {
-    return b != NULL ? b->status : MCP_ERR_INVALID_ARGUMENT;
+    return b != NULL ? b->status : KAMAK_ERR_INVALID_ARGUMENT;
 }
 
 /* Records the first error and returns NULL, for use in constructors. */
-static mcp_json_mut *builder_fail(mcp_json_builder *b, mcp_status st)
+static kamak_json_mut *builder_fail(kamak_json_builder *b, kamak_status st)
 {
-    if (b->status == MCP_OK) {
+    if (b->status == KAMAK_OK) {
         b->status = st;
     }
     return NULL;
 }
 
-static mcp_json_mut *builder_result(mcp_json_builder *b, yyjson_mut_val *v)
+static kamak_json_mut *builder_result(kamak_json_builder *b, yyjson_mut_val *v)
 {
-    return v != NULL ? PMV(v) : builder_fail(b, MCP_ERR_NO_MEMORY);
+    return v != NULL ? PMV(v) : builder_fail(b, KAMAK_ERR_NO_MEMORY);
 }
 
-mcp_json_mut *mcp_json_mut_null(mcp_json_builder *b)
+kamak_json_mut *kamak_json_mut_null(kamak_json_builder *b)
 {
-    if (b == NULL || b->status != MCP_OK) {
+    if (b == NULL || b->status != KAMAK_OK) {
         return NULL;
     }
     return builder_result(b, yyjson_mut_null(b->doc));
 }
 
-mcp_json_mut *mcp_json_mut_bool(mcp_json_builder *b, bool value)
+kamak_json_mut *kamak_json_mut_bool(kamak_json_builder *b, bool value)
 {
-    if (b == NULL || b->status != MCP_OK) {
+    if (b == NULL || b->status != KAMAK_OK) {
         return NULL;
     }
     return builder_result(b, yyjson_mut_bool(b->doc, value));
 }
 
-mcp_json_mut *mcp_json_mut_int64(mcp_json_builder *b, int64_t value)
+kamak_json_mut *kamak_json_mut_int64(kamak_json_builder *b, int64_t value)
 {
-    if (b == NULL || b->status != MCP_OK) {
+    if (b == NULL || b->status != KAMAK_OK) {
         return NULL;
     }
     return builder_result(b, yyjson_mut_sint(b->doc, value));
 }
 
-mcp_json_mut *mcp_json_mut_double(mcp_json_builder *b, double value)
+kamak_json_mut *kamak_json_mut_double(kamak_json_builder *b, double value)
 {
-    if (b == NULL || b->status != MCP_OK) {
+    if (b == NULL || b->status != KAMAK_OK) {
         return NULL;
     }
     if (!isfinite(value)) {
-        return builder_fail(b, MCP_ERR_INVALID_ARGUMENT);
+        return builder_fail(b, KAMAK_ERR_INVALID_ARGUMENT);
     }
     return builder_result(b, yyjson_mut_real(b->doc, value));
 }
 
-mcp_json_mut *mcp_json_mut_string(mcp_json_builder *b, mcp_str value)
+kamak_json_mut *kamak_json_mut_string(kamak_json_builder *b, kamak_str value)
 {
-    if (b == NULL || b->status != MCP_OK) {
+    if (b == NULL || b->status != KAMAK_OK) {
         return NULL;
     }
     if (value.ptr == NULL && value.len != 0) {
-        return builder_fail(b, MCP_ERR_INVALID_ARGUMENT);
+        return builder_fail(b, KAMAK_ERR_INVALID_ARGUMENT);
     }
-    if (!mcp_utf8_valid(value)) {
-        return builder_fail(b, MCP_ERR_INVALID_UTF8);
+    if (!kamak_utf8_valid(value)) {
+        return builder_fail(b, KAMAK_ERR_INVALID_UTF8);
     }
     return builder_result(
         b, yyjson_mut_strncpy(b->doc, value.ptr != NULL ? value.ptr : "", value.len));
 }
 
-mcp_json_mut *mcp_json_mut_array(mcp_json_builder *b)
+kamak_json_mut *kamak_json_mut_array(kamak_json_builder *b)
 {
-    if (b == NULL || b->status != MCP_OK) {
+    if (b == NULL || b->status != KAMAK_OK) {
         return NULL;
     }
     return builder_result(b, yyjson_mut_arr(b->doc));
 }
 
-mcp_json_mut *mcp_json_mut_object(mcp_json_builder *b)
+kamak_json_mut *kamak_json_mut_object(kamak_json_builder *b)
 {
-    if (b == NULL || b->status != MCP_OK) {
+    if (b == NULL || b->status != KAMAK_OK) {
         return NULL;
     }
     return builder_result(b, yyjson_mut_obj(b->doc));
 }
 
-mcp_json_mut *mcp_json_mut_copy(mcp_json_builder *b, const mcp_json *v)
+kamak_json_mut *kamak_json_mut_copy(kamak_json_builder *b, const kamak_json *v)
 {
-    if (b == NULL || b->status != MCP_OK) {
+    if (b == NULL || b->status != KAMAK_OK) {
         return NULL;
     }
     if (v == NULL) {
-        return builder_fail(b, MCP_ERR_INVALID_ARGUMENT);
+        return builder_fail(b, KAMAK_ERR_INVALID_ARGUMENT);
     }
     return builder_result(b, yyjson_val_mut_copy(b->doc, V(v)));
 }
 
-mcp_json_type mcp_json_mut_type_of(const mcp_json_mut *v)
+kamak_json_type kamak_json_mut_type_of(const kamak_json_mut *v)
 {
     switch (yyjson_mut_get_type(MV(v))) {
     case YYJSON_TYPE_NULL:
-        return MCP_JSON_NULL;
+        return KAMAK_JSON_NULL;
     case YYJSON_TYPE_BOOL:
-        return MCP_JSON_BOOL;
+        return KAMAK_JSON_BOOL;
     case YYJSON_TYPE_NUM:
-        return MCP_JSON_NUMBER;
+        return KAMAK_JSON_NUMBER;
     case YYJSON_TYPE_STR:
-        return MCP_JSON_STRING;
+        return KAMAK_JSON_STRING;
     case YYJSON_TYPE_ARR:
-        return MCP_JSON_ARRAY;
+        return KAMAK_JSON_ARRAY;
     case YYJSON_TYPE_OBJ:
-        return MCP_JSON_OBJECT;
+        return KAMAK_JSON_OBJECT;
     default:
-        return MCP_JSON_INVALID;
+        return KAMAK_JSON_INVALID;
     }
 }
 
-mcp_json_mut *mcp_json_mut_obj_get(mcp_json_mut *obj, mcp_str key)
+kamak_json_mut *kamak_json_mut_obj_get(kamak_json_mut *obj, kamak_str key)
 {
     if (!yyjson_mut_is_obj(MV(obj)) || (key.ptr == NULL && key.len != 0)) {
         return NULL;
@@ -874,103 +875,104 @@ mcp_json_mut *mcp_json_mut_obj_get(mcp_json_mut *obj, mcp_str key)
     return v != NULL ? PMV(v) : NULL;
 }
 
-mcp_status mcp_json_mut_get_string(const mcp_json_mut *v, mcp_str *out)
+kamak_status kamak_json_mut_get_string(const kamak_json_mut *v, kamak_str *out)
 {
     if (v == NULL || out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     if (!yyjson_mut_is_str(MV(v))) {
-        return MCP_ERR_TYPE_MISMATCH;
+        return KAMAK_ERR_TYPE_MISMATCH;
     }
     out->ptr = yyjson_mut_get_str(MV(v));
     out->len = yyjson_mut_get_len(MV(v));
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-mcp_json_mut *mcp_json_mut_parse(mcp_json_builder *b, mcp_str text)
+kamak_json_mut *kamak_json_mut_parse(kamak_json_builder *b, kamak_str text)
 {
-    if (b == NULL || b->status != MCP_OK) {
+    if (b == NULL || b->status != KAMAK_OK) {
         return NULL;
     }
-    mcp_json_doc *doc = NULL;
-    mcp_status st = mcp_json_parse(text.ptr, text.len, NULL, b->alloc, &doc, NULL);
-    if (st != MCP_OK) {
+    kamak_json_doc *doc = NULL;
+    kamak_status st = kamak_json_parse(text.ptr, text.len, NULL, b->alloc, &doc, NULL);
+    if (st != KAMAK_OK) {
         return builder_fail(b, st);
     }
-    mcp_json_mut *copy = mcp_json_mut_copy(b, mcp_json_doc_root(doc));
-    mcp_json_doc_free(doc);
+    kamak_json_mut *copy = kamak_json_mut_copy(b, kamak_json_doc_root(doc));
+    kamak_json_doc_free(doc);
     return copy;
 }
 
 /* Common prologue for container mutators: validates and propagates errors. */
-static mcp_status builder_check(mcp_json_builder *b, const mcp_json_mut *container,
-                                const mcp_json_mut *value)
+static kamak_status builder_check(kamak_json_builder *b, const kamak_json_mut *container,
+                                  const kamak_json_mut *value)
 {
     if (b == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
-    if (b->status != MCP_OK) {
+    if (b->status != KAMAK_OK) {
         return b->status;
     }
     if (container == NULL || value == NULL) {
-        b->status = MCP_ERR_INVALID_ARGUMENT;
+        b->status = KAMAK_ERR_INVALID_ARGUMENT;
         return b->status;
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-mcp_status mcp_json_mut_obj_put(mcp_json_builder *b, mcp_json_mut *obj, mcp_str key,
-                                mcp_json_mut *value)
+kamak_status kamak_json_mut_obj_put(kamak_json_builder *b, kamak_json_mut *obj, kamak_str key,
+                                    kamak_json_mut *value)
 {
-    MCP__TRY(builder_check(b, obj, value));
+    KAMAK__TRY(builder_check(b, obj, value));
     if (!yyjson_mut_is_obj(MV(obj)) || (key.ptr == NULL && key.len != 0)) {
-        b->status = MCP_ERR_INVALID_ARGUMENT;
+        b->status = KAMAK_ERR_INVALID_ARGUMENT;
         return b->status;
     }
-    if (!mcp_utf8_valid(key)) {
-        b->status = MCP_ERR_INVALID_UTF8;
+    if (!kamak_utf8_valid(key)) {
+        b->status = KAMAK_ERR_INVALID_UTF8;
         return b->status;
     }
     yyjson_mut_val *k = yyjson_mut_strncpy(b->doc, key.ptr != NULL ? key.ptr : "", key.len);
     if (k == NULL) {
-        b->status = MCP_ERR_NO_MEMORY;
+        b->status = KAMAK_ERR_NO_MEMORY;
         return b->status;
     }
     if (!yyjson_mut_obj_put(MV(obj), k, MV(value))) {
-        b->status = MCP_ERR_INTERNAL;
+        b->status = KAMAK_ERR_INTERNAL;
         return b->status;
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-mcp_status mcp_json_mut_arr_push(mcp_json_builder *b, mcp_json_mut *arr, mcp_json_mut *value)
+kamak_status kamak_json_mut_arr_push(kamak_json_builder *b, kamak_json_mut *arr,
+                                     kamak_json_mut *value)
 {
-    MCP__TRY(builder_check(b, arr, value));
+    KAMAK__TRY(builder_check(b, arr, value));
     if (!yyjson_mut_is_arr(MV(arr))) {
-        b->status = MCP_ERR_INVALID_ARGUMENT;
+        b->status = KAMAK_ERR_INVALID_ARGUMENT;
         return b->status;
     }
     if (!yyjson_mut_arr_append(MV(arr), MV(value))) {
-        b->status = MCP_ERR_INTERNAL;
+        b->status = KAMAK_ERR_INTERNAL;
         return b->status;
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-mcp_status mcp_json_mut_write(const mcp_json_builder *b, const mcp_json_mut *v,
-                              const mcp_allocator *alloc, char **out, size_t *out_len)
+kamak_status kamak_json_mut_write(const kamak_json_builder *b, const kamak_json_mut *v,
+                                  const kamak_allocator *alloc, char **out, size_t *out_len)
 {
     if (b == NULL || out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     *out = NULL;
-    if (b->status != MCP_OK) {
+    if (b->status != KAMAK_OK) {
         return b->status; /* report the root cause, e.g. a constructor that ran out of memory */
     }
     if (v == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
-    alloc = mcp__alloc_or_default(alloc);
+    alloc = kamak__alloc_or_default(alloc);
     yyjson_alc alc = make_alc(alloc);
     yyjson_write_err werr;
     size_t len = 0;
@@ -982,5 +984,5 @@ mcp_status mcp_json_mut_write(const mcp_json_builder *b, const mcp_json_mut *v,
     if (out_len != NULL) {
         *out_len = len;
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }

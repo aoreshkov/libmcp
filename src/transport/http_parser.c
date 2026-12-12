@@ -40,7 +40,7 @@ static unsigned char lower(unsigned char c)
     return (c >= 'A' && c <= 'Z') ? (unsigned char)(c - 'A' + 'a') : c;
 }
 
-bool mcp__http_ieq(mcp_str a, mcp_str b)
+bool kamak__http_ieq(kamak_str a, kamak_str b)
 {
     if (a.len != b.len) {
         return false;
@@ -53,9 +53,9 @@ bool mcp__http_ieq(mcp_str a, mcp_str b)
     return true;
 }
 
-bool mcp__http_host_is_loopback(mcp_str host)
+bool kamak__http_host_is_loopback(kamak_str host)
 {
-    if (mcp__http_ieq(host, MCP_STR("localhost")) || mcp_str_eq(host, MCP_STR("[::1]"))) {
+    if (kamak__http_ieq(host, KAMAK_STR("localhost")) || kamak_str_eq(host, KAMAK_STR("[::1]"))) {
         return true;
     }
     if (host.len < 4 || memcmp(host.ptr, "127.", 4) != 0) {
@@ -69,26 +69,26 @@ bool mcp__http_host_is_loopback(mcp_str host)
     return true;
 }
 
-const mcp_header *mcp__http_find(const mcp_header *headers, size_t count, mcp_str name)
+const kamak_header *kamak__http_find(const kamak_header *headers, size_t count, kamak_str name)
 {
     for (size_t i = 0; i < count; i++) {
-        if (mcp__http_ieq(headers[i].name, name)) {
+        if (kamak__http_ieq(headers[i].name, name)) {
             return &headers[i];
         }
     }
     return NULL;
 }
 
-static size_t count_headers(const mcp_header *headers, size_t count, mcp_str name)
+static size_t count_headers(const kamak_header *headers, size_t count, kamak_str name)
 {
     size_t n = 0;
     for (size_t i = 0; i < count; i++) {
-        n += mcp__http_ieq(headers[i].name, name) ? 1u : 0u;
+        n += kamak__http_ieq(headers[i].name, name) ? 1u : 0u;
     }
     return n;
 }
 
-bool mcp__http_list_has(mcp_str value, mcp_str token)
+bool kamak__http_list_has(kamak_str value, kamak_str token)
 {
     size_t i = 0;
     while (i <= value.len) {
@@ -96,7 +96,7 @@ bool mcp__http_list_has(mcp_str value, mcp_str token)
         while (i < value.len && value.ptr[i] != ',') {
             i++;
         }
-        mcp_str item = {value.ptr + start, i - start};
+        kamak_str item = {value.ptr + start, i - start};
         while (item.len != 0 && (item.ptr[0] == ' ' || item.ptr[0] == '\t')) {
             item.ptr++;
             item.len--;
@@ -104,7 +104,7 @@ bool mcp__http_list_has(mcp_str value, mcp_str token)
         while (item.len != 0 && (item.ptr[item.len - 1] == ' ' || item.ptr[item.len - 1] == '\t')) {
             item.len--;
         }
-        if (mcp__http_ieq(item, token)) {
+        if (kamak__http_ieq(item, token)) {
             return true;
         }
         i++; /* past the comma (or the end) */
@@ -112,7 +112,7 @@ bool mcp__http_list_has(mcp_str value, mcp_str token)
     return false;
 }
 
-const char *mcp__http_reason(int status)
+const char *kamak__http_reason(int status)
 {
     switch (status) {
     case 100:
@@ -162,52 +162,52 @@ const char *mcp__http_reason(int status)
     }
 }
 
-static mcp__http_parse fail(mcp__http_request_head *out, int status, const char *reason)
+static kamak__http_parse fail(kamak__http_request_head *out, int status, const char *reason)
 {
     out->status = status;
     out->reason = reason;
-    return MCP__HTTP_ERROR;
+    return KAMAK__HTTP_ERROR;
 }
 
 /* Incomplete input: an error if the head already exceeds its limit. */
-static mcp__http_parse more(mcp__http_request_head *out, size_t used, const mcp__http_limits *lim,
-                            bool in_request_line)
+static kamak__http_parse more(kamak__http_request_head *out, size_t used,
+                              const kamak__http_limits *lim, bool in_request_line)
 {
     if (used >= lim->max_head_bytes) {
         return in_request_line ? fail(out, 414, "request line too long")
                                : fail(out, 431, "request header section too large");
     }
-    return MCP__HTTP_NEED_MORE;
+    return KAMAK__HTTP_NEED_MORE;
 }
 
 /* Checks the fields that frame the message and sets the derived flags. */
-static mcp__http_parse finish(mcp__http_request_head *out)
+static kamak__http_parse finish(kamak__http_request_head *out)
 {
-    const mcp_header *h = out->headers;
+    const kamak_header *h = out->headers;
     size_t n = out->header_count;
 
-    size_t hosts = count_headers(h, n, MCP_STR("Host"));
-    const mcp_header *host = mcp__http_find(h, n, MCP_STR("Host"));
+    size_t hosts = count_headers(h, n, KAMAK_STR("Host"));
+    const kamak_header *host = kamak__http_find(h, n, KAMAK_STR("Host"));
     if (hosts > 1 || (out->minor == 1 && hosts == 0) || (host != NULL && host->value.len == 0)) {
         return fail(out, 400, "exactly one non-empty Host header is required");
     }
 
-    const mcp_header *te = mcp__http_find(h, n, MCP_STR("Transfer-Encoding"));
-    size_t cls = count_headers(h, n, MCP_STR("Content-Length"));
+    const kamak_header *te = kamak__http_find(h, n, KAMAK_STR("Transfer-Encoding"));
+    size_t cls = count_headers(h, n, KAMAK_STR("Content-Length"));
     if (te != NULL && cls != 0) {
         return fail(out, 400, "both Transfer-Encoding and Content-Length");
     }
     if (te != NULL) {
-        return mcp__http_list_has(te->value, MCP_STR("chunked"))
+        return kamak__http_list_has(te->value, KAMAK_STR("chunked"))
                    ? fail(out, 411, "chunked request bodies are not accepted; send Content-Length")
                    : fail(out, 501, "unsupported Transfer-Encoding");
     }
     if (cls > 1) {
         return fail(out, 400, "duplicate Content-Length");
     }
-    const mcp_header *cl = cls == 1 ? mcp__http_find(h, n, MCP_STR("Content-Length")) : NULL;
+    const kamak_header *cl = cls == 1 ? kamak__http_find(h, n, KAMAK_STR("Content-Length")) : NULL;
     if (cl != NULL) {
-        mcp_str v = cl->value;
+        kamak_str v = cl->value;
         if (v.len == 0 || v.len > 18) {
             return fail(out, 400, "invalid Content-Length");
         }
@@ -223,37 +223,39 @@ static mcp__http_parse finish(mcp__http_request_head *out)
         out->has_content_length = true;
     }
 
-    const mcp_header *conn = mcp__http_find(h, n, MCP_STR("Connection"));
+    const kamak_header *conn = kamak__http_find(h, n, KAMAK_STR("Connection"));
     if (out->minor == 1) {
-        out->keep_alive = conn == NULL || !mcp__http_list_has(conn->value, MCP_STR("close"));
+        out->keep_alive = conn == NULL || !kamak__http_list_has(conn->value, KAMAK_STR("close"));
     } else {
-        out->keep_alive = conn != NULL && mcp__http_list_has(conn->value, MCP_STR("keep-alive"));
+        out->keep_alive =
+            conn != NULL && kamak__http_list_has(conn->value, KAMAK_STR("keep-alive"));
     }
 
-    const mcp_header *expect = mcp__http_find(h, n, MCP_STR("Expect"));
+    const kamak_header *expect = kamak__http_find(h, n, KAMAK_STR("Expect"));
     if (expect != NULL) {
-        if (!mcp__http_ieq(expect->value, MCP_STR("100-continue"))) {
+        if (!kamak__http_ieq(expect->value, KAMAK_STR("100-continue"))) {
             return fail(out, 417, "unsupported expectation");
         }
         out->expect_continue = out->minor == 1;
     }
-    return MCP__HTTP_DONE;
+    return KAMAK__HTTP_DONE;
 }
 
-mcp__http_parse mcp__http_parse_head(const char *buf, size_t len, const mcp__http_limits *limits,
-                                     mcp__http_request_head *out)
+kamak__http_parse kamak__http_parse_head(const char *buf, size_t len,
+                                         const kamak__http_limits *limits,
+                                         kamak__http_request_head *out)
 {
     memset(out, 0, sizeof *out);
     const unsigned char *p = (const unsigned char *)buf;
-    size_t max_headers =
-        limits->max_headers < MCP__HTTP_MAX_HEADERS ? limits->max_headers : MCP__HTTP_MAX_HEADERS;
+    size_t max_headers = limits->max_headers < KAMAK__HTTP_MAX_HEADERS ? limits->max_headers
+                                                                       : KAMAK__HTTP_MAX_HEADERS;
     size_t i = 0;
 
     /* Empty lines before the request line (at most a few). */
     for (int k = 0; k < 4; k++) {
         if (i < len && p[i] == '\r') {
             if (i + 1 == len) {
-                return MCP__HTTP_NEED_MORE;
+                return KAMAK__HTTP_NEED_MORE;
             }
             if (p[i + 1] != '\n') {
                 return fail(out, 400, "bare CR");
@@ -275,7 +277,7 @@ mcp__http_parse mcp__http_parse_head(const char *buf, size_t len, const mcp__htt
     if (i == start || p[i] != ' ') {
         return fail(out, 400, "invalid method");
     }
-    out->method = (mcp_str){buf + start, i - start};
+    out->method = (kamak_str){buf + start, i - start};
     i++;
 
     /* request-target SP */
@@ -292,7 +294,7 @@ mcp__http_parse mcp__http_parse_head(const char *buf, size_t len, const mcp__htt
     if (i == tstart || p[i] != ' ') {
         return fail(out, 400, "invalid request target");
     }
-    out->target = (mcp_str){buf + tstart, i - tstart};
+    out->target = (kamak_str){buf + tstart, i - tstart};
     if (out->target.ptr[0] != '/') {
         return fail(out, 400, "only origin-form request targets are accepted");
     }
@@ -376,7 +378,7 @@ mcp__http_parse mcp__http_parse_head(const char *buf, size_t len, const mcp__htt
                         p[i] == ' ' || p[i] == '\t' ? "whitespace before colon"
                                                     : "invalid field name");
         }
-        mcp_str name = {buf + nstart, i - nstart};
+        kamak_str name = {buf + nstart, i - nstart};
         i++;
         while (i < len && (p[i] == ' ' || p[i] == '\t')) {
             i++;
@@ -403,7 +405,7 @@ mcp__http_parse mcp__http_parse_head(const char *buf, size_t len, const mcp__htt
             return fail(out, 431, "too many header fields");
         }
         out->headers[out->header_count].name = name;
-        out->headers[out->header_count].value = (mcp_str){buf + vstart, vend - vstart};
+        out->headers[out->header_count].value = (kamak_str){buf + vstart, vend - vstart};
         out->header_count++;
         i += 2;
     }

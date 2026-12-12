@@ -1,23 +1,23 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Reporting deprecated features once per object (internal). */
-#ifndef MCP_DEPRECATION_H
-#define MCP_DEPRECATION_H
+#ifndef KAMAK_DEPRECATION_H
+#define KAMAK_DEPRECATION_H
 
 #include "atomic.h"
 #include "internal.h"
-#include "mcp/protocol.h"
+#include "kamak/protocol.h"
 
 /*
  * Calls @p fn for @p feature unless @p seen already has its bit; sets the bit.
  * Thread-safe: one call per feature even under contention.
  */
-MCP__HIDDEN void mcp__deprecated(mcp_deprecation_fn fn, void *user, mcp__atomic *seen,
-                                 mcp_deprecation feature, const char *detail);
+KAMAK__HIDDEN void kamak__deprecated(kamak_deprecation_fn fn, void *user, kamak__atomic *seen,
+                                     kamak_deprecation feature, const char *detail);
 
-struct mcp_client;
+struct kamak_client;
 
 /* Reports @p feature through the client's on_deprecation hook (for its transports). */
-MCP__HIDDEN void mcp__client_deprecated(struct mcp_client *c, mcp_deprecation feature,
-                                        const char *detail);
+KAMAK__HIDDEN void kamak__client_deprecated(struct kamak_client *c, kamak_deprecation feature,
+                                            const char *detail);
 
-#endif /* MCP_DEPRECATION_H */
+#endif /* KAMAK_DEPRECATION_H */

@@ -23,16 +23,16 @@
  * ends, the requests awaiting an answer fail, and later ones report a 404 so
  * that the engine initializes a new session over a new stream.
  */
-#include "mcp/http_client.h"
+#include "kamak/http_client.h"
 
-#if !MCP_HAS_HTTP_CLIENT
+#if !KAMAK_HAS_HTTP_CLIENT
 
-mcp_status mcp_http_client_transport_create(const mcp_http_client_options *options,
-                                            mcp_client_transport *out)
+kamak_status kamak_http_client_transport_create(const kamak_http_client_options *options,
+                                                kamak_client_transport *out)
 {
     (void)options;
     (void)out;
-    return MCP_ERR_UNSUPPORTED;
+    return KAMAK_ERR_UNSUPPORTED;
 }
 
 #else
@@ -64,7 +64,7 @@ typedef struct hc_event {
     bool from_resume; /* a message of a resumed stream */
     int64_t retry_ms;
     unsigned resumes;
-    mcp_status status;
+    kamak_status status;
     int http_status;
     char *data;
     size_t len;
@@ -99,12 +99,12 @@ typedef struct hx {
     bool head_done;
     bool sse;
     bool json;
-    mcp__buf buf; /* JSON body */
-    mcp__sse parser;
-    mcp_status err; /* why the transfer was aborted */
+    kamak__buf buf; /* JSON body */
+    kamak__sse parser;
+    kamak_status err; /* why the transfer was aborted */
     /* Authorization (t->o.oauth). */
-    mcp__buf challenge; /* WWW-Authenticate values of the response */
-    uint64_t auth_gen;  /* the token generation sent (0: none) */
+    kamak__buf challenge; /* WWW-Authenticate values of the response */
+    uint64_t auth_gen;    /* the token generation sent (0: none) */
     unsigned auth_attempts;
     int auth_http;   /* the refusal awaiting authorization: 401 or 403 */
     bool await_auth; /* refused: authorize, then start again */
@@ -115,18 +115,18 @@ typedef struct hx {
 } hx;
 
 struct hc {
-    const mcp_allocator *alloc;
-    mcp_client *client;
+    const kamak_allocator *alloc;
+    kamak_client *client;
     CURLM *multi;
     char *url;
     char *ca_file;            /* copy of the option; NULL: libcurl's default */
     struct curl_slist *extra; /* "Name: value" lines from the options */
-    mcp_http_client_options o;
+    kamak_http_client_options o;
     size_t max;
     hx *xs;
     hc_event *head;
     hc_event *tail;
-    mcp_status failed; /* a queued event could not be allocated */
+    kamak_status failed; /* a queued event could not be allocated */
     /* Legacy session. */
     char *session_id;      /* NULL: none */
     char *version;         /* protocol version of the session; NULL: modern era */
@@ -145,14 +145,15 @@ struct hc {
 
 /* ---- Events --------------------------------------------------------------- */
 
-static hc_event *queue(hc *t, uint64_t exchange, bool end, mcp_status st, int http, mcp_str data)
+static hc_event *queue(hc *t, uint64_t exchange, bool end, kamak_status st, int http,
+                       kamak_str data)
 {
-    hc_event *e = mcp__calloc(t->alloc, 1, sizeof *e);
-    char *copy = data.len != 0 ? mcp__malloc(t->alloc, data.len) : NULL;
+    hc_event *e = kamak__calloc(t->alloc, 1, sizeof *e);
+    char *copy = data.len != 0 ? kamak__malloc(t->alloc, data.len) : NULL;
     if (e == NULL || (data.len != 0 && copy == NULL)) {
-        mcp__free(t->alloc, e);
-        mcp__free(t->alloc, copy);
-        t->failed = MCP_ERR_NO_MEMORY;
+        kamak__free(t->alloc, e);
+        kamak__free(t->alloc, copy);
+        t->failed = KAMAK_ERR_NO_MEMORY;
         return NULL;
     }
     if (copy != NULL) {
@@ -193,16 +194,16 @@ static bool starts_with_ci(const char *s, size_t n, const char *prefix)
     return true;
 }
 
-static void adopt_session(hc *t, mcp_str id)
+static void adopt_session(hc *t, kamak_str id)
 {
-    char *copy = mcp__malloc(t->alloc, id.len + 1);
+    char *copy = kamak__malloc(t->alloc, id.len + 1);
     if (copy == NULL) {
-        t->failed = MCP_ERR_NO_MEMORY;
+        t->failed = KAMAK_ERR_NO_MEMORY;
         return;
     }
     memcpy(copy, id.ptr, id.len);
     copy[id.len] = '\0';
-    mcp__free(t->alloc, t->session_id);
+    kamak__free(t->alloc, t->session_id);
     t->session_id = copy;
 }
 
@@ -217,7 +218,7 @@ static size_t on_header(char *data, size_t size, size_t n, void *user)
             x->head_done = true; /* the final header block (not 1xx) */
         }
         if (code >= 200 && code < 300 && x->initialize && x->sid_len != 0 && !x->t->sse) {
-            adopt_session(x->t, (mcp_str){x->sid, x->sid_len});
+            adopt_session(x->t, (kamak_str){x->sid, x->sid_len});
         }
         return len;
     }
@@ -254,9 +255,9 @@ static size_t on_header(char *data, size_t size, size_t n, void *user)
         }
         if (vl != 0 && x->challenge.len + vl + 2 <= HC_MAX_CHALLENGE) {
             if (x->challenge.len != 0) {
-                (void)mcp__buf_append(&x->challenge, ", ", 2); /* best effort */
+                (void)kamak__buf_append(&x->challenge, ", ", 2); /* best effort */
             }
-            (void)mcp__buf_append(&x->challenge, v, vl);
+            (void)kamak__buf_append(&x->challenge, v, vl);
         }
         return len;
     }
@@ -272,7 +273,7 @@ static size_t on_header(char *data, size_t size, size_t n, void *user)
     } else if (len > 5 && memcmp(data, "HTTP/", 5) == 0) {
         x->sse = false; /* a new header block starts */
         x->json = false;
-        mcp__buf_clear(&x->challenge);
+        kamak__buf_clear(&x->challenge);
     }
     return len;
 }
@@ -317,7 +318,7 @@ static bool same_part(CURLU *a, CURLU *b, CURLUPart part, unsigned flags, bool n
  * URL. NULL unless it has the same scheme, host, port and credentials, so that
  * a server cannot send the client's messages, or its token, elsewhere.
  */
-static char *resolve_endpoint(hc *t, mcp_str ref)
+static char *resolve_endpoint(hc *t, kamak_str ref)
 {
     if (ref.len == 0 || ref.len > HC_MAX_ENDPOINT) {
         return NULL;
@@ -328,7 +329,7 @@ static char *resolve_endpoint(hc *t, mcp_str ref)
             return NULL; /* a URI reference is printable ASCII */
         }
     }
-    char *in = mcp__malloc(t->alloc, ref.len + 1);
+    char *in = kamak__malloc(t->alloc, ref.len + 1);
     CURLU *base = curl_url();
     CURLU *u = curl_url();
     char *out = NULL;
@@ -350,7 +351,7 @@ static char *resolve_endpoint(hc *t, mcp_str ref)
     char *copy = NULL;
     if (ok) {
         size_t n = strlen(out);
-        copy = mcp__malloc(t->alloc, n + 1);
+        copy = kamak__malloc(t->alloc, n + 1);
         if (copy != NULL) {
             memcpy(copy, out, n + 1);
         }
@@ -358,41 +359,41 @@ static char *resolve_endpoint(hc *t, mcp_str ref)
     curl_free(out);
     curl_url_cleanup(u);
     curl_url_cleanup(base);
-    mcp__free(t->alloc, in);
+    kamak__free(t->alloc, in);
     return copy;
 }
 
 /* An event of the HTTP+SSE stream: first `endpoint`, then the server's messages. */
-static mcp_status on_sse_event(hx *x, mcp_str event, mcp_str data)
+static kamak_status on_sse_event(hx *x, kamak_str event, kamak_str data)
 {
     hc *t = x->t;
     if (t->endpoint == NULL) {
-        if (!mcp_str_eq(event, MCP_STR("endpoint"))) {
-            return MCP_ERR_PROTOCOL; /* not an HTTP+SSE server */
+        if (!kamak_str_eq(event, KAMAK_STR("endpoint"))) {
+            return KAMAK_ERR_PROTOCOL; /* not an HTTP+SSE server */
         }
         t->endpoint = resolve_endpoint(t, data);
         if (t->endpoint == NULL) {
-            return MCP_ERR_PROTOCOL;
+            return KAMAK_ERR_PROTOCOL;
         }
         t->sse = true; /* poll starts the held POSTs: no libcurl calls in a callback */
-        return MCP_OK;
+        return KAMAK_OK;
     }
-    if (mcp_str_eq(event, MCP_STR("message")) && data.len != 0) {
-        queue(t, 0, false, MCP_OK, 0, data); /* matched to its request by id */
+    if (kamak_str_eq(event, KAMAK_STR("message")) && data.len != 0) {
+        queue(t, 0, false, KAMAK_OK, 0, data); /* matched to its request by id */
         x->delivered = true;
     }
     return t->failed;
 }
 
-static mcp_status on_event(void *user, mcp_str event, mcp_str data)
+static kamak_status on_event(void *user, kamak_str event, kamak_str data)
 {
     hx *x = user;
     if (x->kind == HX_SSE) {
         return on_sse_event(x, event, data);
     }
-    if (mcp_str_eq(event, MCP_STR("message")) && data.len != 0 &&
+    if (kamak_str_eq(event, KAMAK_STR("message")) && data.len != 0 &&
         (x->exchange != 0 || x->kind == HX_LISTEN)) {
-        hc_event *e = queue(x->t, x->exchange, false, MCP_OK, 0, data);
+        hc_event *e = queue(x->t, x->exchange, false, KAMAK_OK, 0, data);
         if (e != NULL) {
             e->from_resume = x->kind == HX_RESUME;
         }
@@ -405,13 +406,13 @@ static size_t on_write(char *data, size_t size, size_t n, void *user)
 {
     hx *x = user;
     size_t len = size * n;
-    mcp_status st;
+    kamak_status st;
     if (x->sse) {
-        st = mcp__sse_feed(&x->parser, data, len, on_event, x);
+        st = kamak__sse_feed(&x->parser, data, len, on_event, x);
     } else {
-        st = mcp__buf_append(&x->buf, data, len); /* JSON or an error body */
+        st = kamak__buf_append(&x->buf, data, len); /* JSON or an error body */
     }
-    if (st != MCP_OK) {
+    if (st != KAMAK_OK) {
         x->err = st;
         return 0; /* aborts the transfer: CURLE_WRITE_ERROR */
     }
@@ -424,7 +425,7 @@ static size_t on_write(char *data, size_t size, size_t n, void *user)
 static void free_wiped(struct curl_slist *list)
 {
     for (struct curl_slist *l = list; l != NULL; l = l->next) {
-        mcp__wipe(l->data, strlen(l->data));
+        kamak__wipe(l->data, strlen(l->data));
     }
     curl_slist_free_all(list);
 }
@@ -437,11 +438,11 @@ static void hx_free(hc *t, hx *x)
     }
     curl_slist_free_all(x->headers);
     free_wiped(x->sent);
-    mcp__free(t->alloc, x->body);
-    mcp__buf_dispose(&x->buf);
-    mcp__buf_dispose(&x->challenge);
-    mcp__sse_dispose(&x->parser);
-    mcp__free(t->alloc, x);
+    kamak__free(t->alloc, x->body);
+    kamak__buf_dispose(&x->buf);
+    kamak__buf_dispose(&x->challenge);
+    kamak__sse_dispose(&x->parser);
+    kamak__free(t->alloc, x);
 }
 
 static void unlink_hx(hc *t, hx *x)
@@ -456,40 +457,40 @@ static void unlink_hx(hc *t, hx *x)
 
 static hx *hx_new(hc *t, hx_kind kind, uint64_t exchange)
 {
-    hx *x = mcp__calloc(t->alloc, 1, sizeof *x);
+    hx *x = kamak__calloc(t->alloc, 1, sizeof *x);
     if (x == NULL) {
         return NULL;
     }
     x->t = t;
     x->kind = kind;
     x->exchange = exchange;
-    mcp__buf_init(&x->buf, t->alloc, t->max);
-    mcp__buf_init(&x->challenge, t->alloc, HC_MAX_CHALLENGE);
-    mcp__sse_init(&x->parser, t->alloc, t->max);
+    kamak__buf_init(&x->buf, t->alloc, t->max);
+    kamak__buf_init(&x->challenge, t->alloc, HC_MAX_CHALLENGE);
+    kamak__sse_init(&x->parser, t->alloc, t->max);
     return x;
 }
 
-static mcp_status add_header(hc *t, struct curl_slist **list, mcp_str name, mcp_str value)
+static kamak_status add_header(hc *t, struct curl_slist **list, kamak_str name, kamak_str value)
 {
     for (size_t i = 0; i < name.len; i++) {
         if (name.ptr[i] == ':' || (unsigned char)name.ptr[i] <= 0x20) {
-            return MCP_ERR_INVALID_ARGUMENT;
+            return KAMAK_ERR_INVALID_ARGUMENT;
         }
     }
     for (size_t i = 0; i < value.len; i++) {
         unsigned char c = (unsigned char)value.ptr[i];
         if (c == '\r' || c == '\n' || c == '\0') {
-            return MCP_ERR_INVALID_ARGUMENT;
+            return KAMAK_ERR_INVALID_ARGUMENT;
         }
     }
     if (name.len == 0 || name.len > SIZE_MAX / 2 || value.len > SIZE_MAX / 2) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     /* libcurl drops "Name:" (an empty value); "Name;" sends the header with no value. */
     size_t n = value.len != 0 ? name.len + 2 + value.len : name.len + 1;
-    char *line = mcp__malloc(t->alloc, n + 1);
+    char *line = kamak__malloc(t->alloc, n + 1);
     if (line == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     memcpy(line, name.ptr, name.len);
     if (value.len != 0) {
@@ -500,40 +501,40 @@ static mcp_status add_header(hc *t, struct curl_slist **list, mcp_str name, mcp_
     }
     line[n] = '\0';
     struct curl_slist *l = curl_slist_append(*list, line); /* copies */
-    mcp__free(t->alloc, line);
+    kamak__free(t->alloc, line);
     if (l == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     *list = l;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-static mcp_status add_raw(struct curl_slist **list, const char *line)
+static kamak_status add_raw(struct curl_slist **list, const char *line)
 {
     struct curl_slist *l = curl_slist_append(*list, line);
     if (l == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     *list = l;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 /* The option headers, then Mcp-Session-Id (unless @p fresh). */
-static mcp_status add_common(hc *t, hx *x, bool fresh)
+static kamak_status add_common(hc *t, hx *x, bool fresh)
 {
-    mcp_status st = MCP_OK;
-    for (struct curl_slist *l = t->extra; st == MCP_OK && l != NULL; l = l->next) {
+    kamak_status st = KAMAK_OK;
+    for (struct curl_slist *l = t->extra; st == KAMAK_OK && l != NULL; l = l->next) {
         st = add_raw(&x->headers, l->data);
     }
-    if (st == MCP_OK && !fresh && t->session_id != NULL) {
-        st =
-            add_header(t, &x->headers, MCP_STR("Mcp-Session-Id"), mcp_str_from_cstr(t->session_id));
+    if (st == KAMAK_OK && !fresh && t->session_id != NULL) {
+        st = add_header(t, &x->headers, KAMAK_STR("Mcp-Session-Id"),
+                        kamak_str_from_cstr(t->session_id));
         x->sent_session = true;
     }
     return st;
 }
 
-static mcp_status setup_easy(hc *t, hx *x, const char *custom)
+static kamak_status setup_easy(hc *t, hx *x, const char *custom)
 {
     CURL *e = x->easy;
     CURLcode r = CURLE_OK;
@@ -567,7 +568,7 @@ static mcp_status setup_easy(hc *t, hx *x, const char *custom)
     /* long is 32 bits on Windows: clamp rather than pass a negative value. */
     uint32_t connect_ms = t->o.connect_timeout_ms != 0 ? t->o.connect_timeout_ms : 10000u;
     SET(CURLOPT_CONNECTTIMEOUT_MS, connect_ms > INT32_MAX ? (long)INT32_MAX : (long)connect_ms);
-    SET(CURLOPT_USERAGENT, "libmcp/" MCP_VERSION_STRING);
+    SET(CURLOPT_USERAGENT, "libkamak/" KAMAK_VERSION_STRING);
 #  if LIBCURL_VERSION_NUM >= 0x075500 /* 7.85.0 */
     SET(CURLOPT_PROTOCOLS_STR, "http,https");
 #  else
@@ -578,63 +579,63 @@ static mcp_status setup_easy(hc *t, hx *x, const char *custom)
     }
 #  undef SET
     if (r != CURLE_OK) {
-        return r == CURLE_OUT_OF_MEMORY ? MCP_ERR_NO_MEMORY : MCP_ERR_UNSUPPORTED;
+        return r == CURLE_OUT_OF_MEMORY ? KAMAK_ERR_NO_MEMORY : KAMAK_ERR_UNSUPPORTED;
     }
     if (t->o.configure != NULL) {
         t->o.configure(t->o.user, e);
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 /* x->sent: x->headers plus the access token held, if any. */
-static mcp_status auth_headers(hc *t, hx *x)
+static kamak_status auth_headers(hc *t, hx *x)
 {
     free_wiped(x->sent);
     x->sent = NULL;
     x->auth_gen = 0;
     if (t->o.oauth == NULL) {
-        return MCP_OK;
+        return KAMAK_OK;
     }
-    const char *token = mcp__oauth_token(t->o.oauth, t->url, &x->auth_gen);
+    const char *token = kamak__oauth_token(t->o.oauth, t->url, &x->auth_gen);
     if (token == NULL) {
-        return MCP_OK;
+        return KAMAK_OK;
     }
-    mcp_status st = MCP_OK;
-    for (struct curl_slist *l = x->headers; st == MCP_OK && l != NULL; l = l->next) {
+    kamak_status st = KAMAK_OK;
+    for (struct curl_slist *l = x->headers; st == KAMAK_OK && l != NULL; l = l->next) {
         st = add_raw(&x->sent, l->data);
     }
     size_t tl = strlen(token);
     size_t ll = 0;
-    if (st == MCP_OK && mcp__add_overflow(tl, 22, &ll)) {
-        st = MCP_ERR_NO_MEMORY;
+    if (st == KAMAK_OK && kamak__add_overflow(tl, 22, &ll)) {
+        st = KAMAK_ERR_NO_MEMORY;
     }
-    char *line = st == MCP_OK ? mcp__malloc_str(t->alloc, ll) : NULL;
+    char *line = st == KAMAK_OK ? kamak__malloc_str(t->alloc, ll) : NULL;
     if (line != NULL) {
         memcpy(line, "Authorization: Bearer ", 22);
         memcpy(line + 22, token, tl);
         line[22 + tl] = '\0';
         st = add_raw(&x->sent, line);
-        mcp__wipe(line, tl + 22);
-        mcp__free(t->alloc, line);
-    } else if (st == MCP_OK) {
-        st = MCP_ERR_NO_MEMORY;
+        kamak__wipe(line, tl + 22);
+        kamak__free(t->alloc, line);
+    } else if (st == KAMAK_OK) {
+        st = KAMAK_ERR_NO_MEMORY;
     }
     return st;
 }
 
 /* Starts the transfer: x is on t->xs either way; on failure it is freed. */
-static mcp_status hx_start(hc *t, hx *x)
+static kamak_status hx_start(hc *t, hx *x)
 {
     x->start_at = 0;
     x->easy = curl_easy_init();
-    mcp_status st = x->easy != NULL ? auth_headers(t, x) : MCP_ERR_NO_MEMORY;
-    if (st == MCP_OK) {
+    kamak_status st = x->easy != NULL ? auth_headers(t, x) : KAMAK_ERR_NO_MEMORY;
+    if (st == KAMAK_OK) {
         st = setup_easy(t, x, NULL);
     }
-    if (st == MCP_OK && curl_multi_add_handle(t->multi, x->easy) != CURLM_OK) {
-        st = MCP_ERR_IO;
+    if (st == KAMAK_OK && curl_multi_add_handle(t->multi, x->easy) != CURLM_OK) {
+        st = KAMAK_ERR_IO;
     }
-    if (st != MCP_OK) {
+    if (st != KAMAK_OK) {
         if (x->easy != NULL) {
             curl_easy_cleanup(x->easy);
             x->easy = NULL;
@@ -649,12 +650,12 @@ static mcp_status hx_start(hc *t, hx *x)
  * A GET stream: the session's (exchange 0, HX_LISTEN) or the resumption of an
  * exchange's response stream after its event @p last_id. Starts after @p delay_ms.
  */
-static mcp_status open_get(hc *t, hx_kind kind, uint64_t exchange, mcp_str last_id,
-                           uint64_t delay_ms, unsigned resumes)
+static kamak_status open_get(hc *t, hx_kind kind, uint64_t exchange, kamak_str last_id,
+                             uint64_t delay_ms, unsigned resumes)
 {
     hx *x = hx_new(t, kind, exchange);
     if (x == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     x->resumes = resumes;
     if (last_id.len != 0 && last_id.len < sizeof x->parser.id_buf) {
@@ -664,30 +665,31 @@ static mcp_status open_get(hc *t, hx_kind kind, uint64_t exchange, mcp_str last_
         memcpy(x->parser.last_id, last_id.ptr, last_id.len);
         x->parser.last_id_len = last_id.len;
     }
-    mcp_status st = add_header(t, &x->headers, MCP_STR("Accept"), MCP_STR("text/event-stream"));
-    if (st == MCP_OK && t->version != NULL) {
-        st = add_header(t, &x->headers, MCP_STR("MCP-Protocol-Version"),
-                        mcp_str_from_cstr(t->version));
+    kamak_status st =
+        add_header(t, &x->headers, KAMAK_STR("Accept"), KAMAK_STR("text/event-stream"));
+    if (st == KAMAK_OK && t->version != NULL) {
+        st = add_header(t, &x->headers, KAMAK_STR("MCP-Protocol-Version"),
+                        kamak_str_from_cstr(t->version));
     }
-    if (st == MCP_OK && last_id.len != 0) {
-        st = add_header(t, &x->headers, MCP_STR("Last-Event-ID"), last_id);
+    if (st == KAMAK_OK && last_id.len != 0) {
+        st = add_header(t, &x->headers, KAMAK_STR("Last-Event-ID"), last_id);
         x->sent_last_id = true;
     }
-    if (st == MCP_OK) {
+    if (st == KAMAK_OK) {
         st = add_common(t, x, false);
     }
-    if (st != MCP_OK) {
+    if (st != KAMAK_OK) {
         hx_free(t, x);
         return st;
     }
     x->next = t->xs;
     t->xs = x;
     if (delay_ms != 0) {
-        x->start_at = mcp__os_mono_ms() + delay_ms;
+        x->start_at = kamak__os_mono_ms() + delay_ms;
         if (x->start_at == 0) {
             x->start_at = 1;
         }
-        return MCP_OK;
+        return KAMAK_OK;
     }
     return hx_start(t, x);
 }
@@ -713,18 +715,18 @@ static uint64_t retry_of(const hx *x)
 }
 
 /* A JSON-RPC response with a request id (not null): an answer, not a transport error. */
-static bool answers_request(mcp_str body)
+static bool answers_request(kamak_str body)
 {
-    mcp_json_doc *doc = NULL;
-    if (body.len == 0 || mcp_json_parse(body.ptr, body.len, NULL, NULL, &doc, NULL) != MCP_OK) {
+    kamak_json_doc *doc = NULL;
+    if (body.len == 0 || kamak_json_parse(body.ptr, body.len, NULL, NULL, &doc, NULL) != KAMAK_OK) {
         return false;
     }
-    const mcp_json *root = mcp_json_doc_root(doc);
-    mcp_json_type id = mcp_json_type_of(mcp_json_obj_get(root, MCP_STR("id")));
-    bool yes = (id == MCP_JSON_STRING || id == MCP_JSON_NUMBER) &&
-               (mcp_json_obj_get(root, MCP_STR("result")) != NULL ||
-                mcp_json_obj_get(root, MCP_STR("error")) != NULL);
-    mcp_json_doc_free(doc);
+    const kamak_json *root = kamak_json_doc_root(doc);
+    kamak_json_type id = kamak_json_type_of(kamak_json_obj_get(root, KAMAK_STR("id")));
+    bool yes = (id == KAMAK_JSON_STRING || id == KAMAK_JSON_NUMBER) &&
+               (kamak_json_obj_get(root, KAMAK_STR("result")) != NULL ||
+                kamak_json_obj_get(root, KAMAK_STR("error")) != NULL);
+    kamak_json_doc_free(doc);
     return yes;
 }
 
@@ -734,13 +736,13 @@ static void reset_transfer(hc *t, hx *x)
     curl_multi_remove_handle(t->multi, x->easy);
     curl_easy_cleanup(x->easy);
     x->easy = NULL;
-    mcp__buf_clear(&x->buf);
-    mcp__sse_dispose(&x->parser);
-    mcp__sse_init(&x->parser, t->alloc, t->max);
+    kamak__buf_clear(&x->buf);
+    kamak__sse_dispose(&x->parser);
+    kamak__sse_init(&x->parser, t->alloc, t->max);
     x->head_done = false;
     x->sse = false;
     x->json = false;
-    x->err = MCP_OK;
+    x->err = KAMAK_OK;
     x->sid_len = 0;
     x->delivered = false;
 }
@@ -762,12 +764,12 @@ static bool fallback_status(int http)
 }
 
 /* Opens a new HTTP+SSE stream; the POSTs held until it names its endpoint wait for it. */
-static mcp_status open_sse(hc *t)
+static kamak_status open_sse(hc *t)
 {
-    mcp__free(t->alloc, t->endpoint);
+    kamak__free(t->alloc, t->endpoint);
     t->endpoint = NULL;
     t->sse_gen++;
-    return open_get(t, HX_SSE, 0, (mcp_str){NULL, 0}, 0, 0);
+    return open_get(t, HX_SSE, 0, (kamak_str){NULL, 0}, 0, 0);
 }
 
 /* The exchange waits for its answer on the current stream. */
@@ -776,7 +778,7 @@ static void await_answer(hc *t, uint64_t exchange)
     if (t->awaiting_len == t->awaiting_cap) {
         size_t keep = 0; /* drop the answered ones first */
         for (size_t i = 0; i < t->awaiting_len; i++) {
-            if (mcp_client_exchange_pending(t->client, t->awaiting[i])) {
+            if (kamak_client_exchange_pending(t->client, t->awaiting[i])) {
                 t->awaiting[keep++] = t->awaiting[i];
             }
         }
@@ -784,15 +786,15 @@ static void await_answer(hc *t, uint64_t exchange)
     }
     if (t->awaiting_len == t->awaiting_cap) {
         size_t cap = t->awaiting_cap != 0 ? t->awaiting_cap * 2 : 8;
-        uint64_t *a = cap <= SIZE_MAX / sizeof *a ? mcp__malloc(t->alloc, cap * sizeof *a) : NULL;
+        uint64_t *a = cap <= SIZE_MAX / sizeof *a ? kamak__malloc(t->alloc, cap * sizeof *a) : NULL;
         if (a == NULL) {
-            queue(t, exchange, true, MCP_ERR_NO_MEMORY, 0, (mcp_str){NULL, 0});
+            queue(t, exchange, true, KAMAK_ERR_NO_MEMORY, 0, (kamak_str){NULL, 0});
             return;
         }
         if (t->awaiting_len != 0) {
             memcpy(a, t->awaiting, t->awaiting_len * sizeof *a);
         }
-        mcp__free(t->alloc, t->awaiting);
+        kamak__free(t->alloc, t->awaiting);
         t->awaiting = a;
         t->awaiting_cap = cap;
     }
@@ -803,12 +805,12 @@ static void await_answer(hc *t, uint64_t exchange)
  * The HTTP+SSE stream is gone (or replaced): the exchanges awaiting an answer
  * on it, and the POSTs held for its endpoint, end with @p st and @p http.
  */
-static void sse_lost(hc *t, mcp_status st, int http)
+static void sse_lost(hc *t, kamak_status st, int http)
 {
-    mcp__free(t->alloc, t->endpoint);
+    kamak__free(t->alloc, t->endpoint);
     t->endpoint = NULL;
     for (size_t i = 0; i < t->awaiting_len; i++) {
-        queue(t, t->awaiting[i], true, MCP_ERR_IO, 0, (mcp_str){NULL, 0});
+        queue(t, t->awaiting[i], true, KAMAK_ERR_IO, 0, (kamak_str){NULL, 0});
     }
     t->awaiting_len = 0;
     hx **pp = &t->xs;
@@ -817,7 +819,7 @@ static void sse_lost(hc *t, mcp_status st, int http)
         if (x->kind == HX_SSE || x->await_endpoint) {
             *pp = x->next;
             if (x->await_endpoint && x->exchange != 0) {
-                queue(t, x->exchange, true, st, http, (mcp_str){NULL, 0});
+                queue(t, x->exchange, true, st, http, (kamak_str){NULL, 0});
             }
             hx_free(t, x);
         } else {
@@ -834,9 +836,9 @@ static void start_held(hc *t)
     }
     if (!t->sse_reported && t->client != NULL) {
         t->sse_reported = true;
-        mcp__client_deprecated(t->client, MCP_DEPRECATION_HTTP_SSE,
-                               "the server uses the HTTP+SSE transport of 2024-11-05: "
-                               "it should move to Streamable HTTP");
+        kamak__client_deprecated(t->client, KAMAK_DEPRECATION_HTTP_SSE,
+                                 "the server uses the HTTP+SSE transport of 2024-11-05: "
+                                 "it should move to Streamable HTTP");
     }
     for (hx *x = t->xs; x != NULL;) {
         if (!x->await_endpoint) {
@@ -846,8 +848,8 @@ static void start_held(hc *t)
         x->await_endpoint = false;
         x->sse_gen = t->sse_gen;
         uint64_t exchange = x->exchange;
-        if (hx_start(t, x) != MCP_OK && exchange != 0) { /* on failure x is freed */
-            queue(t, exchange, true, MCP_ERR_IO, 0, (mcp_str){NULL, 0});
+        if (hx_start(t, x) != KAMAK_OK && exchange != 0) { /* on failure x is freed */
+            queue(t, exchange, true, KAMAK_ERR_IO, 0, (kamak_str){NULL, 0});
         }
         x = t->xs; /* the list may have changed */
     }
@@ -859,21 +861,21 @@ static void finalize(hc *t, hx *x, CURLcode res)
     long code = 0;
     curl_easy_getinfo(x->easy, CURLINFO_RESPONSE_CODE, &code);
     int http = code > 0 && code < 1000 ? (int)code : 0;
-    mcp_status st = MCP_OK;
+    kamak_status st = KAMAK_OK;
     /* 401, or 403 with a Bearer challenge: authorize and send it again. */
     if (res == CURLE_OK && x->kind == HX_POST && t->o.oauth != NULL &&
         x->auth_attempts < HC_MAX_AUTH && (http == 401 || (http == 403 && x->challenge.len != 0))) {
         park(t, x, http);
         return;
     }
-    bool answers = x->json && answers_request((mcp_str){x->buf.data, x->buf.len});
+    bool answers = x->json && answers_request((kamak_str){x->buf.data, x->buf.len});
     if (x->kind == HX_SSE) {
         /* The stream ended. Before naming an endpoint: no HTTP+SSE server, and the
            initialize POST fails with the status that refused it. */
         bool refused_get = http == 401 || http == 403;
-        mcp_status why = x->err == MCP_ERR_NO_MEMORY ? MCP_ERR_NO_MEMORY
-                         : refused_get               ? MCP_ERR_UNAUTHORIZED
-                                                     : MCP_ERR_IO;
+        kamak_status why = x->err == KAMAK_ERR_NO_MEMORY ? KAMAK_ERR_NO_MEMORY
+                           : refused_get                 ? KAMAK_ERR_UNAUTHORIZED
+                                                         : KAMAK_ERR_IO;
         sse_lost(t, why, t->sse || refused_get ? http : t->fallback_http); /* frees x */
         return;
     }
@@ -882,7 +884,7 @@ static void finalize(hc *t, hx *x, CURLcode res)
         if (x->exchange != 0 && x->sse_gen == t->sse_gen && t->endpoint != NULL) {
             await_answer(t, x->exchange);
         } else if (x->exchange != 0) {
-            queue(t, x->exchange, true, MCP_ERR_IO, 0, (mcp_str){NULL, 0});
+            queue(t, x->exchange, true, KAMAK_ERR_IO, 0, (kamak_str){NULL, 0});
         }
         unlink_hx(t, x);
         hx_free(t, x);
@@ -892,7 +894,7 @@ static void finalize(hc *t, hx *x, CURLcode res)
         fallback_status(http) && !answers && find_kind(t, HX_SSE) == NULL) {
         /* Perhaps an HTTP+SSE server: hold the initialize until a GET names its endpoint. */
         t->fallback_http = http;
-        if (open_sse(t) == MCP_OK) {
+        if (open_sse(t) == KAMAK_OK) {
             reset_transfer(t, x);
             x->await_endpoint = true;
             return;
@@ -904,24 +906,24 @@ static void finalize(hc *t, hx *x, CURLcode res)
        the engine starts a new session for it. */
     bool expired = http == 404 && x->sent_session && t->session_id != NULL && !answers;
     if (expired && x->kind != HX_LISTEN) {
-        mcp__free(t->alloc, t->session_id);
+        kamak__free(t->alloc, t->session_id);
         t->session_id = NULL;
     }
     bool ok_stream = x->sse && x->head_done && http >= 200 && http < 300;
     if (res != CURLE_OK) {
-        st = x->err != MCP_OK                    ? x->err
-             : res == CURLE_OPERATION_TIMEDOUT   ? MCP_ERR_TIMEOUT
-             : res == CURLE_UNSUPPORTED_PROTOCOL ? MCP_ERR_UNSUPPORTED
-             : res == CURLE_OUT_OF_MEMORY        ? MCP_ERR_NO_MEMORY
-                                                 : MCP_ERR_IO;
+        st = x->err != KAMAK_OK                  ? x->err
+             : res == CURLE_OPERATION_TIMEDOUT   ? KAMAK_ERR_TIMEOUT
+             : res == CURLE_UNSUPPORTED_PROTOCOL ? KAMAK_ERR_UNSUPPORTED
+             : res == CURLE_OUT_OF_MEMORY        ? KAMAK_ERR_NO_MEMORY
+                                                 : KAMAK_ERR_IO;
     } else if (refused) {
-        st = MCP_ERR_UNAUTHORIZED; /* the body is no JSON-RPC message */
+        st = KAMAK_ERR_UNAUTHORIZED; /* the body is no JSON-RPC message */
     } else if (!expired && x->json && x->buf.len != 0 && x->exchange != 0) {
-        queue(t, x->exchange, false, MCP_OK, 0, (mcp_str){x->buf.data, x->buf.len});
+        queue(t, x->exchange, false, KAMAK_OK, 0, (kamak_str){x->buf.data, x->buf.len});
     } else if (expired || (!x->sse && http != 202)) {
         /* Expired: the engine starts a new session and sends the request again.
            Otherwise neither JSON-RPC nor a stream: e.g. a proxy error page. */
-        st = MCP_ERR_IO;
+        st = KAMAK_ERR_IO;
     }
     if (x->kind == HX_LISTEN) {
         /* The session's stream: reconnect once it ends. The server does not offer one
@@ -932,7 +934,7 @@ static void finalize(hc *t, hx *x, CURLcode res)
             t->listen_off = true;
         }
         uint64_t delay = retry_of(x);
-        if (ok_stream && x->err == MCP_OK) {
+        if (ok_stream && x->err == KAMAK_OK) {
             t->listen_fails = 0;
         } else {
             unsigned n = t->listen_fails < 5 ? t->listen_fails : 5;
@@ -953,8 +955,8 @@ static void finalize(hc *t, hx *x, CURLcode res)
         unlink_hx(t, x);
         hx_free(t, x);
         if (again && find_listen(t) == NULL) {
-            mcp_status r = open_get(t, HX_LISTEN, 0, (mcp_str){last, last_len}, delay, 0);
-            if (r != MCP_OK) {
+            kamak_status r = open_get(t, HX_LISTEN, 0, (kamak_str){last, last_len}, delay, 0);
+            if (r != KAMAK_OK) {
                 t->failed = r; /* the next poll reports it */
             }
         }
@@ -963,10 +965,11 @@ static void finalize(hc *t, hx *x, CURLcode res)
     if (x->exchange != 0) {
         /* A legacy response stream that broke after an event id may be resumed. */
         bool resumable = t->version != NULL && ok_stream && x->parser.last_id_len != 0 &&
-                         x->err == MCP_OK && st != MCP_ERR_NO_MEMORY && x->resumes < HC_MAX_RESUMES;
+                         x->err == KAMAK_OK && st != KAMAK_ERR_NO_MEMORY &&
+                         x->resumes < HC_MAX_RESUMES;
         hc_event *e = queue(t, x->exchange, true, st, http,
-                            resumable ? (mcp_str){x->parser.last_id, x->parser.last_id_len}
-                                      : (mcp_str){NULL, 0});
+                            resumable ? (kamak_str){x->parser.last_id, x->parser.last_id_len}
+                                      : (kamak_str){NULL, 0});
         if (e != NULL && resumable) {
             e->resume = true;
             e->retry_ms = (int64_t)retry_of(x);
@@ -979,44 +982,44 @@ static void finalize(hc *t, hx *x, CURLcode res)
 
 /* ---- Transport --------------------------------------------------------------- */
 
-static void h_attach(void *ctx, mcp_client *client)
+static void h_attach(void *ctx, kamak_client *client)
 {
     ((hc *)ctx)->client = client;
 }
 
-static mcp_status h_send(void *ctx, const mcp_client_message *msg)
+static kamak_status h_send(void *ctx, const kamak_client_message *msg)
 {
     hc *t = ctx;
     hx *x = hx_new(t, HX_POST, msg->exchange);
     if (x == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
-    x->initialize = mcp_str_eq(msg->method, MCP_STR("initialize"));
-    mcp_status st = MCP_OK;
-    x->body = mcp__malloc_str(t->alloc, msg->body.len);
+    x->initialize = kamak_str_eq(msg->method, KAMAK_STR("initialize"));
+    kamak_status st = KAMAK_OK;
+    x->body = kamak__malloc_str(t->alloc, msg->body.len);
     if (x->body == NULL || memchr(msg->body.ptr, '\0', msg->body.len) != NULL) {
-        st = x->body == NULL ? MCP_ERR_NO_MEMORY : MCP_ERR_INVALID_ARGUMENT;
+        st = x->body == NULL ? KAMAK_ERR_NO_MEMORY : KAMAK_ERR_INVALID_ARGUMENT;
     } else {
         memcpy(x->body, msg->body.ptr, msg->body.len);
         x->body[msg->body.len] = '\0';
     }
-    if (st == MCP_OK) {
-        st = add_header(t, &x->headers, MCP_STR("Content-Type"), MCP_STR("application/json"));
+    if (st == KAMAK_OK) {
+        st = add_header(t, &x->headers, KAMAK_STR("Content-Type"), KAMAK_STR("application/json"));
     }
-    if (st == MCP_OK) {
-        st = add_header(t, &x->headers, MCP_STR("Accept"),
-                        MCP_STR("application/json, text/event-stream"));
+    if (st == KAMAK_OK) {
+        st = add_header(t, &x->headers, KAMAK_STR("Accept"),
+                        KAMAK_STR("application/json, text/event-stream"));
     }
-    if (st == MCP_OK) {
+    if (st == KAMAK_OK) {
         st = add_raw(&x->headers, "Expect:"); /* no 100-continue round trip */
     }
-    if (st == MCP_OK) {
+    if (st == KAMAK_OK) {
         st = add_common(t, x, x->initialize);
     }
-    for (size_t i = 0; st == MCP_OK && i < msg->header_count; i++) {
+    for (size_t i = 0; st == KAMAK_OK && i < msg->header_count; i++) {
         st = add_header(t, &x->headers, msg->headers[i].name, msg->headers[i].value);
     }
-    if (st != MCP_OK) {
+    if (st != KAMAK_OK) {
         hx_free(t, x);
         return st;
     }
@@ -1024,9 +1027,9 @@ static mcp_status h_send(void *ctx, const mcp_client_message *msg)
     t->xs = x;
     if (t->sse) {
         if (x->initialize) {
-            sse_lost(t, MCP_ERR_IO, 0); /* a new session needs a new stream */
+            sse_lost(t, KAMAK_ERR_IO, 0); /* a new session needs a new stream */
             st = open_sse(t);
-            if (st != MCP_OK) {
+            if (st != KAMAK_OK) {
                 unlink_hx(t, x);
                 hx_free(t, x);
                 return st;
@@ -1038,15 +1041,15 @@ static mcp_status h_send(void *ctx, const mcp_client_message *msg)
             unlink_hx(t, x);
             hx_free(t, x);
             if (msg->exchange == 0) {
-                return MCP_ERR_IO;
+                return KAMAK_ERR_IO;
             }
-            return queue(t, msg->exchange, true, MCP_ERR_IO, 404, (mcp_str){NULL, 0}) != NULL
-                       ? MCP_OK
-                       : MCP_ERR_NO_MEMORY;
+            return queue(t, msg->exchange, true, KAMAK_ERR_IO, 404, (kamak_str){NULL, 0}) != NULL
+                       ? KAMAK_OK
+                       : KAMAK_ERR_NO_MEMORY;
         }
         if (t->endpoint == NULL) {
             x->await_endpoint = true; /* poll starts it once the stream names its endpoint */
-            return MCP_OK;
+            return KAMAK_OK;
         }
         x->sse_gen = t->sse_gen;
     }
@@ -1062,8 +1065,8 @@ static void drop_events(hc *t, uint64_t exchange)
         hc_event *e = *pp;
         if (e->exchange == exchange) {
             *pp = e->next;
-            mcp__free(t->alloc, e->data);
-            mcp__free(t->alloc, e);
+            kamak__free(t->alloc, e->data);
+            kamak__free(t->alloc, e);
         } else {
             t->tail = e;
             pp = &e->next;
@@ -1096,10 +1099,10 @@ static void h_cancel(void *ctx, uint64_t exchange)
     drop_events(t, exchange);
 }
 
-static void h_session(void *ctx, mcp_str version)
+static void h_session(void *ctx, kamak_str version)
 {
     hc *t = ctx;
-    mcp__free(t->alloc, t->version);
+    kamak__free(t->alloc, t->version);
     t->version = NULL;
     t->listen_fails = 0;
     hx *listen = find_listen(t);
@@ -1109,19 +1112,19 @@ static void h_session(void *ctx, mcp_str version)
     }
     if (version.len == 0) {
         if (t->sse) {
-            sse_lost(t, MCP_ERR_IO, 0);
+            sse_lost(t, KAMAK_ERR_IO, 0);
         }
         return; /* the session ended (expired) */
     }
-    t->version = mcp__malloc_str(t->alloc, version.len);
+    t->version = kamak__malloc_str(t->alloc, version.len);
     if (t->version == NULL) {
-        t->failed = MCP_ERR_NO_MEMORY;
+        t->failed = KAMAK_ERR_NO_MEMORY;
         return;
     }
     memcpy(t->version, version.ptr, version.len);
     t->version[version.len] = '\0';
     if (!t->listen_off && !t->sse) { /* HTTP+SSE: the stream already carries everything */
-        (void)open_get(t, HX_LISTEN, 0, (mcp_str){NULL, 0}, 0, 0); /* best effort */
+        (void)open_get(t, HX_LISTEN, 0, (kamak_str){NULL, 0}, 0, 0); /* best effort */
     }
 }
 
@@ -1147,7 +1150,7 @@ static void drive(hc *t)
 /* Starts the GETs that are due; returns the milliseconds until the next one (-1: none). */
 static int start_due(hc *t)
 {
-    uint64_t now = mcp__os_mono_ms();
+    uint64_t now = kamak__os_mono_ms();
     int next = -1;
     for (bool again = true; again;) {
         again = false;
@@ -1157,8 +1160,8 @@ static int start_due(hc *t)
             }
             if (x->start_at <= now) {
                 uint64_t exchange = x->exchange; /* hx_start frees x on failure */
-                if (hx_start(t, x) != MCP_OK && exchange != 0) {
-                    queue(t, exchange, true, MCP_ERR_IO, 0, (mcp_str){NULL, 0});
+                if (hx_start(t, x) != KAMAK_OK && exchange != 0) {
+                    queue(t, exchange, true, KAMAK_ERR_IO, 0, (kamak_str){NULL, 0});
                 }
                 again = true; /* the list may have changed */
                 break;
@@ -1184,25 +1187,25 @@ static void run_auth(hc *t)
         unsigned attempt = x->auth_attempts++;
         uint64_t exchange = x->exchange;
         int http = x->auth_http;
-        mcp_status st = mcp__oauth_challenge(t->o.oauth, t->url, http,
-                                             (mcp_str){x->challenge.data, x->challenge.len},
-                                             x->auth_gen, attempt);
-        mcp__buf_clear(&x->challenge);
-        if (st == MCP_OK) {
+        kamak_status st = kamak__oauth_challenge(t->o.oauth, t->url, http,
+                                                 (kamak_str){x->challenge.data, x->challenge.len},
+                                                 x->auth_gen, attempt);
+        kamak__buf_clear(&x->challenge);
+        if (st == KAMAK_OK) {
             st = hx_start(t, x); /* on failure x is freed */
         } else {
             unlink_hx(t, x);
             hx_free(t, x);
         }
-        if (st != MCP_OK && exchange != 0) {
-            queue(t, exchange, true, st == MCP_ERR_NO_MEMORY ? st : MCP_ERR_UNAUTHORIZED, http,
-                  (mcp_str){NULL, 0});
+        if (st != KAMAK_OK && exchange != 0) {
+            queue(t, exchange, true, st == KAMAK_ERR_NO_MEMORY ? st : KAMAK_ERR_UNAUTHORIZED, http,
+                  (kamak_str){NULL, 0});
         }
         x = t->xs; /* the list may have changed */
     }
 }
 
-static mcp_status h_poll(void *ctx, int timeout_ms)
+static kamak_status h_poll(void *ctx, int timeout_ms)
 {
     hc *t = ctx;
     int timer = start_due(t);
@@ -1220,8 +1223,8 @@ static mcp_status h_poll(void *ctx, int timeout_ms)
         run_auth(t);
         start_held(t);
     }
-    mcp_status st = t->failed;
-    t->failed = MCP_OK;
+    kamak_status st = t->failed;
+    t->failed = KAMAK_OK;
     /* Deliver one event at a time: a callback may cancel exchanges and edit the queue. */
     while (t->head != NULL) {
         hc_event *e = t->head;
@@ -1229,24 +1232,25 @@ static mcp_status h_poll(void *ctx, int timeout_ms)
         if (t->head == NULL) {
             t->tail = NULL;
         }
-        if (e->end && e->resume && mcp_client_exchange_pending(t->client, e->exchange)) {
+        if (e->end && e->resume && kamak_client_exchange_pending(t->client, e->exchange)) {
             /* Resume after the server's retry delay (at least 1 ms: never at once). */
-            mcp_status r = open_get(t, HX_RESUME, e->exchange, (mcp_str){e->data, e->len},
-                                    e->retry_ms > 0 ? (uint64_t)e->retry_ms : 1, e->resumes);
-            if (r != MCP_OK) {
-                mcp_client_exchange_end(t->client, e->exchange, r, e->http_status);
+            kamak_status r = open_get(t, HX_RESUME, e->exchange, (kamak_str){e->data, e->len},
+                                      e->retry_ms > 0 ? (uint64_t)e->retry_ms : 1, e->resumes);
+            if (r != KAMAK_OK) {
+                kamak_client_exchange_end(t->client, e->exchange, r, e->http_status);
             }
         } else if (e->end) {
-            mcp_client_exchange_end(t->client, e->exchange, e->status, e->http_status);
+            kamak_client_exchange_end(t->client, e->exchange, e->status, e->http_status);
         } else {
-            mcp_status d = mcp_client_deliver(t->client, e->exchange, (mcp_str){e->data, e->len});
-            st = st != MCP_OK ? st : d;
-            if (e->from_resume && !mcp_client_exchange_pending(t->client, e->exchange)) {
+            kamak_status d =
+                kamak_client_deliver(t->client, e->exchange, (kamak_str){e->data, e->len});
+            st = st != KAMAK_OK ? st : d;
+            if (e->from_resume && !kamak_client_exchange_pending(t->client, e->exchange)) {
                 close_exchange(t, e->exchange); /* the resumed stream has served its purpose */
             }
         }
-        mcp__free(t->alloc, e->data);
-        mcp__free(t->alloc, e);
+        kamak__free(t->alloc, e->data);
+        kamak__free(t->alloc, e);
     }
     return st;
 }
@@ -1257,22 +1261,22 @@ static int min_wait(int a, int b)
     return a < 0 ? b : b < 0 ? a : a < b ? a : b;
 }
 
-static void put_fd(mcp_poll_fd *fds, size_t cap, size_t *n, curl_socket_t s, unsigned events)
+static void put_fd(kamak_poll_fd *fds, size_t cap, size_t *n, curl_socket_t s, unsigned events)
 {
     if (*n < cap) {
-        fds[*n] = (mcp_poll_fd){(intptr_t)s, events};
+        fds[*n] = (kamak_poll_fd){(intptr_t)s, events};
     }
     (*n)++;
 }
 
-static mcp_status h_fds(void *ctx, mcp_poll_fd *fds, size_t cap, size_t *count, int *timeout_ms)
+static kamak_status h_fds(void *ctx, kamak_poll_fd *fds, size_t cap, size_t *count, int *timeout_ms)
 {
     hc *t = ctx;
     *count = 0;
     *timeout_ms = -1;
     /* Work poll does before waiting: queued events, authorizations, held POSTs. */
-    bool now = t->head != NULL || t->failed != MCP_OK;
-    uint64_t at = mcp__os_mono_ms();
+    bool now = t->head != NULL || t->failed != KAMAK_OK;
+    uint64_t at = kamak__os_mono_ms();
     int timer = -1;
     for (hx *x = t->xs; x != NULL && !now; x = x->next) {
         now = x->await_auth || (x->await_endpoint && t->endpoint != NULL);
@@ -1283,7 +1287,7 @@ static mcp_status h_fds(void *ctx, mcp_poll_fd *fds, size_t cap, size_t *count, 
     }
     if (now) {
         *timeout_ms = 0;
-        return MCP_OK;
+        return KAMAK_OK;
     }
     long ct = -1;
     if (curl_multi_timeout(t->multi, &ct) != CURLM_OK) {
@@ -1291,24 +1295,24 @@ static mcp_status h_fds(void *ctx, mcp_poll_fd *fds, size_t cap, size_t *count, 
     }
     timer = min_wait(timer, ct > INT_MAX ? INT_MAX : (int)ct);
     size_t n = 0;
-#  if LIBCURL_VERSION_NUM >= 0x080800 && !defined(MCP__CURL_NO_WAITFDS) /* curl_multi_waitfds */
+#  if LIBCURL_VERSION_NUM >= 0x080800 && !defined(KAMAK__CURL_NO_WAITFDS) /* curl_multi_waitfds */
     unsigned int need = 0;
     if (curl_multi_waitfds(t->multi, NULL, 0, &need) != CURLM_OK) {
-        return MCP_ERR_IO;
+        return KAMAK_ERR_IO;
     }
     if (need != 0) {
-        struct curl_waitfd *w = mcp__calloc(t->alloc, need, sizeof *w);
+        struct curl_waitfd *w = kamak__calloc(t->alloc, need, sizeof *w);
         if (w == NULL) {
-            return MCP_ERR_NO_MEMORY;
+            return KAMAK_ERR_NO_MEMORY;
         }
         unsigned int got = 0;
         CURLMcode rc = curl_multi_waitfds(t->multi, w, need, &got);
         for (unsigned int i = 0; rc == CURLM_OK && i < got; i++) {
-            unsigned ev = ((w[i].events & CURL_WAIT_POLLIN) != 0 ? MCP_POLL_IN : 0u) |
-                          ((w[i].events & CURL_WAIT_POLLOUT) != 0 ? MCP_POLL_OUT : 0u);
-            put_fd(fds, cap, &n, w[i].fd, ev != 0 ? ev : MCP_POLL_IN);
+            unsigned ev = ((w[i].events & CURL_WAIT_POLLIN) != 0 ? KAMAK_POLL_IN : 0u) |
+                          ((w[i].events & CURL_WAIT_POLLOUT) != 0 ? KAMAK_POLL_OUT : 0u);
+            put_fd(fds, cap, &n, w[i].fd, ev != 0 ? ev : KAMAK_POLL_IN);
         }
-        mcp__free(t->alloc, w);
+        kamak__free(t->alloc, w);
         if (rc != CURLM_OK) {
             timer = 0; /* the sockets changed meanwhile: poll, then ask again */
         }
@@ -1322,23 +1326,23 @@ static mcp_status h_fds(void *ctx, mcp_poll_fd *fds, size_t cap, size_t *count, 
     FD_ZERO(&e);
     int maxfd = -1;
     if (curl_multi_fdset(t->multi, &r, &w, &e, &maxfd) != CURLM_OK) {
-        return MCP_ERR_IO;
+        return KAMAK_ERR_IO;
     }
 #    if defined(_WIN32)
     (void)maxfd;
     for (u_int i = 0; i < r.fd_count; i++) {
         put_fd(fds, cap, &n, r.fd_array[i],
-               FD_ISSET(r.fd_array[i], &w) ? MCP_POLL_IN | MCP_POLL_OUT : MCP_POLL_IN);
+               FD_ISSET(r.fd_array[i], &w) ? KAMAK_POLL_IN | KAMAK_POLL_OUT : KAMAK_POLL_IN);
     }
     for (u_int i = 0; i < w.fd_count; i++) {
         if (!FD_ISSET(w.fd_array[i], &r)) {
-            put_fd(fds, cap, &n, w.fd_array[i], MCP_POLL_OUT);
+            put_fd(fds, cap, &n, w.fd_array[i], KAMAK_POLL_OUT);
         }
     }
 #    else
     for (int fd = 0; fd <= maxfd; fd++) {
         unsigned ev =
-            (FD_ISSET(fd, &r) ? MCP_POLL_IN : 0u) | (FD_ISSET(fd, &w) ? MCP_POLL_OUT : 0u);
+            (FD_ISSET(fd, &r) ? KAMAK_POLL_IN : 0u) | (FD_ISSET(fd, &w) ? KAMAK_POLL_OUT : 0u);
         if (ev != 0) {
             put_fd(fds, cap, &n, fd, ev);
         }
@@ -1351,7 +1355,7 @@ static mcp_status h_fds(void *ctx, mcp_poll_fd *fds, size_t cap, size_t *count, 
 #  endif
     *count = n;
     *timeout_ms = timer;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 /* Ends the legacy session: a DELETE, waited for briefly. */
@@ -1361,16 +1365,17 @@ static void end_session(hc *t)
     if (x == NULL) {
         return;
     }
-    mcp_status st = MCP_OK;
+    kamak_status st = KAMAK_OK;
     if (t->version != NULL) {
-        st = add_header(t, &x->headers, MCP_STR("MCP-Protocol-Version"),
-                        mcp_str_from_cstr(t->version));
+        st = add_header(t, &x->headers, KAMAK_STR("MCP-Protocol-Version"),
+                        kamak_str_from_cstr(t->version));
     }
-    if (st == MCP_OK) {
+    if (st == KAMAK_OK) {
         st = add_common(t, x, false);
     }
-    x->easy = st == MCP_OK ? curl_easy_init() : NULL;
-    if (x->easy != NULL && auth_headers(t, x) == MCP_OK && setup_easy(t, x, "DELETE") == MCP_OK &&
+    x->easy = st == KAMAK_OK ? curl_easy_init() : NULL;
+    if (x->easy != NULL && auth_headers(t, x) == KAMAK_OK &&
+        setup_easy(t, x, "DELETE") == KAMAK_OK &&
         curl_easy_setopt(x->easy, CURLOPT_TIMEOUT_MS, HC_DELETE_TIMEOUT_MS) == CURLE_OK) {
         (void)curl_easy_perform(x->easy); /* the server may refuse (405): nothing to do */
     }
@@ -1395,47 +1400,47 @@ static void h_destroy(void *ctx)
     while (t->head != NULL) {
         hc_event *e = t->head;
         t->head = e->next;
-        mcp__free(t->alloc, e->data);
-        mcp__free(t->alloc, e);
+        kamak__free(t->alloc, e->data);
+        kamak__free(t->alloc, e);
     }
     curl_multi_cleanup(t->multi);
     curl_slist_free_all(t->extra);
-    mcp__free(t->alloc, t->session_id);
-    mcp__free(t->alloc, t->version);
-    mcp__free(t->alloc, t->endpoint);
-    mcp__free(t->alloc, t->awaiting);
-    mcp__free(t->alloc, t->url);
-    mcp__free(t->alloc, t->ca_file);
-    mcp__free(t->alloc, t);
+    kamak__free(t->alloc, t->session_id);
+    kamak__free(t->alloc, t->version);
+    kamak__free(t->alloc, t->endpoint);
+    kamak__free(t->alloc, t->awaiting);
+    kamak__free(t->alloc, t->url);
+    kamak__free(t->alloc, t->ca_file);
+    kamak__free(t->alloc, t);
 }
 
-mcp_status mcp_http_client_transport_create(const mcp_http_client_options *options,
-                                            mcp_client_transport *out)
+kamak_status kamak_http_client_transport_create(const kamak_http_client_options *options,
+                                                kamak_client_transport *out)
 {
-    if (!MCP__OUT_VALID(out)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+    if (!KAMAK__OUT_VALID(out)) {
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
-    if (!MCP__OPTS_VALID(options, mcp_http_client_options)) {
-        return MCP__OPTS_ERROR(options, mcp_http_client_options);
+    if (!KAMAK__OPTS_VALID(options, kamak_http_client_options)) {
+        return KAMAK__OPTS_ERROR(options, kamak_http_client_options);
     }
     /* Only the struct_size bytes the caller has are read; later fields keep their defaults. */
-    mcp_http_client_options o = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    kamak_http_client_options o = KAMAK_HTTP_CLIENT_OPTIONS_INIT;
     memcpy(&o, options, options->struct_size);
     if (o.url == NULL || (o.header_count != 0 && o.headers == NULL)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     size_t ul = strlen(o.url);
     bool http = starts_with_ci(o.url, ul, "http://") || starts_with_ci(o.url, ul, "https://");
     if (!http) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
-    if (o.oauth != NULL && !mcp__oauth_url_secure(o.url)) {
-        return MCP_ERR_INVALID_ARGUMENT; /* a bearer token never goes over cleartext */
+    if (o.oauth != NULL && !kamak__oauth_url_secure(o.url)) {
+        return KAMAK_ERR_INVALID_ARGUMENT; /* a bearer token never goes over cleartext */
     }
-    const mcp_allocator *alloc = mcp_allocator_default();
-    hc *t = mcp__calloc(alloc, 1, sizeof *t);
+    const kamak_allocator *alloc = kamak_allocator_default();
+    hc *t = kamak__calloc(alloc, 1, sizeof *t);
     if (t == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     t->alloc = alloc;
     t->o = o;
@@ -1443,31 +1448,31 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
     t->o.header_count = 0;
     t->o.ca_file = NULL; /* copied below */
     t->max = t->o.max_message_bytes != 0 ? t->o.max_message_bytes : (size_t)16 << 20;
-    t->url = mcp__malloc(alloc, ul + 1);
-    mcp_status st = t->url != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
-    if (st == MCP_OK) {
+    t->url = kamak__malloc(alloc, ul + 1);
+    kamak_status st = t->url != NULL ? KAMAK_OK : KAMAK_ERR_NO_MEMORY;
+    if (st == KAMAK_OK) {
         memcpy(t->url, o.url, ul + 1);
     }
-    if (st == MCP_OK && o.ca_file != NULL) {
+    if (st == KAMAK_OK && o.ca_file != NULL) {
         size_t cl = strlen(o.ca_file);
-        t->ca_file = mcp__malloc(alloc, cl + 1);
-        st = t->ca_file != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
-        if (st == MCP_OK) {
+        t->ca_file = kamak__malloc(alloc, cl + 1);
+        st = t->ca_file != NULL ? KAMAK_OK : KAMAK_ERR_NO_MEMORY;
+        if (st == KAMAK_OK) {
             memcpy(t->ca_file, o.ca_file, cl + 1);
         }
     }
-    for (size_t i = 0; st == MCP_OK && i < o.header_count; i++) {
+    for (size_t i = 0; st == KAMAK_OK && i < o.header_count; i++) {
         st = add_header(t, &t->extra, o.headers[i].name, o.headers[i].value);
     }
-    if (st == MCP_OK) {
+    if (st == KAMAK_OK) {
         t->multi = curl_multi_init();
-        st = t->multi != NULL ? MCP_OK : MCP_ERR_NO_MEMORY;
+        st = t->multi != NULL ? KAMAK_OK : KAMAK_ERR_NO_MEMORY;
     }
-    if (st != MCP_OK) {
+    if (st != KAMAK_OK) {
         h_destroy(t);
         return st;
     }
-    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    kamak_client_transport tr = KAMAK_CLIENT_TRANSPORT_INIT;
     tr.attach = h_attach;
     tr.send = h_send;
     tr.cancel = h_cancel;
@@ -1476,9 +1481,9 @@ mcp_status mcp_http_client_transport_create(const mcp_http_client_options *optio
     tr.destroy = h_destroy;
     tr.session = h_session;
     tr.ctx = t;
-    tr.flags = MCP_CLIENT_TRANSPORT_HTTP;
-    mcp__out_copy(out, &tr, sizeof tr);
-    return MCP_OK;
+    tr.flags = KAMAK_CLIENT_TRANSPORT_HTTP;
+    kamak__out_copy(out, &tr, sizeof tr);
+    return KAMAK_OK;
 }
 
-#endif /* MCP_HAS_HTTP_CLIENT */
+#endif /* KAMAK_HAS_HTTP_CLIENT */

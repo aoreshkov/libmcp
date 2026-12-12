@@ -1,8 +1,8 @@
-# libmcp: Model Context Protocol for C
+# libkamak: Model Context Protocol for C
 
-[![CI](https://github.com/aoreshkov/libmcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aoreshkov/libmcp/actions/workflows/ci.yml)
-[![CodeQL](https://github.com/aoreshkov/libmcp/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/aoreshkov/libmcp/actions/workflows/codeql.yml)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/aoreshkov/libmcp/badge)](https://scorecard.dev/viewer/?uri=github.com/aoreshkov/libmcp)
+[![CI](https://github.com/aoreshkov/libkamak/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aoreshkov/libkamak/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/aoreshkov/libkamak/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/aoreshkov/libkamak/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/aoreshkov/libkamak/badge)](https://scorecard.dev/viewer/?uri=github.com/aoreshkov/libkamak)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 > [!IMPORTANT]
@@ -12,7 +12,7 @@
 > [Model Context Protocol](https://modelcontextprotocol.io). Not an official MCP SDK.
 > APIs will change until 1.0.
 
-libmcp is a portable C library for building MCP servers and clients. It targets
+libkamak is a portable C library for building MCP servers and clients. It targets
 protocol revision **2026-07-28** (stateless) and also supports **2025-11-25** peers
 (dual-era).
 
@@ -27,19 +27,19 @@ Design goals (see [docs/PLAN.md](docs/PLAN.md)):
 
 | Component | Header | Status |
 |---|---|---|
-| Status codes, strings, UTF-8 validation, allocators, arenas | `mcp/core.h` | done |
-| JSON read/build (strict RFC 8259 + I-JSON, limits) | `mcp/json.h` | done |
-| Server engine: discover, tools, resources, templates, prompts, completion, progress, logging, multi round-trip requests, `subscriptions/listen`, runtime list changes | `mcp/server.h` | done |
-| stdio transport | `mcp/stdio.h` | done |
-| Streamable HTTP: framework-neutral adapter and built-in HTTP/1.1 server | `mcp/http.h` | done |
-| Client engine: `_meta`, version retry, multi round-trip input callbacks, cache, `x-mcp-header`, subscriptions, cancellation; in-memory and stdio (process spawn) transports | `mcp/client.h`, `mcp/stdio.h` | done (P3) |
-| Streamable HTTP client on libcurl (optional), with a fallback to HTTP+SSE (2024-11-05) servers | `mcp/http_client.h` | done (P3; fallback P6) |
-| 2025-11-25 peers: server sessions (stdio, HTTP `Mcp-Session-Id`, GET stream), input requests as server-to-client requests, client era probe and `initialize` fallback, SSE resumption | `mcp/server.h`, `mcp/client.h`, `mcp/http.h` | done (P4) |
-| Authorization: resource server (Protected Resource Metadata, Bearer challenges, a verify callback); OAuth 2.1 client (discovery, PKCE, CIMD, Dynamic Client Registration, step-up, refresh, token store callbacks) on libcurl; loopback redirect helper and browser launcher | `mcp/auth.h`, `mcp/oauth.h` | done (P5), review pending |
-| OpenTelemetry trace context in `_meta` and extension `_meta` members; deprecated protocol features flagged at compile time (`MCP_DEPRECATED`) and at run time (`on_deprecation` hooks) | `mcp/protocol.h`, `mcp/server.h`, `mcp/client.h` | done (P6) |
-| Client driven from an external event loop: `mcp_client_poll_fds` reports the descriptors (or Windows handles) and the next deadline | `mcp/client.h` | done (P6) |
-| Server-side SSE stream resumption for sessions: with `sse_replay_bytes`, response streams and the session's GET stream keep their latest events and replay them on `Last-Event-ID` | `mcp/http.h` | done (P6) |
-| Tasks extension (`io.modelcontextprotocol/tasks`): tools that run as tasks, `tasks/get`, `tasks/update`, `tasks/cancel`, input requests, TTL expiry, principal binding; the client follows tasks to their result; `notifications/tasks` | `mcp/server.h`, `mcp/client.h` | done (P6) |
+| Status codes, strings, UTF-8 validation, allocators, arenas | `kamak/core.h` | done |
+| JSON read/build (strict RFC 8259 + I-JSON, limits) | `kamak/json.h` | done |
+| Server engine: discover, tools, resources, templates, prompts, completion, progress, logging, multi round-trip requests, `subscriptions/listen`, runtime list changes | `kamak/server.h` | done |
+| stdio transport | `kamak/stdio.h` | done |
+| Streamable HTTP: framework-neutral adapter and built-in HTTP/1.1 server | `kamak/http.h` | done |
+| Client engine: `_meta`, version retry, multi round-trip input callbacks, cache, `x-mcp-header`, subscriptions, cancellation; in-memory and stdio (process spawn) transports | `kamak/client.h`, `kamak/stdio.h` | done (P3) |
+| Streamable HTTP client on libcurl (optional), with a fallback to HTTP+SSE (2024-11-05) servers | `kamak/http_client.h` | done (P3; fallback P6) |
+| 2025-11-25 peers: server sessions (stdio, HTTP `Mcp-Session-Id`, GET stream), input requests as server-to-client requests, client era probe and `initialize` fallback, SSE resumption | `kamak/server.h`, `kamak/client.h`, `kamak/http.h` | done (P4) |
+| Authorization: resource server (Protected Resource Metadata, Bearer challenges, a verify callback); OAuth 2.1 client (discovery, PKCE, CIMD, Dynamic Client Registration, step-up, refresh, token store callbacks) on libcurl; loopback redirect helper and browser launcher | `kamak/auth.h`, `kamak/oauth.h` | done (P5), review pending |
+| OpenTelemetry trace context in `_meta` and extension `_meta` members; deprecated protocol features flagged at compile time (`KAMAK_DEPRECATED`) and at run time (`on_deprecation` hooks) | `kamak/protocol.h`, `kamak/server.h`, `kamak/client.h` | done (P6) |
+| Client driven from an external event loop: `kamak_client_poll_fds` reports the descriptors (or Windows handles) and the next deadline | `kamak/client.h` | done (P6) |
+| Server-side SSE stream resumption for sessions: with `sse_replay_bytes`, response streams and the session's GET stream keep their latest events and replay them on `Last-Event-ID` | `kamak/http.h` | done (P6) |
+| Tasks extension (`io.modelcontextprotocol/tasks`): tools that run as tasks, `tasks/get`, `tasks/update`, `tasks/cancel`, input requests, TTL expiry, principal binding; the client follows tasks to their result; `notifications/tasks` | `kamak/server.h`, `kamak/client.h` | done (P6) |
 
 Conformance with the [MCP conformance suite](https://github.com/modelcontextprotocol/conformance)
 (`tests/conformance/`, CI jobs `conformance` and `conformance-client`):
@@ -53,10 +53,10 @@ Conformance with the [MCP conformance suite](https://github.com/modelcontextprot
 ## Documentation
 
 - [User guide](docs/guide/README.md): building servers and clients, one feature at a time.
-- [API reference](https://aoreshkov.github.io/libmcp/) for `main`: every public declaration is
+- [API reference](https://aoreshkov.github.io/libkamak/) for `main`: every public declaration is
   documented in its header. To build it locally into `build/docs/html`:
   `mkdir -p build/docs && doxygen docs/api/Doxyfile`.
-- [Deploying a libmcp HTTP server](docs/DEPLOYMENT.md) behind a reverse proxy.
+- [Deploying a libkamak HTTP server](docs/DEPLOYMENT.md) behind a reverse proxy.
 - [Versioning and compatibility](docs/VERSIONING.md).
 
 ## Building
@@ -76,18 +76,18 @@ Other presets: `release`, `shared`, `asan` (ASan+UBSan), `tsan`, `msan`, `fuzz` 
 ### Using the library
 
 ```cmake
-find_package(mcp 0.1 REQUIRED)
-target_link_libraries(app PRIVATE mcp::mcp)
+find_package(kamak 0.1 REQUIRED)
+target_link_libraries(app PRIVATE kamak::kamak)
 ```
 
-or `pkg-config --cflags --libs mcp`.
+or `pkg-config --cflags --libs kamak`.
 
 ```c
-#include <mcp/mcp.h>
+#include <kamak/kamak.h>
 
-mcp_json_doc *doc = NULL;
-mcp_json_error err;
-if (mcp_json_parse(buf, len, NULL /* default limits */, NULL /* malloc */, &doc, &err) != MCP_OK) {
+kamak_json_doc *doc = NULL;
+kamak_json_error err;
+if (kamak_json_parse(buf, len, NULL /* default limits */, NULL /* malloc */, &doc, &err) != KAMAK_OK) {
     fprintf(stderr, "bad JSON at %zu: %s\n", err.offset, err.message);
 }
 ```
@@ -95,35 +95,35 @@ if (mcp_json_parse(buf, len, NULL /* default limits */, NULL /* malloc */, &doc,
 ### A server over HTTP
 
 ```c
-static mcp_status hello(mcp_call *call, void *user)
+static kamak_status hello(kamak_call *call, void *user)
 {
     (void)user;
-    return mcp_call_add_text(call, MCP_STR("Hello from C"));
+    return kamak_call_add_text(call, KAMAK_STR("Hello from C"));
 }
 
 int main(void)
 {
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    o.info.name = MCP_STR("hello");
-    o.info.version = MCP_STR("1.0.0");
-    mcp_server *srv = NULL;
-    if (mcp_server_create(&o, &srv) != MCP_OK) {
+    kamak_server_options o = KAMAK_SERVER_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("hello");
+    o.info.version = KAMAK_STR("1.0.0");
+    kamak_server *srv = NULL;
+    if (kamak_server_create(&o, &srv) != KAMAK_OK) {
         return 1;
     }
-    mcp_tool_def t = MCP_TOOL_DEF_INIT;
-    t.name = MCP_STR("hello");
+    kamak_tool_def t = KAMAK_TOOL_DEF_INIT;
+    t.name = KAMAK_STR("hello");
     t.fn = hello;
-    mcp_status st = mcp_server_add_tool(srv, &t);
-    if (st == MCP_OK) {
-        st = mcp_server_start(srv);
+    kamak_status st = kamak_server_add_tool(srv, &t);
+    if (st == KAMAK_OK) {
+        st = kamak_server_start(srv);
     }
-    mcp_http_server_options h = MCP_HTTP_SERVER_OPTIONS_INIT;
+    kamak_http_server_options h = KAMAK_HTTP_SERVER_OPTIONS_INIT;
     h.port = 3001; /* http://127.0.0.1:3001/mcp */
-    if (st == MCP_OK) {
-        st = mcp_http_serve(srv, &h);
+    if (st == KAMAK_OK) {
+        st = kamak_http_serve(srv, &h);
     }
-    mcp_server_destroy(srv);
-    return st == MCP_OK ? 0 : 1;
+    kamak_server_destroy(srv);
+    return st == KAMAK_OK ? 0 : 1;
 }
 ```
 
@@ -146,9 +146,9 @@ The self-contained ones also run as tests.
 
 ## Conventions
 
-- Fallible functions return `mcp_status` and are `MCP_NODISCARD`.
-- Strings are `mcp_str {ptr, len}` slices, UTF-8, validated on input.
-- Every allocation goes through an injectable `mcp_allocator`.
+- Fallible functions return `kamak_status` and are `KAMAK_NODISCARD`.
+- Strings are `kamak_str {ptr, len}` slices, UTF-8, validated on input.
+- Every allocation goes through an injectable `kamak_allocator`.
 - Option structs begin with `struct_size` and are initialised with `*_INIT` macros (ABI-stable growth).
 - No global state, no hidden threads: the engine never starts threads; the built-in HTTP
   server runs its event loop on the calling thread plus the worker threads you configure.
@@ -161,7 +161,7 @@ Vendored schemas live in [`spec/`](spec/) and are refreshed with `spec/update.sh
 ## Contributing and security
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and
-[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Report vulnerabilities [privately](https://github.com/aoreshkov/libmcp/security/advisories/new), never in public issues.
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Report vulnerabilities [privately](https://github.com/aoreshkov/libkamak/security/advisories/new), never in public issues.
 
 ## Licence
 

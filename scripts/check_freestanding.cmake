@@ -14,7 +14,7 @@
 #     listed one by one: the core parsers that live under transport/
 #     (http_parser, sse) are checked like the rest of the core.
 #
-# Together with the mcp_freestanding_check CMake target (-ffreestanding), this
+# Together with the kamak_freestanding_check CMake target (-ffreestanding), this
 # keeps a future freestanding/RTOS port possible.
 cmake_minimum_required(VERSION 3.25)
 
@@ -142,7 +142,7 @@ foreach(rel IN LISTS _files)
   string(REGEX MATCHALL "[^A-Za-z0-9_](${_forbidden})[ \t\r\n]*\\(" calls " ${code}")
   foreach(c IN LISTS calls)
     string(REGEX MATCH "(${_forbidden})" fn "${c}")
-    list(APPEND _bad "${rel}: direct call to ${fn}() (use mcp_allocator, the platform layer or core/str.c)")
+    list(APPEND _bad "${rel}: direct call to ${fn}() (use kamak_allocator, the platform layer or core/str.c)")
   endforeach()
 endforeach()
 

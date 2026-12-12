@@ -25,11 +25,11 @@ UTEST(crypto, blake2b_rfc7693_abc)
                "7d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923",
                expect, 64);
     uint8_t out[64];
-    mcp__blake2b h;
-    mcp__blake2b_init(&h, 64);
-    mcp__blake2b_update(&h, "a", 1);
-    mcp__blake2b_update(&h, "bc", 2); /* incremental == one shot */
-    mcp__blake2b_final(&h, out);
+    kamak__blake2b h;
+    kamak__blake2b_init(&h, 64);
+    kamak__blake2b_update(&h, "a", 1);
+    kamak__blake2b_update(&h, "bc", 2); /* incremental == one shot */
+    kamak__blake2b_final(&h, out);
     ASSERT_EQ(0, memcmp(out, expect, 64));
 }
 
@@ -62,19 +62,19 @@ UTEST(crypto, xchacha20_poly1305_vector_and_tamper)
     uint8_t ct[114];
     uint8_t tag[16];
     ASSERT_EQ((size_t)114, n);
-    mcp__aead_seal(ct, tag, key, nonce, ad, sizeof ad, (const uint8_t *)pt, n);
+    kamak__aead_seal(ct, tag, key, nonce, ad, sizeof ad, (const uint8_t *)pt, n);
     ASSERT_EQ(0, memcmp(ct, expect_ct, n));
     ASSERT_EQ(0, memcmp(tag, expect_tag, 16));
 
     uint8_t back[114];
-    ASSERT_TRUE(mcp__aead_open(back, tag, key, nonce, ad, sizeof ad, ct, n));
+    ASSERT_TRUE(kamak__aead_open(back, tag, key, nonce, ad, sizeof ad, ct, n));
     ASSERT_EQ(0, memcmp(back, pt, n));
 
     ct[7] ^= 1;
-    ASSERT_FALSE(mcp__aead_open(back, tag, key, nonce, ad, sizeof ad, ct, n));
+    ASSERT_FALSE(kamak__aead_open(back, tag, key, nonce, ad, sizeof ad, ct, n));
     ct[7] ^= 1;
     ad[0] ^= 1;
-    ASSERT_FALSE(mcp__aead_open(back, tag, key, nonce, ad, sizeof ad, ct, n));
+    ASSERT_FALSE(kamak__aead_open(back, tag, key, nonce, ad, sizeof ad, ct, n));
 }
 
 /* FIPS 180-4 examples, both padding cases and a multi-block message. */
@@ -96,7 +96,7 @@ UTEST(crypto, sha256_vectors)
     for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) {
         uint8_t want[32], got[32];
         hex_decode(v[i].hex, want, 32);
-        mcp__sha256(v[i].msg, strlen(v[i].msg), got);
+        kamak__sha256(v[i].msg, strlen(v[i].msg), got);
         ASSERT_EQ(0, memcmp(want, got, 32));
     }
 }
@@ -105,11 +105,11 @@ UTEST(crypto, ct_equal_and_wipe)
 {
     uint8_t a[5] = {1, 2, 3, 4, 5};
     uint8_t b[5] = {1, 2, 3, 4, 5};
-    ASSERT_TRUE(mcp__ct_equal(a, b, 5));
+    ASSERT_TRUE(kamak__ct_equal(a, b, 5));
     b[4] = 6;
-    ASSERT_FALSE(mcp__ct_equal(a, b, 5));
-    ASSERT_TRUE(mcp__ct_equal(a, b, 0));
-    mcp__wipe(a, sizeof a);
+    ASSERT_FALSE(kamak__ct_equal(a, b, 5));
+    ASSERT_TRUE(kamak__ct_equal(a, b, 0));
+    kamak__wipe(a, sizeof a);
     for (size_t i = 0; i < sizeof a; i++) {
         ASSERT_EQ(0, a[i]);
     }
@@ -134,18 +134,18 @@ UTEST(sort, heapsort_and_bsearch)
         values[i] = (int)(seed >> 16) % 1000;
         ptrs[i] = &values[i];
     }
-    mcp__sort_ptrs(ptrs, N, int_cmp, NULL);
+    kamak__sort_ptrs(ptrs, N, int_cmp, NULL);
     for (int i = 1; i < N; i++) {
         ASSERT_LE(*(const int *)ptrs[i - 1], *(const int *)ptrs[i]);
     }
     for (int i = 0; i < N; i++) {
-        size_t at = mcp__bsearch_ptrs(&values[i], ptrs, N, int_cmp, NULL);
+        size_t at = kamak__bsearch_ptrs(&values[i], ptrs, N, int_cmp, NULL);
         ASSERT_NE(SIZE_MAX, at);
         ASSERT_EQ(values[i], *(const int *)ptrs[at]);
     }
     int missing = 5000;
-    ASSERT_EQ(SIZE_MAX, mcp__bsearch_ptrs(&missing, ptrs, N, int_cmp, NULL));
-    mcp__sort_ptrs(ptrs, 0, int_cmp, NULL);
-    mcp__sort_ptrs(ptrs, 1, int_cmp, NULL);
-    ASSERT_EQ(SIZE_MAX, mcp__bsearch_ptrs(&missing, ptrs, 0, int_cmp, NULL));
+    ASSERT_EQ(SIZE_MAX, kamak__bsearch_ptrs(&missing, ptrs, N, int_cmp, NULL));
+    kamak__sort_ptrs(ptrs, 0, int_cmp, NULL);
+    kamak__sort_ptrs(ptrs, 1, int_cmp, NULL);
+    ASSERT_EQ(SIZE_MAX, kamak__bsearch_ptrs(&missing, ptrs, 0, int_cmp, NULL));
 }

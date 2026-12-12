@@ -2,8 +2,8 @@
 /*
  * Validates JSON documents against a definition in a vendored MCP schema.
  *
- *   mcp_schema_check --schema spec/2026-07-28/schema.json --def JSONRPCMessage FILE...
- *   mcp_schema_check --schema spec/2026-07-28/schema.json --examples spec/2026-07-28/examples
+ *   kamak_schema_check --schema spec/2026-07-28/schema.json --def JSONRPCMessage FILE...
+ *   kamak_schema_check --schema spec/2026-07-28/schema.json --examples spec/2026-07-28/examples
  *
  * With --examples, each file <dir>/<Definition>/<name>.json is validated against
  * <Definition>; this checks the validator against the official examples.
@@ -191,8 +191,8 @@ static bool check_examples(const schema_check *sc, const char *root, size_t *cou
 
 static int usage(void)
 {
-    (void)fputs("usage: mcp_schema_check --schema FILE --examples DIR\n"
-                "       mcp_schema_check --schema FILE --def NAME FILE...\n",
+    (void)fputs("usage: kamak_schema_check --schema FILE --examples DIR\n"
+                "       kamak_schema_check --schema FILE --def NAME FILE...\n",
                 stderr);
     return 2;
 }

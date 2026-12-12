@@ -15,8 +15,8 @@ typedef struct arena_block {
     unsigned char data[];
 } arena_block;
 
-struct mcp_arena {
-    const mcp_allocator *alloc;
+struct kamak_arena {
+    const kamak_allocator *alloc;
     arena_block *head;
     size_t block_size;
     size_t max_bytes;
@@ -31,21 +31,21 @@ static size_t arena_padding(const arena_block *b, size_t used, size_t align)
     return (size_t)(0u - (uintptr_t)(b->data + used)) & (align - 1);
 }
 
-static arena_block *arena_new_block(mcp_arena *a, size_t min_payload)
+static arena_block *arena_new_block(kamak_arena *a, size_t min_payload)
 {
     size_t payload = a->block_size > min_payload ? a->block_size : min_payload;
     size_t total;
-    if (mcp__add_overflow(payload, offsetof(arena_block, data), &total)) {
+    if (kamak__add_overflow(payload, offsetof(arena_block, data), &total)) {
         return NULL;
     }
     size_t new_footprint;
-    if (mcp__add_overflow(a->footprint, total, &new_footprint)) {
+    if (kamak__add_overflow(a->footprint, total, &new_footprint)) {
         return NULL;
     }
     if (a->max_bytes != 0 && new_footprint > a->max_bytes) {
         return NULL;
     }
-    arena_block *b = mcp__malloc(a->alloc, total);
+    arena_block *b = kamak__malloc(a->alloc, total);
     if (b == NULL) {
         return NULL;
     }
@@ -57,17 +57,17 @@ static arena_block *arena_new_block(mcp_arena *a, size_t min_payload)
     return b;
 }
 
-mcp_status mcp_arena_create(const mcp_allocator *alloc, size_t block_size, size_t max_bytes,
-                            mcp_arena **out)
+kamak_status kamak_arena_create(const kamak_allocator *alloc, size_t block_size, size_t max_bytes,
+                                kamak_arena **out)
 {
     if (out == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     *out = NULL;
-    alloc = mcp__alloc_or_default(alloc);
-    mcp_arena *a = mcp__malloc(alloc, sizeof *a);
+    alloc = kamak__alloc_or_default(alloc);
+    kamak_arena *a = kamak__malloc(alloc, sizeof *a);
     if (a == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     a->alloc = alloc;
     a->head = NULL;
@@ -75,39 +75,39 @@ mcp_status mcp_arena_create(const mcp_allocator *alloc, size_t block_size, size_
     a->max_bytes = max_bytes;
     a->footprint = 0;
     *out = a;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-static void arena_free_blocks(mcp_arena *a, arena_block *stop)
+static void arena_free_blocks(kamak_arena *a, arena_block *stop)
 {
     arena_block *b = a->head;
     while (b != stop) {
         arena_block *next = b->next;
         a->footprint -= b->size;
-        mcp__free(a->alloc, b);
+        kamak__free(a->alloc, b);
         b = next;
     }
     a->head = stop;
 }
 
-void mcp_arena_destroy(mcp_arena *arena)
+void kamak_arena_destroy(kamak_arena *arena)
 {
     if (arena == NULL) {
         return;
     }
     arena_free_blocks(arena, NULL);
-    mcp__free(arena->alloc, arena);
+    kamak__free(arena->alloc, arena);
 }
 
-void *mcp_arena_alloc(mcp_arena *arena, size_t size, size_t align)
+void *kamak_arena_alloc(kamak_arena *arena, size_t size, size_t align)
 {
     if (arena == NULL || size == 0) {
         return NULL;
     }
     if (align == 0) {
-        align = alignof(mcp__max_align_t);
+        align = alignof(kamak__max_align_t);
     }
-    if ((align & (align - 1)) != 0 || align > alignof(mcp__max_align_t)) {
+    if ((align & (align - 1)) != 0 || align > alignof(kamak__max_align_t)) {
         return NULL; /* not a power of two, or stricter than any type needs */
     }
 
@@ -116,15 +116,15 @@ void *mcp_arena_alloc(mcp_arena *arena, size_t size, size_t align)
         size_t payload_cap = b->size - offsetof(arena_block, data);
         size_t start;
         size_t end;
-        if (!mcp__add_overflow(b->used, arena_padding(b, b->used, align), &start) &&
-            !mcp__add_overflow(start, size, &end) && end <= payload_cap) {
+        if (!kamak__add_overflow(b->used, arena_padding(b, b->used, align), &start) &&
+            !kamak__add_overflow(start, size, &end) && end <= payload_cap) {
             b->used = end;
             return b->data + start;
         }
     }
 
     size_t payload; /* with room for the padding */
-    if (mcp__add_overflow(size, align - 1, &payload)) {
+    if (kamak__add_overflow(size, align - 1, &payload)) {
         return NULL;
     }
     b = arena_new_block(arena, payload);
@@ -136,17 +136,17 @@ void *mcp_arena_alloc(mcp_arena *arena, size_t size, size_t align)
     return b->data + pad;
 }
 
-mcp_str mcp_arena_strdup(mcp_arena *arena, mcp_str s)
+kamak_str kamak_arena_strdup(kamak_arena *arena, kamak_str s)
 {
-    mcp_str r = {NULL, 0};
+    kamak_str r = {NULL, 0};
     size_t n;
     if (s.ptr == NULL && s.len != 0) {
         return r;
     }
-    if (mcp__add_overflow(s.len, 1, &n)) {
+    if (kamak__add_overflow(s.len, 1, &n)) {
         return r;
     }
-    char *p = mcp_arena_alloc(arena, n, 1);
+    char *p = kamak_arena_alloc(arena, n, 1);
     if (p == NULL) {
         return r;
     }
@@ -159,7 +159,7 @@ mcp_str mcp_arena_strdup(mcp_arena *arena, mcp_str s)
     return r;
 }
 
-void mcp_arena_reset(mcp_arena *arena)
+void kamak_arena_reset(kamak_arena *arena)
 {
     if (arena == NULL || arena->head == NULL) {
         return;
@@ -173,7 +173,7 @@ void mcp_arena_reset(mcp_arena *arena)
     oldest->used = 0;
 }
 
-size_t mcp_arena_footprint(const mcp_arena *arena)
+size_t kamak_arena_footprint(const kamak_arena *arena)
 {
     return arena != NULL ? arena->footprint : 0;
 }

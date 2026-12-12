@@ -15,8 +15,8 @@
 #include <string.h>
 
 #include "atomic.h"
-#include "mcp/server.h"
-#include "mcp/stdio.h"
+#include "kamak/server.h"
+#include "kamak/stdio.h"
 #include "sys.h"
 #include "utest.h"
 
@@ -41,8 +41,8 @@
 enum { MAX_MSGS = 16, MSG_SIZE = 512 };
 
 typedef struct gate {
-    mcp__mutex mu;
-    mcp__cond cv;
+    kamak__mutex mu;
+    kamak__cond cv;
     bool hold;    /* the next message blocks until gate_open() */
     bool blocked; /* one is blocked */
     char msgs[MAX_MSGS][MSG_SIZE];
@@ -55,20 +55,20 @@ typedef struct gate {
 static void gate_init(gate *g)
 {
     memset(g, 0, sizeof *g);
-    mcp__mutex_init(&g->mu);
-    mcp__cond_init(&g->cv);
+    kamak__mutex_init(&g->mu);
+    kamak__cond_init(&g->cv);
 }
 
 static void gate_dispose(gate *g)
 {
-    mcp__cond_dispose(&g->cv);
-    mcp__mutex_dispose(&g->mu);
+    kamak__cond_dispose(&g->cv);
+    kamak__mutex_dispose(&g->mu);
 }
 
-static mcp_status gate_send(void *ctx, mcp_str message, unsigned flags)
+static kamak_status gate_send(void *ctx, kamak_str message, unsigned flags)
 {
     gate *g = ctx;
-    mcp__mutex_lock(&g->mu);
+    kamak__mutex_lock(&g->mu);
     g->sending++;
     if (g->count < MAX_MSGS) {
         size_t n = message.len < MSG_SIZE - 1 ? message.len : MSG_SIZE - 1;
@@ -79,155 +79,155 @@ static mcp_status gate_send(void *ctx, mcp_str message, unsigned flags)
     if (g->hold) {
         g->hold = false;
         g->blocked = true;
-        mcp__cond_broadcast(&g->cv);
+        kamak__cond_broadcast(&g->cv);
         while (g->blocked) {
-            mcp__cond_wait(&g->cv, &g->mu);
+            kamak__cond_wait(&g->cv, &g->mu);
         }
     }
     g->sending--;
-    mcp__mutex_unlock(&g->mu);
-    return MCP_OK;
+    kamak__mutex_unlock(&g->mu);
+    return KAMAK_OK;
 }
 
 static void gate_done(void *ctx)
 {
     gate *g = ctx;
-    mcp__mutex_lock(&g->mu);
+    kamak__mutex_lock(&g->mu);
     g->done++;
-    mcp__mutex_unlock(&g->mu);
+    kamak__mutex_unlock(&g->mu);
 }
 
 static void gate_hold(gate *g)
 {
-    mcp__mutex_lock(&g->mu);
+    kamak__mutex_lock(&g->mu);
     g->hold = true;
-    mcp__mutex_unlock(&g->mu);
+    kamak__mutex_unlock(&g->mu);
 }
 
 /* Waits until a message is blocked. */
 static void gate_wait(gate *g)
 {
-    mcp__mutex_lock(&g->mu);
+    kamak__mutex_lock(&g->mu);
     while (!g->blocked) {
-        mcp__cond_wait(&g->cv, &g->mu);
+        kamak__cond_wait(&g->cv, &g->mu);
     }
-    mcp__mutex_unlock(&g->mu);
+    kamak__mutex_unlock(&g->mu);
 }
 
 static void gate_open(gate *g)
 {
-    mcp__mutex_lock(&g->mu);
+    kamak__mutex_lock(&g->mu);
     g->blocked = false;
-    mcp__cond_broadcast(&g->cv);
-    mcp__mutex_unlock(&g->mu);
+    kamak__cond_broadcast(&g->cv);
+    kamak__mutex_unlock(&g->mu);
 }
 
 static size_t gate_count(gate *g)
 {
-    mcp__mutex_lock(&g->mu);
+    kamak__mutex_lock(&g->mu);
     size_t n = g->count;
-    mcp__mutex_unlock(&g->mu);
+    kamak__mutex_unlock(&g->mu);
     return n;
 }
 
 static size_t gate_done_count(gate *g)
 {
-    mcp__mutex_lock(&g->mu);
+    kamak__mutex_lock(&g->mu);
     size_t n = g->done;
-    mcp__mutex_unlock(&g->mu);
+    kamak__mutex_unlock(&g->mu);
     return n;
 }
 
 /* Gives another thread time to do what it should not. */
 static void pause_ms(uint32_t ms)
 {
-    mcp__mutex mu;
-    mcp__cond cv;
-    mcp__mutex_init(&mu);
-    mcp__cond_init(&cv);
-    mcp__mutex_lock(&mu);
-    uint64_t end = mcp__mono_ms() + ms;
-    for (uint64_t now = mcp__mono_ms(); now < end; now = mcp__mono_ms()) {
-        mcp__cond_timedwait(&cv, &mu, (uint32_t)(end - now));
+    kamak__mutex mu;
+    kamak__cond cv;
+    kamak__mutex_init(&mu);
+    kamak__cond_init(&cv);
+    kamak__mutex_lock(&mu);
+    uint64_t end = kamak__mono_ms() + ms;
+    for (uint64_t now = kamak__mono_ms(); now < end; now = kamak__mono_ms()) {
+        kamak__cond_timedwait(&cv, &mu, (uint32_t)(end - now));
     }
-    mcp__mutex_unlock(&mu);
-    mcp__cond_dispose(&cv);
-    mcp__mutex_dispose(&mu);
+    kamak__mutex_unlock(&mu);
+    kamak__cond_dispose(&cv);
+    kamak__mutex_dispose(&mu);
 }
 
 /* ---- Server ---------------------------------------------------------------- */
 
-static mcp_status h_echo(mcp_call *call, void *user)
+static kamak_status h_echo(kamak_call *call, void *user)
 {
-    mcp__atomic *calls = user;
-    mcp__atomic_add(calls, 1);
-    return mcp_call_add_text(call, MCP_STR("ok"));
+    kamak__atomic *calls = user;
+    kamak__atomic_add(calls, 1);
+    return kamak_call_add_text(call, KAMAK_STR("ok"));
 }
 
-static mcp_call *g_task_call;
+static kamak_call *g_task_call;
 
-static mcp_status h_task(mcp_call *call, void *user)
+static kamak_status h_task(kamak_call *call, void *user)
 {
     (void)user;
     g_task_call = call;
-    return mcp_call_create_task(call) == MCP_OK ? MCP_PENDING : MCP_ERR_INTERNAL;
+    return kamak_call_create_task(call) == KAMAK_OK ? KAMAK_PENDING : KAMAK_ERR_INTERNAL;
 }
 
-static mcp__atomic g_echo_calls;
+static kamak__atomic g_echo_calls;
 
-static mcp_server *server(void)
+static kamak_server *server(void)
 {
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    o.info.name = MCP_STR("t");
-    o.info.version = MCP_STR("1");
-    o.list_changed = MCP_LIST_TOOLS;
+    kamak_server_options o = KAMAK_SERVER_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("t");
+    o.info.version = KAMAK_STR("1");
+    o.list_changed = KAMAK_LIST_TOOLS;
     o.resource_updates = true;
-    mcp_task_options to = MCP_TASK_OPTIONS_INIT;
+    kamak_task_options to = KAMAK_TASK_OPTIONS_INIT;
     o.tasks = &to;
-    mcp__atomic_store(&g_echo_calls, 0);
-    mcp_server *srv = NULL;
-    if (mcp_server_create(&o, &srv) != MCP_OK) {
+    kamak__atomic_store(&g_echo_calls, 0);
+    kamak_server *srv = NULL;
+    if (kamak_server_create(&o, &srv) != KAMAK_OK) {
         return NULL;
     }
-    mcp_tool_def t = MCP_TOOL_DEF_INIT;
-    t.name = MCP_STR("echo");
+    kamak_tool_def t = KAMAK_TOOL_DEF_INIT;
+    t.name = KAMAK_STR("echo");
     t.fn = h_echo;
     t.user = &g_echo_calls;
-    mcp_tool_def bg = MCP_TOOL_DEF_INIT;
-    bg.name = MCP_STR("bg");
+    kamak_tool_def bg = KAMAK_TOOL_DEF_INIT;
+    bg.name = KAMAK_STR("bg");
     bg.fn = h_task;
-    bg.task_support = MCP_TASK_OPTIONAL;
-    if (mcp_server_add_tool(srv, &t) != MCP_OK || mcp_server_add_tool(srv, &bg) != MCP_OK ||
-        mcp_server_start(srv) != MCP_OK) {
-        mcp_server_destroy(srv);
+    bg.task_support = KAMAK_TASK_OPTIONAL;
+    if (kamak_server_add_tool(srv, &t) != KAMAK_OK || kamak_server_add_tool(srv, &bg) != KAMAK_OK ||
+        kamak_server_start(srv) != KAMAK_OK) {
+        kamak_server_destroy(srv);
         return NULL;
     }
     return srv;
 }
 
-static mcp_status send_msg(mcp_server *srv, mcp_session *s, mcp_conn *conn, gate *g,
-                           const char *json)
+static kamak_status send_msg(kamak_server *srv, kamak_session *s, kamak_conn *conn, gate *g,
+                             const char *json)
 {
-    mcp_inbound in = MCP_INBOUND_INIT;
-    in.message = mcp_str_from_cstr(json);
+    kamak_inbound in = KAMAK_INBOUND_INIT;
+    in.message = kamak_str_from_cstr(json);
     in.session = s;
     in.conn = conn;
-    mcp_sink sink = {gate_send, gate_done, g};
-    return mcp_server_dispatch(srv, &in, &sink);
+    kamak_sink sink = {gate_send, gate_done, g};
+    return kamak_server_dispatch(srv, &in, &sink);
 }
 
 /* ---- What the other threads do --------------------------------------------- */
 
 static void notify_tools(void *arg)
 {
-    (void)mcp_server_notify_list_changed(arg, MCP_LIST_TOOLS);
+    (void)kamak_server_notify_list_changed(arg, KAMAK_LIST_TOOLS);
 }
 
 typedef struct end_ctx {
-    mcp_session *s;
+    kamak_session *s;
     gate *g;
     bool destroy; /* the session; else clear its sink */
-    mcp__atomic over;
+    kamak__atomic over;
     size_t sending; /* calls of the sink still running when it was over */
 } end_ctx;
 
@@ -235,14 +235,14 @@ static void end_sink(void *arg)
 {
     end_ctx *e = arg;
     if (e->destroy) {
-        mcp_session_destroy(e->s);
+        kamak_session_destroy(e->s);
     } else {
-        mcp_session_set_sink(e->s, NULL);
+        kamak_session_set_sink(e->s, NULL);
     }
-    mcp__mutex_lock(&e->g->mu);
+    kamak__mutex_lock(&e->g->mu);
     e->sending = e->g->sending;
-    mcp__mutex_unlock(&e->g->mu);
-    mcp__atomic_store(&e->over, 1);
+    kamak__mutex_unlock(&e->g->mu);
+    kamak__atomic_store(&e->over, 1);
 }
 
 /* ---- Sessions -------------------------------------------------------------- */
@@ -251,50 +251,50 @@ UTEST(notify, blocked_session_sink)
 {
     static const bool destroy[] = {false, true};
     for (size_t i = 0; i < 2; i++) {
-        mcp_server *srv = server();
+        kamak_server *srv = server();
         ASSERT_TRUE(srv != NULL);
-        mcp_session *s = NULL;
-        ASSERT_EQ(MCP_OK, mcp_session_create(srv, &s));
+        kamak_session *s = NULL;
+        ASSERT_EQ(KAMAK_OK, kamak_session_create(srv, &s));
         gate notes;
         gate replies;
         gate_init(&notes);
         gate_init(&replies);
-        mcp_sink sink = {gate_send, NULL, &notes};
-        mcp_session_set_sink(s, &sink);
-        ASSERT_EQ(MCP_OK, send_msg(srv, s, NULL, &replies, INITIALIZE));
-        ASSERT_EQ(MCP_OK, send_msg(srv, s, NULL, &replies, INITIALIZED));
+        kamak_sink sink = {gate_send, NULL, &notes};
+        kamak_session_set_sink(s, &sink);
+        ASSERT_EQ(KAMAK_OK, send_msg(srv, s, NULL, &replies, INITIALIZE));
+        ASSERT_EQ(KAMAK_OK, send_msg(srv, s, NULL, &replies, INITIALIZED));
 
-        mcp__thread sender;
+        kamak__thread sender;
         gate_hold(&notes);
-        ASSERT_EQ(MCP_OK, mcp__thread_create(&sender, notify_tools, srv));
+        ASSERT_EQ(KAMAK_OK, kamak__thread_create(&sender, notify_tools, srv));
         gate_wait(&notes);
         /* The session goes on. */
-        EXPECT_TRUE(mcp_session_is_active(s));
-        EXPECT_EQ(MCP_OK, send_msg(srv, s, NULL, &replies, PING));
+        EXPECT_TRUE(kamak_session_is_active(s));
+        EXPECT_EQ(KAMAK_OK, send_msg(srv, s, NULL, &replies, PING));
         EXPECT_EQ((size_t)2, gate_count(&replies));
-        EXPECT_EQ(MCP_OK, mcp_server_notify_list_changed(srv, MCP_LIST_TOOLS));
+        EXPECT_EQ(KAMAK_OK, kamak_server_notify_list_changed(srv, KAMAK_LIST_TOOLS));
         EXPECT_EQ((size_t)2, gate_count(&notes));
 
         /* Only who ends the sink waits for it. */
-        end_ctx e = {s, &notes, destroy[i], MCP__ATOMIC_INIT(0), 0};
-        mcp__thread ender;
-        ASSERT_EQ(MCP_OK, mcp__thread_create(&ender, end_sink, &e));
+        end_ctx e = {s, &notes, destroy[i], KAMAK__ATOMIC_INIT(0), 0};
+        kamak__thread ender;
+        ASSERT_EQ(KAMAK_OK, kamak__thread_create(&ender, end_sink, &e));
         pause_ms(30);
-        EXPECT_EQ(0, mcp__atomic_load(&e.over));
+        EXPECT_EQ(0, kamak__atomic_load(&e.over));
         gate_open(&notes);
-        mcp__thread_join(&ender);
-        mcp__thread_join(&sender);
+        kamak__thread_join(&ender);
+        kamak__thread_join(&sender);
         EXPECT_EQ((size_t)0, e.sending);
-        EXPECT_EQ(MCP_OK, mcp_server_notify_list_changed(srv, MCP_LIST_TOOLS));
+        EXPECT_EQ(KAMAK_OK, kamak_server_notify_list_changed(srv, KAMAK_LIST_TOOLS));
         EXPECT_EQ((size_t)2, gate_count(&notes));
         if (!destroy[i]) {
-            mcp_session_set_sink(s, &sink);
-            mcp_session_set_sink(s, &sink);
-            EXPECT_EQ(MCP_OK, mcp_server_notify_list_changed(srv, MCP_LIST_TOOLS));
+            kamak_session_set_sink(s, &sink);
+            kamak_session_set_sink(s, &sink);
+            EXPECT_EQ(KAMAK_OK, kamak_server_notify_list_changed(srv, KAMAK_LIST_TOOLS));
             EXPECT_EQ((size_t)3, gate_count(&notes));
-            mcp_session_destroy(s);
+            kamak_session_destroy(s);
         }
-        mcp_server_destroy(srv);
+        kamak_server_destroy(srv);
         gate_dispose(&notes);
         gate_dispose(&replies);
     }
@@ -302,68 +302,68 @@ UTEST(notify, blocked_session_sink)
 
 /* Sinks come and go while other threads notify (exercised by the tsan preset). */
 typedef struct race_ctx {
-    mcp_server *srv;
-    mcp__atomic stop;
+    kamak_server *srv;
+    kamak__atomic stop;
 } race_ctx;
 
 static void race_notify(void *arg)
 {
     race_ctx *r = arg;
-    while (mcp__atomic_load(&r->stop) == 0) {
-        (void)mcp_server_notify_list_changed(r->srv, MCP_LIST_TOOLS);
+    while (kamak__atomic_load(&r->stop) == 0) {
+        (void)kamak_server_notify_list_changed(r->srv, KAMAK_LIST_TOOLS);
     }
 }
 
 typedef struct race_sink {
-    mcp__atomic live; /* 0: must not be called */
-    mcp__atomic bad;
-    mcp__atomic calls;
+    kamak__atomic live; /* 0: must not be called */
+    kamak__atomic bad;
+    kamak__atomic calls;
 } race_sink;
 
-static mcp_status race_send(void *ctx, mcp_str message, unsigned flags)
+static kamak_status race_send(void *ctx, kamak_str message, unsigned flags)
 {
     (void)message;
     (void)flags;
     race_sink *r = ctx;
-    mcp__atomic_add(&r->calls, 1);
-    if (mcp__atomic_load(&r->live) == 0) {
-        mcp__atomic_add(&r->bad, 1);
+    kamak__atomic_add(&r->calls, 1);
+    if (kamak__atomic_load(&r->live) == 0) {
+        kamak__atomic_add(&r->bad, 1);
     }
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 UTEST(notify, session_sinks_replaced_during_sends)
 {
-    mcp_server *srv = server();
+    kamak_server *srv = server();
     ASSERT_TRUE(srv != NULL);
-    mcp_session *s = NULL;
-    ASSERT_EQ(MCP_OK, mcp_session_create(srv, &s));
+    kamak_session *s = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_session_create(srv, &s));
     gate replies;
     gate_init(&replies);
-    ASSERT_EQ(MCP_OK, send_msg(srv, s, NULL, &replies, INITIALIZE));
-    race_ctx r = {srv, MCP__ATOMIC_INIT(0)};
-    mcp__thread th[2];
-    ASSERT_EQ(MCP_OK, mcp__thread_create(&th[0], race_notify, &r));
-    ASSERT_EQ(MCP_OK, mcp__thread_create(&th[1], race_notify, &r));
+    ASSERT_EQ(KAMAK_OK, send_msg(srv, s, NULL, &replies, INITIALIZE));
+    race_ctx r = {srv, KAMAK__ATOMIC_INIT(0)};
+    kamak__thread th[2];
+    ASSERT_EQ(KAMAK_OK, kamak__thread_create(&th[0], race_notify, &r));
+    ASSERT_EQ(KAMAK_OK, kamak__thread_create(&th[1], race_notify, &r));
     race_sink sinks[2];
     memset(sinks, 0, sizeof sinks);
-    for (int i = 0; i < 2000 || mcp__atomic_load(&sinks[0].calls) < 1000; i++) {
+    for (int i = 0; i < 2000 || kamak__atomic_load(&sinks[0].calls) < 1000; i++) {
         race_sink *cur = &sinks[i % 2];
-        mcp__atomic_store(&cur->live, 1);
-        mcp_sink sink = {race_send, NULL, cur};
-        mcp_session_set_sink(s, &sink);
-        mcp__atomic_store(&sinks[1 - i % 2].live, 0); /* replaced: not called again */
+        kamak__atomic_store(&cur->live, 1);
+        kamak_sink sink = {race_send, NULL, cur};
+        kamak_session_set_sink(s, &sink);
+        kamak__atomic_store(&sinks[1 - i % 2].live, 0); /* replaced: not called again */
     }
-    mcp_session_destroy(s);
-    mcp__atomic_store(&sinks[0].live, 0);
-    mcp__atomic_store(&sinks[1].live, 0);
-    mcp__atomic_store(&r.stop, 1);
-    mcp__thread_join(&th[0]);
-    mcp__thread_join(&th[1]);
-    EXPECT_EQ(0, mcp__atomic_load(&sinks[0].bad));
-    EXPECT_EQ(0, mcp__atomic_load(&sinks[1].bad));
+    kamak_session_destroy(s);
+    kamak__atomic_store(&sinks[0].live, 0);
+    kamak__atomic_store(&sinks[1].live, 0);
+    kamak__atomic_store(&r.stop, 1);
+    kamak__thread_join(&th[0]);
+    kamak__thread_join(&th[1]);
+    EXPECT_EQ(0, kamak__atomic_load(&sinks[0].bad));
+    EXPECT_EQ(0, kamak__atomic_load(&sinks[1].bad));
     gate_dispose(&replies);
-    mcp_server_destroy(srv);
+    kamak_server_destroy(srv);
 }
 
 /* ---- Subscriptions --------------------------------------------------------- */
@@ -372,56 +372,56 @@ UTEST(notify, blocked_subscription_sink)
 {
     static const bool graceful[] = {true, false};
     for (size_t i = 0; i < 2; i++) {
-        mcp_server *srv = server();
+        kamak_server *srv = server();
         ASSERT_TRUE(srv != NULL);
-        mcp_conn *conn = NULL;
-        ASSERT_EQ(MCP_OK, mcp_conn_create(srv, &conn));
+        kamak_conn *conn = NULL;
+        ASSERT_EQ(KAMAK_OK, kamak_conn_create(srv, &conn));
         gate g;
         gate_init(&g);
-        ASSERT_EQ(MCP_PENDING, send_msg(srv, NULL, conn, &g,
-                                        LISTEN("{\"toolsListChanged\":true,"
-                                               "\"resourceSubscriptions\":[\"test://a\"]}")));
+        ASSERT_EQ(KAMAK_PENDING, send_msg(srv, NULL, conn, &g,
+                                          LISTEN("{\"toolsListChanged\":true,"
+                                                 "\"resourceSubscriptions\":[\"test://a\"]}")));
         ASSERT_EQ((size_t)1, gate_count(&g));
 
-        mcp__thread sender;
+        kamak__thread sender;
         gate_hold(&g);
-        ASSERT_EQ(MCP_OK, mcp__thread_create(&sender, notify_tools, srv));
+        ASSERT_EQ(KAMAK_OK, kamak__thread_create(&sender, notify_tools, srv));
         gate_wait(&g);
-        EXPECT_EQ(MCP_OK, mcp_server_notify_resource_updated(srv, MCP_STR("test://a")));
+        EXPECT_EQ(KAMAK_OK, kamak_server_notify_resource_updated(srv, KAMAK_STR("test://a")));
         EXPECT_EQ((size_t)3, gate_count(&g));
 
         /* Ending it does not wait, but the exchange is over only after the send. */
         if (graceful[i]) {
-            mcp_server_end_subscriptions(srv);
+            kamak_server_end_subscriptions(srv);
         } else {
-            mcp_conn_cancel_all(conn);
+            kamak_conn_cancel_all(conn);
         }
-        EXPECT_EQ(MCP_OK, mcp_server_notify_resource_updated(srv, MCP_STR("test://a")));
+        EXPECT_EQ(KAMAK_OK, kamak_server_notify_resource_updated(srv, KAMAK_STR("test://a")));
         EXPECT_EQ((size_t)3, gate_count(&g));
         EXPECT_EQ((size_t)0, gate_done_count(&g));
-        EXPECT_EQ((size_t)1, mcp_server_subscription_count(srv));
-        EXPECT_EQ((size_t)1, mcp_conn_inflight(conn));
+        EXPECT_EQ((size_t)1, kamak_server_subscription_count(srv));
+        EXPECT_EQ((size_t)1, kamak_conn_inflight(conn));
         gate_open(&g);
-        mcp__thread_join(&sender);
+        kamak__thread_join(&sender);
         EXPECT_EQ((size_t)1, g.done);
-        EXPECT_EQ((size_t)0, mcp_server_subscription_count(srv));
-        EXPECT_EQ((size_t)0, mcp_conn_inflight(conn));
+        EXPECT_EQ((size_t)0, kamak_server_subscription_count(srv));
+        EXPECT_EQ((size_t)0, kamak_conn_inflight(conn));
         ASSERT_EQ(graceful[i] ? (size_t)4 : (size_t)3, g.count);
         if (graceful[i]) {
-            EXPECT_EQ((unsigned)MCP_SINK_FINAL, g.flags[3]);
+            EXPECT_EQ((unsigned)KAMAK_SINK_FINAL, g.flags[3]);
             EXPECT_TRUE(strstr(g.msgs[3], "\"id\":\"s1\",\"result\":") != NULL);
         }
-        mcp_conn_destroy(conn);
-        mcp_server_destroy(srv);
+        kamak_conn_destroy(conn);
+        kamak_server_destroy(srv);
         gate_dispose(&g);
     }
 }
 
 typedef struct listen_ctx {
-    mcp_server *srv;
-    mcp_conn *conn;
+    kamak_server *srv;
+    kamak_conn *conn;
     gate *g;
-    mcp_status st;
+    kamak_status st;
 } listen_ctx;
 
 static void listen_thread(void *arg)
@@ -432,78 +432,78 @@ static void listen_thread(void *arg)
 
 UTEST(notify, subscription_cancelled_while_it_is_acknowledged)
 {
-    mcp_server *srv = server();
+    kamak_server *srv = server();
     ASSERT_TRUE(srv != NULL);
-    mcp_conn *conn = NULL;
-    ASSERT_EQ(MCP_OK, mcp_conn_create(srv, &conn));
+    kamak_conn *conn = NULL;
+    ASSERT_EQ(KAMAK_OK, kamak_conn_create(srv, &conn));
     gate g;
     gate_init(&g);
     gate_hold(&g);
-    listen_ctx l = {srv, conn, &g, MCP_OK};
-    mcp__thread th;
-    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, listen_thread, &l));
+    listen_ctx l = {srv, conn, &g, KAMAK_OK};
+    kamak__thread th;
+    ASSERT_EQ(KAMAK_OK, kamak__thread_create(&th, listen_thread, &l));
     gate_wait(&g);
-    mcp_conn_destroy(conn);
+    kamak_conn_destroy(conn);
     EXPECT_EQ((size_t)0, gate_done_count(&g));
     gate_open(&g);
-    mcp__thread_join(&th);
-    EXPECT_EQ(MCP_PENDING, l.st);
+    kamak__thread_join(&th);
+    EXPECT_EQ(KAMAK_PENDING, l.st);
     EXPECT_EQ((size_t)1, g.done);
-    EXPECT_EQ((size_t)0, mcp_server_subscription_count(srv));
-    EXPECT_EQ(MCP_OK, mcp_server_notify_list_changed(srv, MCP_LIST_TOOLS));
+    EXPECT_EQ((size_t)0, kamak_server_subscription_count(srv));
+    EXPECT_EQ(KAMAK_OK, kamak_server_notify_list_changed(srv, KAMAK_LIST_TOOLS));
     EXPECT_EQ((size_t)1, g.count); /* the acknowledgement */
-    mcp_server_destroy(srv);
+    kamak_server_destroy(srv);
     gate_dispose(&g);
 }
 
 static void set_message(void *arg)
 {
-    if (mcp_call_set_task_message(arg, MCP_STR("halfway")) != MCP_OK) {
+    if (kamak_call_set_task_message(arg, KAMAK_STR("halfway")) != KAMAK_OK) {
         g_task_call = NULL;
     }
 }
 
 UTEST(notify, task_states_stay_in_order)
 {
-    mcp_server *srv = server();
+    kamak_server *srv = server();
     ASSERT_TRUE(srv != NULL);
     gate replies;
     gate g;
     gate_init(&replies);
     gate_init(&g);
-    ASSERT_EQ(MCP_OK, send_msg(srv, NULL, NULL, &replies,
-                               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
-                               "\"params\":{" META ",\"name\":\"bg\"}}"));
+    ASSERT_EQ(KAMAK_OK, send_msg(srv, NULL, NULL, &replies,
+                                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+                                 "\"params\":{" META ",\"name\":\"bg\"}}"));
     ASSERT_EQ((size_t)1, replies.count);
     const char *id = strstr(replies.msgs[0], "\"taskId\":\"");
     ASSERT_TRUE(id != NULL);
     id += strlen("\"taskId\":\"");
     char msg[1024];
     (void)snprintf(msg, sizeof msg, LISTEN("{\"taskIds\":[\"%.32s\"]}"), id);
-    ASSERT_EQ(MCP_PENDING, send_msg(srv, NULL, NULL, &g, msg));
+    ASSERT_EQ(KAMAK_PENDING, send_msg(srv, NULL, NULL, &g, msg));
     ASSERT_EQ((size_t)2, gate_count(&g)); /* acknowledged, working */
 
-    mcp__thread th;
+    kamak__thread th;
     gate_hold(&g);
-    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, set_message, g_task_call));
+    ASSERT_EQ(KAMAK_OK, kamak__thread_create(&th, set_message, g_task_call));
     gate_wait(&g);
     (void)snprintf(msg, sizeof msg,
                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/cancel\",\"params\":{" META
                    ",\"taskId\":\"%.32s\"}}",
                    id);
-    EXPECT_EQ(MCP_OK, send_msg(srv, NULL, NULL, &replies, msg));
+    EXPECT_EQ(KAMAK_OK, send_msg(srv, NULL, NULL, &replies, msg));
     EXPECT_EQ((size_t)3, gate_count(&g)); /* left to the thread that is sending */
     gate_open(&g);
-    mcp__thread_join(&th);
+    kamak__thread_join(&th);
     ASSERT_TRUE(g_task_call != NULL);
     ASSERT_EQ((size_t)4, g.count);
     EXPECT_TRUE(strstr(g.msgs[2], "\"status\":\"working\"") != NULL);
     EXPECT_TRUE(strstr(g.msgs[2], "\"statusMessage\":\"halfway\"") != NULL);
     EXPECT_TRUE(strstr(g.msgs[3], "\"status\":\"cancelled\"") != NULL);
-    mcp_call_complete(g_task_call, MCP_ERR_CANCELLED);
-    mcp_server_end_subscriptions(srv);
+    kamak_call_complete(g_task_call, KAMAK_ERR_CANCELLED);
+    kamak_server_end_subscriptions(srv);
     EXPECT_EQ((size_t)1, g.done);
-    mcp_server_destroy(srv);
+    kamak_server_destroy(srv);
     gate_dispose(&g);
     gate_dispose(&replies);
 }
@@ -514,17 +514,17 @@ typedef struct pipe_io {
     gate out; /* one message for each write, newlines too */
     const char *in;
     bool eof;
-    mcp_server *srv;
-    mcp_status st;
-    mcp__atomic over;
+    kamak_server *srv;
+    kamak_status st;
+    kamak__atomic over;
 } pipe_io;
 
-static mcp_status pipe_read(void *user, void *buf, size_t cap, size_t *got)
+static kamak_status pipe_read(void *user, void *buf, size_t cap, size_t *got)
 {
     pipe_io *p = user;
-    mcp__mutex_lock(&p->out.mu);
+    kamak__mutex_lock(&p->out.mu);
     while (p->in == NULL && !p->eof) {
-        mcp__cond_wait(&p->out.cv, &p->out.mu);
+        kamak__cond_wait(&p->out.cv, &p->out.mu);
     }
     *got = 0;
     if (p->in != NULL) {
@@ -532,34 +532,34 @@ static mcp_status pipe_read(void *user, void *buf, size_t cap, size_t *got)
         memcpy(buf, p->in, *got);
         p->in = NULL;
     }
-    mcp__mutex_unlock(&p->out.mu);
-    return MCP_OK;
+    kamak__mutex_unlock(&p->out.mu);
+    return KAMAK_OK;
 }
 
-static mcp_status pipe_write(void *user, const void *buf, size_t len)
+static kamak_status pipe_write(void *user, const void *buf, size_t len)
 {
     pipe_io *p = user;
-    return gate_send(&p->out, (mcp_str){buf, len}, 0);
+    return gate_send(&p->out, (kamak_str){buf, len}, 0);
 }
 
 static void pipe_feed(pipe_io *p, const char *in)
 {
-    mcp__mutex_lock(&p->out.mu);
+    kamak__mutex_lock(&p->out.mu);
     p->in = in;
     p->eof = in == NULL;
-    mcp__cond_broadcast(&p->out.cv);
-    mcp__mutex_unlock(&p->out.mu);
+    kamak__cond_broadcast(&p->out.cv);
+    kamak__mutex_unlock(&p->out.mu);
 }
 
 static void serve(void *arg)
 {
     pipe_io *p = arg;
-    mcp_stdio_options o = MCP_STDIO_OPTIONS_INIT;
+    kamak_stdio_options o = KAMAK_STDIO_OPTIONS_INIT;
     o.read_fn = pipe_read;
     o.write_fn = pipe_write;
     o.io_user = p;
-    p->st = mcp_stdio_serve(p->srv, &o);
-    mcp__atomic_store(&p->over, 1);
+    p->st = kamak_stdio_serve(p->srv, &o);
+    kamak__atomic_store(&p->over, 1);
 }
 
 /* Waits up to 10 s for n writes. */
@@ -578,37 +578,37 @@ UTEST(notify, blocked_stdout)
     gate_init(&p.out);
     p.srv = server();
     ASSERT_TRUE(p.srv != NULL);
-    mcp__thread th;
-    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, serve, &p));
+    kamak__thread th;
+    ASSERT_EQ(KAMAK_OK, kamak__thread_create(&th, serve, &p));
     pipe_feed(&p, INITIALIZE "\n" INITIALIZED "\n");
     ASSERT_TRUE(pipe_written(&p, 2));
 
     /* Requests are still read while a notification is being written. */
-    mcp__thread sender;
+    kamak__thread sender;
     gate_hold(&p.out);
-    ASSERT_EQ(MCP_OK, mcp__thread_create(&sender, notify_tools, p.srv));
+    ASSERT_EQ(KAMAK_OK, kamak__thread_create(&sender, notify_tools, p.srv));
     gate_wait(&p.out);
     pipe_feed(&p, CALL_ECHO "\n");
-    for (int i = 0; i < 2000 && mcp__atomic_load(&g_echo_calls) == 0; i++) {
+    for (int i = 0; i < 2000 && kamak__atomic_load(&g_echo_calls) == 0; i++) {
         pause_ms(5);
     }
-    EXPECT_EQ(1, mcp__atomic_load(&g_echo_calls));
+    EXPECT_EQ(1, kamak__atomic_load(&g_echo_calls));
     EXPECT_EQ((size_t)3, gate_count(&p.out)); /* its response waits */
     gate_open(&p.out);
-    mcp__thread_join(&sender);
+    kamak__thread_join(&sender);
     ASSERT_TRUE(pipe_written(&p, 6));
 
     /* The input ends while a notification is being written. */
     gate_hold(&p.out);
-    ASSERT_EQ(MCP_OK, mcp__thread_create(&sender, notify_tools, p.srv));
+    ASSERT_EQ(KAMAK_OK, kamak__thread_create(&sender, notify_tools, p.srv));
     gate_wait(&p.out);
     pipe_feed(&p, NULL);
     pause_ms(30);
-    EXPECT_EQ(0, mcp__atomic_load(&p.over));
+    EXPECT_EQ(0, kamak__atomic_load(&p.over));
     gate_open(&p.out);
-    mcp__thread_join(&sender);
-    mcp__thread_join(&th);
-    EXPECT_EQ(MCP_OK, p.st);
+    kamak__thread_join(&sender);
+    kamak__thread_join(&th);
+    EXPECT_EQ(KAMAK_OK, p.st);
     ASSERT_EQ((size_t)8, p.out.count);
     EXPECT_TRUE(strstr(p.out.msgs[2], "notifications/tools/list_changed") != NULL);
     EXPECT_TRUE(strstr(p.out.msgs[4], "\"id\":3,") != NULL);
@@ -616,6 +616,6 @@ UTEST(notify, blocked_stdout)
     for (size_t i = 1; i < p.out.count; i += 2) {
         EXPECT_STREQ("\n", p.out.msgs[i]);
     }
-    mcp_server_destroy(p.srv);
+    kamak_server_destroy(p.srv);
     gate_dispose(&p.out);
 }

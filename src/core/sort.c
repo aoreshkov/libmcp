@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "sort.h"
 
-static void sift_down(const void **a, size_t start, size_t end, mcp__ptr_cmp cmp, void *ctx)
+static void sift_down(const void **a, size_t start, size_t end, kamak__ptr_cmp cmp, void *ctx)
 {
     size_t root = start;
     for (;;) {
@@ -22,7 +22,7 @@ static void sift_down(const void **a, size_t start, size_t end, mcp__ptr_cmp cmp
     }
 }
 
-void mcp__sort_ptrs(const void **items, size_t n, mcp__ptr_cmp cmp, void *ctx)
+void kamak__sort_ptrs(const void **items, size_t n, kamak__ptr_cmp cmp, void *ctx)
 {
     if (n < 2) {
         return;
@@ -38,8 +38,8 @@ void mcp__sort_ptrs(const void **items, size_t n, mcp__ptr_cmp cmp, void *ctx)
     }
 }
 
-size_t mcp__bsearch_ptrs(const void *key, const void *const *items, size_t n, mcp__ptr_cmp cmp,
-                         void *ctx)
+size_t kamak__bsearch_ptrs(const void *key, const void *const *items, size_t n, kamak__ptr_cmp cmp,
+                           void *ctx)
 {
     size_t lo = 0;
     size_t hi = n;

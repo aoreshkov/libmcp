@@ -25,7 +25,7 @@ expect DiscoverResultResponse result:DiscoverResult
       "resources": {},
       "tools": {}
     },
-    "instructions": "Example server for libmcp.",
+    "instructions": "Example server for libkamak.",
     "ttlMs": 0,
     "cacheScope": "private",
     "resultType": "complete",
@@ -155,7 +155,7 @@ expect DiscoverResultResponse
       "resources": {},
       "tools": {}
     },
-    "instructions": "Example server for libmcp.",
+    "instructions": "Example server for libkamak.",
     "ttlMs": 0,
     "cacheScope": "private",
     "resultType": "complete",
@@ -519,7 +519,7 @@ expect ReadResourceResultResponse result:ReadResourceResult
       {
         "uri": "info://server",
         "mimeType": "text/plain",
-        "text": "libmcp example server"
+        "text": "libkamak example server"
       }
     ],
     "ttlMs": 0,

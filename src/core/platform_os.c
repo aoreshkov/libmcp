@@ -21,32 +21,32 @@
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #  include <stdlib.h>
 #  include <time.h>
-#  define MCP__HAVE_ARC4RANDOM 1
+#  define KAMAK__HAVE_ARC4RANDOM 1
 #else
 #  include <errno.h>
 #  include <sys/random.h>
 #  include <time.h>
 #endif
 
-mcp_status mcp__os_random(void *buf, size_t n)
+kamak_status kamak__os_random(void *buf, size_t n)
 {
     if (buf == NULL && n != 0) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
 #if defined(_WIN32)
     unsigned char *p = buf;
     while (n > 0) {
         ULONG chunk = n > 0x7fffffffu ? 0x7fffffffu : (ULONG)n;
         if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, p, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
-            return MCP_ERR_IO;
+            return KAMAK_ERR_IO;
         }
         p += chunk;
         n -= chunk;
     }
-    return MCP_OK;
-#elif defined(MCP__HAVE_ARC4RANDOM)
+    return KAMAK_OK;
+#elif defined(KAMAK__HAVE_ARC4RANDOM)
     arc4random_buf(buf, n);
-    return MCP_OK;
+    return KAMAK_OK;
 #else
     unsigned char *p = buf;
     while (n > 0) {
@@ -55,16 +55,16 @@ mcp_status mcp__os_random(void *buf, size_t n)
             if (errno == EINTR) {
                 continue;
             }
-            return MCP_ERR_IO;
+            return KAMAK_ERR_IO;
         }
         p += (size_t)got;
         n -= (size_t)got;
     }
-    return MCP_OK;
+    return KAMAK_OK;
 #endif
 }
 
-uint64_t mcp__os_time_ms(void)
+uint64_t kamak__os_time_ms(void)
 {
 #if defined(_WIN32)
     FILETIME ft;
@@ -80,7 +80,7 @@ uint64_t mcp__os_time_ms(void)
 #endif
 }
 
-uint64_t mcp__os_mono_ms(void)
+uint64_t kamak__os_mono_ms(void)
 {
 #if defined(_WIN32)
     return (uint64_t)GetTickCount64();

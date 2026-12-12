@@ -12,7 +12,7 @@ Rules:
   (see `src/core/json_yyjson.c`), never by editing vendored sources.
 - yyjson is compiled with internal linkage, so it never clashes with an application's own copy.
 - Monocypher is compiled into `src/core/crypto_monocypher.c` with every external symbol renamed
-  to `mcp__crypto_*` by `src/core/monocypher_prefix.h`, regenerated with
+  to `kamak__crypto_*` by `src/core/monocypher_prefix.h`, regenerated with
   `cmake -P scripts/gen_monocypher_prefix.cmake` after an update.
 - Updates follow [docs/DEPENDENCIES.md](../docs/DEPENDENCIES.md): bump in a dedicated PR,
   update this table and `NOTICE`, and run the full sanitizer and fuzz matrix.

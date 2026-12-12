@@ -7,41 +7,41 @@
  * the engine uses them only on cold paths (request registration, cancellation).
  * Freestanding-clean: no OS calls.
  */
-#ifndef MCP_ATOMIC_H
-#define MCP_ATOMIC_H
+#ifndef KAMAK_ATOMIC_H
+#define KAMAK_ATOMIC_H
 
 #include "internal.h"
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #  include <intrin.h>
-typedef struct mcp__atomic {
+typedef struct kamak__atomic {
     volatile long v;
-} mcp__atomic;
+} kamak__atomic;
 
-static inline long mcp__atomic_load(const mcp__atomic *a)
+static inline long kamak__atomic_load(const kamak__atomic *a)
 {
     /* A read-modify-write of 0 is a sequentially consistent load. */
     return _InterlockedOr((volatile long *)&a->v, 0);
 }
-static inline void mcp__atomic_store(mcp__atomic *a, long value)
+static inline void kamak__atomic_store(kamak__atomic *a, long value)
 {
     (void)_InterlockedExchange(&a->v, value);
 }
 /* Returns the new value. */
-static inline long mcp__atomic_add(mcp__atomic *a, long delta)
+static inline long kamak__atomic_add(kamak__atomic *a, long delta)
 {
     return _InterlockedExchangeAdd(&a->v, delta) + delta;
 }
 /* Returns the previous value. */
-static inline long mcp__atomic_exchange(mcp__atomic *a, long value)
+static inline long kamak__atomic_exchange(kamak__atomic *a, long value)
 {
     return _InterlockedExchange(&a->v, value);
 }
-static inline bool mcp__atomic_cas(mcp__atomic *a, long expected, long desired)
+static inline bool kamak__atomic_cas(kamak__atomic *a, long expected, long desired)
 {
     return _InterlockedCompareExchange(&a->v, desired, expected) == expected;
 }
-static inline void mcp__cpu_relax(void)
+static inline void kamak__cpu_relax(void)
 {
 #  if defined(_M_X64) || defined(_M_IX86)
     _mm_pause();
@@ -50,32 +50,32 @@ static inline void mcp__cpu_relax(void)
 #  endif
 }
 #elif defined(__GNUC__) || defined(__clang__)
-typedef struct mcp__atomic {
+typedef struct kamak__atomic {
     long v;
-} mcp__atomic;
+} kamak__atomic;
 
-static inline long mcp__atomic_load(const mcp__atomic *a)
+static inline long kamak__atomic_load(const kamak__atomic *a)
 {
     return __atomic_load_n(&a->v, __ATOMIC_SEQ_CST);
 }
-static inline void mcp__atomic_store(mcp__atomic *a, long value)
+static inline void kamak__atomic_store(kamak__atomic *a, long value)
 {
     __atomic_store_n(&a->v, value, __ATOMIC_SEQ_CST);
 }
-static inline long mcp__atomic_add(mcp__atomic *a, long delta)
+static inline long kamak__atomic_add(kamak__atomic *a, long delta)
 {
     return __atomic_add_fetch(&a->v, delta, __ATOMIC_SEQ_CST);
 }
-static inline long mcp__atomic_exchange(mcp__atomic *a, long value)
+static inline long kamak__atomic_exchange(kamak__atomic *a, long value)
 {
     return __atomic_exchange_n(&a->v, value, __ATOMIC_SEQ_CST);
 }
-static inline bool mcp__atomic_cas(mcp__atomic *a, long expected, long desired)
+static inline bool kamak__atomic_cas(kamak__atomic *a, long expected, long desired)
 {
     return __atomic_compare_exchange_n(&a->v, &expected, desired, false, __ATOMIC_SEQ_CST,
                                        __ATOMIC_SEQ_CST);
 }
-static inline void mcp__cpu_relax(void)
+static inline void kamak__cpu_relax(void)
 {
 #  if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
@@ -84,31 +84,31 @@ static inline void mcp__cpu_relax(void)
 #  endif
 }
 #else
-#  error "libmcp needs GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
+#  error "libkamak needs GCC/Clang __atomic builtins or MSVC Interlocked intrinsics"
 #endif
 
-#define MCP__ATOMIC_INIT(x) {(x)}
+#define KAMAK__ATOMIC_INIT(x) {(x)}
 
 /* Test-and-test-and-set spinlock for very short critical sections. */
-typedef struct mcp__spinlock {
-    mcp__atomic locked;
-} mcp__spinlock;
+typedef struct kamak__spinlock {
+    kamak__atomic locked;
+} kamak__spinlock;
 
-static inline void mcp__spin_lock(mcp__spinlock *l)
+static inline void kamak__spin_lock(kamak__spinlock *l)
 {
     for (;;) {
-        if (mcp__atomic_exchange(&l->locked, 1) == 0) {
+        if (kamak__atomic_exchange(&l->locked, 1) == 0) {
             return;
         }
-        while (mcp__atomic_load(&l->locked) != 0) {
-            mcp__cpu_relax();
+        while (kamak__atomic_load(&l->locked) != 0) {
+            kamak__cpu_relax();
         }
     }
 }
 
-static inline void mcp__spin_unlock(mcp__spinlock *l)
+static inline void kamak__spin_unlock(kamak__spinlock *l)
 {
-    mcp__atomic_store(&l->locked, 0);
+    kamak__atomic_store(&l->locked, 0);
 }
 
-#endif /* MCP_ATOMIC_H */
+#endif /* KAMAK_ATOMIC_H */

@@ -1,5 +1,5 @@
 {
-  "name": "libmcp-conformance",
+  "name": "libkamak-conformance",
   "private": true,
   "description": "Pins the MCP conformance suite used by CI (npm ci --ignore-scripts).",
   "license": "Apache-2.0",

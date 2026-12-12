@@ -5,8 +5,8 @@
  * Include after defining _POSIX_C_SOURCE (POSIX, plus _DARWIN_C_SOURCE on
  * Apple) or WIN32_LEAN_AND_MEAN.
  */
-#ifndef MCP_TRANSPORT_SYS_H
-#define MCP_TRANSPORT_SYS_H
+#ifndef KAMAK_TRANSPORT_SYS_H
+#define KAMAK_TRANSPORT_SYS_H
 
 #include "internal.h"
 #include "platform.h"
@@ -28,120 +28,120 @@
 #endif
 
 #if defined(_WIN32)
-typedef struct mcp__mutex {
+typedef struct kamak__mutex {
     SRWLOCK lock;
-} mcp__mutex;
-typedef struct mcp__cond {
+} kamak__mutex;
+typedef struct kamak__cond {
     CONDITION_VARIABLE cond;
-} mcp__cond;
+} kamak__cond;
 /* Must stay in place (not be moved or freed) until joined. */
-typedef struct mcp__thread {
+typedef struct kamak__thread {
     HANDLE handle;
     void (*fn)(void *);
     void *arg;
-} mcp__thread;
+} kamak__thread;
 
-static inline void mcp__mutex_init(mcp__mutex *m)
+static inline void kamak__mutex_init(kamak__mutex *m)
 {
     InitializeSRWLock(&m->lock);
 }
-static inline void mcp__mutex_dispose(mcp__mutex *m)
+static inline void kamak__mutex_dispose(kamak__mutex *m)
 {
     (void)m;
 }
-static inline void mcp__mutex_lock(mcp__mutex *m)
+static inline void kamak__mutex_lock(kamak__mutex *m)
 {
     AcquireSRWLockExclusive(&m->lock);
 }
-static inline void mcp__mutex_unlock(mcp__mutex *m)
+static inline void kamak__mutex_unlock(kamak__mutex *m)
 {
     ReleaseSRWLockExclusive(&m->lock);
 }
-static inline void mcp__cond_init(mcp__cond *c)
+static inline void kamak__cond_init(kamak__cond *c)
 {
     InitializeConditionVariable(&c->cond);
 }
-static inline void mcp__cond_dispose(mcp__cond *c)
+static inline void kamak__cond_dispose(kamak__cond *c)
 {
     (void)c;
 }
-static inline void mcp__cond_wait(mcp__cond *c, mcp__mutex *m)
+static inline void kamak__cond_wait(kamak__cond *c, kamak__mutex *m)
 {
     SleepConditionVariableSRW(&c->cond, &m->lock, INFINITE, 0);
 }
 /* Waits at most ms milliseconds (spurious wake-ups possible). */
-static inline void mcp__cond_timedwait(mcp__cond *c, mcp__mutex *m, uint32_t ms)
+static inline void kamak__cond_timedwait(kamak__cond *c, kamak__mutex *m, uint32_t ms)
 {
     SleepConditionVariableSRW(&c->cond, &m->lock, ms, 0);
 }
-static inline void mcp__cond_signal(mcp__cond *c)
+static inline void kamak__cond_signal(kamak__cond *c)
 {
     WakeConditionVariable(&c->cond);
 }
-static inline void mcp__cond_broadcast(mcp__cond *c)
+static inline void kamak__cond_broadcast(kamak__cond *c)
 {
     WakeAllConditionVariable(&c->cond);
 }
 
-static unsigned __stdcall mcp__thread_trampoline(void *p)
+static unsigned __stdcall kamak__thread_trampoline(void *p)
 {
-    const mcp__thread *t = p;
+    const kamak__thread *t = p;
     t->fn(t->arg);
     return 0;
 }
 
-static inline mcp_status mcp__thread_create(mcp__thread *t, void (*fn)(void *), void *arg)
+static inline kamak_status kamak__thread_create(kamak__thread *t, void (*fn)(void *), void *arg)
 {
     t->fn = fn;
     t->arg = arg;
-    uintptr_t h = _beginthreadex(NULL, 0, mcp__thread_trampoline, t, 0, NULL);
+    uintptr_t h = _beginthreadex(NULL, 0, kamak__thread_trampoline, t, 0, NULL);
     if (h == 0) {
-        return MCP_ERR_IO;
+        return KAMAK_ERR_IO;
     }
     t->handle = (HANDLE)h;
-    return MCP_OK;
+    return KAMAK_OK;
 }
-static inline void mcp__thread_join(mcp__thread *t)
+static inline void kamak__thread_join(kamak__thread *t)
 {
     WaitForSingleObject(t->handle, INFINITE);
     CloseHandle(t->handle);
 }
 #else
-typedef struct mcp__mutex {
+typedef struct kamak__mutex {
     pthread_mutex_t lock;
-} mcp__mutex;
-typedef struct mcp__cond {
+} kamak__mutex;
+typedef struct kamak__cond {
     pthread_cond_t cond;
 #  if !defined(__APPLE__)
     clockid_t clock; /* the clock of timed waits' absolute deadlines */
 #  endif
-} mcp__cond;
+} kamak__cond;
 /* Must stay in place (not be moved or freed) until joined. */
-typedef struct mcp__thread {
+typedef struct kamak__thread {
     pthread_t handle;
     void (*fn)(void *);
     void *arg;
-} mcp__thread;
+} kamak__thread;
 
-static inline void mcp__mutex_init(mcp__mutex *m)
+static inline void kamak__mutex_init(kamak__mutex *m)
 {
     pthread_mutex_init(&m->lock, NULL);
 }
-static inline void mcp__mutex_dispose(mcp__mutex *m)
+static inline void kamak__mutex_dispose(kamak__mutex *m)
 {
     pthread_mutex_destroy(&m->lock);
 }
-static inline void mcp__mutex_lock(mcp__mutex *m)
+static inline void kamak__mutex_lock(kamak__mutex *m)
 {
     pthread_mutex_lock(&m->lock);
 }
-static inline void mcp__mutex_unlock(mcp__mutex *m)
+static inline void kamak__mutex_unlock(kamak__mutex *m)
 {
     pthread_mutex_unlock(&m->lock);
 }
 /* Timed waits use the monotonic clock where the condvar can, so a wall-clock
  * step does not stretch them; macOS waits for a relative time instead. */
-static inline void mcp__cond_init(mcp__cond *c)
+static inline void kamak__cond_init(kamak__cond *c)
 {
 #  if defined(__APPLE__)
     pthread_cond_init(&c->cond, NULL);
@@ -160,16 +160,16 @@ static inline void mcp__cond_init(mcp__cond *c)
     pthread_cond_init(&c->cond, NULL);
 #  endif
 }
-static inline void mcp__cond_dispose(mcp__cond *c)
+static inline void kamak__cond_dispose(kamak__cond *c)
 {
     pthread_cond_destroy(&c->cond);
 }
-static inline void mcp__cond_wait(mcp__cond *c, mcp__mutex *m)
+static inline void kamak__cond_wait(kamak__cond *c, kamak__mutex *m)
 {
     pthread_cond_wait(&c->cond, &m->lock);
 }
 /* Waits at most ms milliseconds (spurious wake-ups possible). */
-static inline void mcp__cond_timedwait(mcp__cond *c, mcp__mutex *m, uint32_t ms)
+static inline void kamak__cond_timedwait(kamak__cond *c, kamak__mutex *m, uint32_t ms)
 {
 #  if defined(__APPLE__)
     struct timespec rel = {(time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L};
@@ -189,37 +189,38 @@ static inline void mcp__cond_timedwait(mcp__cond *c, mcp__mutex *m, uint32_t ms)
     (void)pthread_cond_timedwait(&c->cond, &m->lock, &ts);
 #  endif
 }
-static inline void mcp__cond_signal(mcp__cond *c)
+static inline void kamak__cond_signal(kamak__cond *c)
 {
     pthread_cond_signal(&c->cond);
 }
-static inline void mcp__cond_broadcast(mcp__cond *c)
+static inline void kamak__cond_broadcast(kamak__cond *c)
 {
     pthread_cond_broadcast(&c->cond);
 }
 
-static void *mcp__thread_trampoline(void *p)
+static void *kamak__thread_trampoline(void *p)
 {
-    const mcp__thread *t = p;
+    const kamak__thread *t = p;
     t->fn(t->arg);
     return NULL;
 }
 
-static inline mcp_status mcp__thread_create(mcp__thread *t, void (*fn)(void *), void *arg)
+static inline kamak_status kamak__thread_create(kamak__thread *t, void (*fn)(void *), void *arg)
 {
     t->fn = fn;
     t->arg = arg;
-    return pthread_create(&t->handle, NULL, mcp__thread_trampoline, t) == 0 ? MCP_OK : MCP_ERR_IO;
+    return pthread_create(&t->handle, NULL, kamak__thread_trampoline, t) == 0 ? KAMAK_OK
+                                                                              : KAMAK_ERR_IO;
 }
-static inline void mcp__thread_join(mcp__thread *t)
+static inline void kamak__thread_join(kamak__thread *t)
 {
     (void)pthread_join(t->handle, NULL);
 }
 #endif
 
-static inline uint64_t mcp__mono_ms(void)
+static inline uint64_t kamak__mono_ms(void)
 {
-    return mcp__os_mono_ms();
+    return kamak__os_mono_ms();
 }
 
-#endif /* MCP_TRANSPORT_SYS_H */
+#endif /* KAMAK_TRANSPORT_SYS_H */

@@ -1,19 +1,19 @@
-# libmcp user guide
+# libkamak user guide
 
-This guide explains how to build MCP servers and clients with libmcp, one
-feature at a time. The [API reference](https://aoreshkov.github.io/libmcp/)
+This guide explains how to build MCP servers and clients with libkamak, one
+feature at a time. The [API reference](https://aoreshkov.github.io/libkamak/)
 (built with Doxygen from the headers of `main`) lists every function and
 option. The
 [examples](../../examples) are complete programs.
 
 The guide follows the protocol revision **2026-07-28**, where every request
-stands on its own. libmcp also serves and talks to peers of the earlier,
+stands on its own. libkamak also serves and talks to peers of the earlier,
 session-based revisions (2025-03-26 to 2025-11-25) with the same code; the
 chapters point out where the two differ.
 
 ## Chapters
 
-1. [Getting started](getting-started.md): build and link libmcp, a first
+1. [Getting started](getting-started.md): build and link libkamak, a first
    server and a first client, and the conventions every header follows.
 2. [Servers](server.md): tools, resources, resource templates, prompts and
    completions; results and errors; progress, cancellation and deferred
@@ -35,16 +35,16 @@ chapters point out where the two differ.
 8. [Authorization](authorization.md): protecting an HTTP server with OAuth
    bearer tokens, and authorizing a client in the browser.
 9. [JSON](json.md): reading requests and results, and building values.
-10. [Operating libmcp](operations.md): threads, memory and limits, scaling
+10. [Operating libkamak](operations.md): threads, memory and limits, scaling
     out, observability, deprecated protocol features, and versioning.
 
 Running an HTTP server in production has its own document:
-[Deploying a libmcp HTTP server](../DEPLOYMENT.md).
+[Deploying a libkamak HTTP server](../DEPLOYMENT.md).
 
 ## The code in this guide
 
 Every C block in these chapters is compiled by the test build with the
-project's warnings (see `cmake/McpGuideSnippets.cmake`), so it matches the
+project's warnings (see `cmake/KamakGuideSnippets.cmake`), so it matches the
 API of this version. The blocks of one chapter form one C file in which
-`mcp/mcp.h` and the standard headers are already included; error handling is
+`kamak/kamak.h` and the standard headers are already included; error handling is
 complete but kept short.

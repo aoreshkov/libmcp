@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <string.h>
 
-#include "mcp/mcp.h"
+#include "kamak/kamak.h"
 #include "utest.h"
 
 static bool valid(const char *s, size_t n)
 {
-    mcp_str v = {s, n};
-    return mcp_utf8_valid(v);
+    kamak_str v = {s, n};
+    return kamak_utf8_valid(v);
 }
 
 #define VALID(lit) valid(lit, sizeof(lit) - 1)

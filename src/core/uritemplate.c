@@ -13,24 +13,24 @@ typedef enum tmpl_op {
 } tmpl_op;
 
 typedef struct tmpl_var {
-    mcp_str name;
+    kamak_str name;
     uint32_t max_len; /* prefix modifier, in characters; 0 = none */
 } tmpl_var;
 
 typedef struct tmpl_part {
     bool is_expr;
-    mcp_str literal;
+    kamak_str literal;
     tmpl_op op;
     size_t first_var;
     size_t var_count;
 } tmpl_part;
 
-struct mcp__uritemplate {
-    const mcp_allocator *alloc;
+struct kamak__uritemplate {
+    const kamak_allocator *alloc;
     char *text;
     tmpl_part *parts;
     size_t part_count;
-    tmpl_var vars[MCP__URITEMPLATE_MAX_VARS];
+    tmpl_var vars[KAMAK__URITEMPLATE_MAX_VARS];
     size_t var_count;
 };
 
@@ -120,7 +120,8 @@ static char op_separator(tmpl_op op)
 
 /* ---- Compilation ---------------------------------------------------------- */
 
-static mcp_status parse_expression(mcp__uritemplate *t, const char *s, size_t len, tmpl_part *part)
+static kamak_status parse_expression(kamak__uritemplate *t, const char *s, size_t len,
+                                     tmpl_part *part)
 {
     size_t i = 0;
     part->is_expr = true;
@@ -153,7 +154,7 @@ static mcp_status parse_expression(mcp__uritemplate *t, const char *s, size_t le
         case '!':
         case '@':
         case '|':
-            return MCP_ERR_UNSUPPORTED; /* reserved for future operator extensions */
+            return KAMAK_ERR_UNSUPPORTED; /* reserved for future operator extensions */
         default:
             break;
         }
@@ -183,21 +184,21 @@ static mcp_status parse_expression(mcp__uritemplate *t, const char *s, size_t le
             }
         }
         if (i == start || prev_dot) {
-            return MCP_ERR_PARSE;
+            return KAMAK_ERR_PARSE;
         }
-        if (t->var_count == MCP__URITEMPLATE_MAX_VARS) {
-            return MCP_ERR_LIMIT_EXCEEDED;
+        if (t->var_count == KAMAK__URITEMPLATE_MAX_VARS) {
+            return KAMAK_ERR_LIMIT_EXCEEDED;
         }
         tmpl_var *v = &t->vars[t->var_count];
-        v->name = (mcp_str){s + start, i - start};
+        v->name = (kamak_str){s + start, i - start};
         v->max_len = 0;
         for (size_t k = 0; k < t->var_count; k++) {
-            if (mcp_str_eq(t->vars[k].name, v->name)) {
-                return MCP_ERR_DUPLICATE_KEY;
+            if (kamak_str_eq(t->vars[k].name, v->name)) {
+                return KAMAK_ERR_DUPLICATE_KEY;
             }
         }
         if (i < len && s[i] == '*') {
-            return MCP_ERR_UNSUPPORTED;
+            return KAMAK_ERR_UNSUPPORTED;
         }
         if (i < len && s[i] == ':') {
             i++;
@@ -209,7 +210,7 @@ static mcp_status parse_expression(mcp__uritemplate *t, const char *s, size_t le
                 digits++;
             }
             if (digits == 0 || n == 0 || (i < len && is_digit((unsigned char)s[i]))) {
-                return MCP_ERR_PARSE;
+                return KAMAK_ERR_PARSE;
             }
             v->max_len = n;
         }
@@ -218,12 +219,12 @@ static mcp_status parse_expression(mcp__uritemplate *t, const char *s, size_t le
             break;
         }
         if (s[i] != ',') {
-            return MCP_ERR_PARSE;
+            return KAMAK_ERR_PARSE;
         }
         i++;
     }
     part->var_count = t->var_count - part->first_var;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
 static bool literal_char_ok(unsigned char c)
@@ -250,37 +251,37 @@ static bool literal_char_ok(unsigned char c)
     }
 }
 
-mcp_status mcp__uritemplate_compile(const mcp_allocator *alloc, mcp_str tmpl,
-                                    mcp__uritemplate **out)
+kamak_status kamak__uritemplate_compile(const kamak_allocator *alloc, kamak_str tmpl,
+                                        kamak__uritemplate **out)
 {
     if (out == NULL || (tmpl.ptr == NULL && tmpl.len != 0)) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     *out = NULL;
     if (tmpl.len == 0) {
-        return MCP_ERR_PARSE;
+        return KAMAK_ERR_PARSE;
     }
-    if (!mcp_utf8_valid(tmpl)) {
-        return MCP_ERR_INVALID_UTF8;
+    if (!kamak_utf8_valid(tmpl)) {
+        return KAMAK_ERR_INVALID_UTF8;
     }
-    mcp__uritemplate *t = mcp__calloc(alloc, 1, sizeof *t);
+    kamak__uritemplate *t = kamak__calloc(alloc, 1, sizeof *t);
     if (t == NULL) {
-        return MCP_ERR_NO_MEMORY;
+        return KAMAK_ERR_NO_MEMORY;
     }
     t->alloc = alloc;
-    t->text = mcp__malloc(alloc, tmpl.len);
+    t->text = kamak__malloc(alloc, tmpl.len);
     /* A template of n bytes has at most n parts. */
-    t->parts = mcp__calloc(alloc, tmpl.len, sizeof *t->parts);
+    t->parts = kamak__calloc(alloc, tmpl.len, sizeof *t->parts);
     if (t->text == NULL || t->parts == NULL) {
-        mcp__uritemplate_free(t);
-        return MCP_ERR_NO_MEMORY;
+        kamak__uritemplate_free(t);
+        return KAMAK_ERR_NO_MEMORY;
     }
     memcpy(t->text, tmpl.ptr, tmpl.len);
 
     const char *s = t->text;
     size_t i = 0;
-    mcp_status st = MCP_OK;
-    while (i < tmpl.len && st == MCP_OK) {
+    kamak_status st = KAMAK_OK;
+    while (i < tmpl.len && st == KAMAK_OK) {
         tmpl_part *part = &t->parts[t->part_count];
         if (s[i] == '{') {
             size_t close = i + 1;
@@ -288,7 +289,7 @@ mcp_status mcp__uritemplate_compile(const mcp_allocator *alloc, mcp_str tmpl,
                 close++;
             }
             if (close == tmpl.len || s[close] != '}') {
-                st = MCP_ERR_PARSE;
+                st = KAMAK_ERR_PARSE;
                 break;
             }
             st = parse_expression(t, s + i + 1, close - i - 1, part);
@@ -300,59 +301,59 @@ mcp_status mcp__uritemplate_compile(const mcp_allocator *alloc, mcp_str tmpl,
                 if (c == '%') {
                     if (i + 2 >= tmpl.len || !is_hex((unsigned char)s[i + 1]) ||
                         !is_hex((unsigned char)s[i + 2])) {
-                        st = MCP_ERR_PARSE;
+                        st = KAMAK_ERR_PARSE;
                         break;
                     }
                     i += 3;
                     continue;
                 }
                 if (!literal_char_ok(c)) {
-                    st = MCP_ERR_PARSE;
+                    st = KAMAK_ERR_PARSE;
                     break;
                 }
                 i++;
             }
             part->is_expr = false;
-            part->literal = (mcp_str){s + start, i - start};
+            part->literal = (kamak_str){s + start, i - start};
         }
         t->part_count++;
     }
-    if (st != MCP_OK) {
-        mcp__uritemplate_free(t);
+    if (st != KAMAK_OK) {
+        kamak__uritemplate_free(t);
         return st;
     }
     *out = t;
-    return MCP_OK;
+    return KAMAK_OK;
 }
 
-void mcp__uritemplate_free(mcp__uritemplate *t)
+void kamak__uritemplate_free(kamak__uritemplate *t)
 {
     if (t == NULL) {
         return;
     }
-    mcp__free(t->alloc, t->parts);
-    mcp__free(t->alloc, t->text);
-    mcp__free(t->alloc, t);
+    kamak__free(t->alloc, t->parts);
+    kamak__free(t->alloc, t->text);
+    kamak__free(t->alloc, t);
 }
 
-size_t mcp__uritemplate_var_count(const mcp__uritemplate *t)
+size_t kamak__uritemplate_var_count(const kamak__uritemplate *t)
 {
     return t->var_count;
 }
 
-mcp_str mcp__uritemplate_var_name(const mcp__uritemplate *t, size_t i)
+kamak_str kamak__uritemplate_var_name(const kamak__uritemplate *t, size_t i)
 {
-    MCP__ASSERT(i < t->var_count);
+    KAMAK__ASSERT(i < t->var_count);
     return t->vars[i].name;
 }
 
 /* ---- Matching ----------------------------------------------------------------- */
 
 typedef struct match_ctx {
-    const mcp__uritemplate *t;
+    const kamak__uritemplate *t;
     const char *uri;
     size_t len;
-    mcp__uri_var *vars;
+    kamak__uri_var *vars;
     uint32_t budget;
 } match_ctx;
 
@@ -383,7 +384,7 @@ static void undefine_from(match_ctx *m, const tmpl_part *p, size_t k)
 {
     for (; k < p->var_count; k++) {
         m->vars[p->first_var + k].defined = false;
-        m->vars[p->first_var + k].value = (mcp_str){NULL, 0};
+        m->vars[p->first_var + k].value = (kamak_str){NULL, 0};
     }
 }
 
@@ -396,7 +397,7 @@ static bool match_item(match_ctx *m, size_t part, size_t k, size_t pos)
     m->budget--;
     const tmpl_part *p = &m->t->parts[part];
     const tmpl_var *var = &m->t->vars[p->first_var + k];
-    mcp__uri_var *out = &m->vars[p->first_var + k];
+    kamak__uri_var *out = &m->vars[p->first_var + k];
     size_t vstart = pos;
 
     if (p->op == OP_PARAM) {
@@ -410,7 +411,7 @@ static bool match_item(match_ctx *m, size_t part, size_t k, size_t pos)
             pos++;
         } else {
             out->defined = true;
-            out->value = (mcp_str){m->uri + pos, 0};
+            out->value = (kamak_str){m->uri + pos, 0};
             if (k + 1 < p->var_count && pos < m->len && m->uri[pos] == ';' &&
                 match_item(m, part, k + 1, pos + 1)) {
                 return true;
@@ -434,7 +435,7 @@ static bool match_item(match_ctx *m, size_t part, size_t k, size_t pos)
     }
     for (;;) {
         out->defined = true;
-        out->value = (mcp_str){m->uri + vstart, end - vstart};
+        out->value = (kamak_str){m->uri + vstart, end - vstart};
         if (k + 1 < p->var_count && end < m->len && m->uri[end] == op_separator(p->op) &&
             match_item(m, part, k + 1, end + 1)) {
             return true;
@@ -467,10 +468,10 @@ static bool match_query(match_ctx *m, size_t part, size_t pos)
         while (i < m->len && m->uri[i] != '=' && m->uri[i] != '&' && m->uri[i] != '#') {
             i++;
         }
-        mcp_str name = {m->uri + name_start, i - name_start};
-        mcp__uri_var *slot = NULL;
+        kamak_str name = {m->uri + name_start, i - name_start};
+        kamak__uri_var *slot = NULL;
         for (size_t k = 0; k < p->var_count; k++) {
-            if (mcp_str_eq(m->t->vars[p->first_var + k].name, name)) {
+            if (kamak_str_eq(m->t->vars[p->first_var + k].name, name)) {
                 slot = &m->vars[p->first_var + k];
                 break;
             }
@@ -497,7 +498,7 @@ static bool match_query(match_ctx *m, size_t part, size_t pos)
             }
         }
         slot->defined = true;
-        slot->value = (mcp_str){m->uri + vstart, i - vstart};
+        slot->value = (kamak_str){m->uri + vstart, i - vstart};
         if (i < m->len && m->uri[i] == '&') {
             i++;
             continue;
@@ -539,14 +540,14 @@ static bool match_parts(match_ctx *m, size_t part, size_t pos)
     return match_parts(m, part + 1, pos);
 }
 
-bool mcp__uritemplate_match(const mcp__uritemplate *t, mcp_str uri, mcp__uri_var *vars)
+bool kamak__uritemplate_match(const kamak__uritemplate *t, kamak_str uri, kamak__uri_var *vars)
 {
     if (t == NULL || vars == NULL || (uri.ptr == NULL && uri.len != 0)) {
         return false;
     }
     for (size_t i = 0; i < t->var_count; i++) {
         vars[i].name = t->vars[i].name;
-        vars[i].value = (mcp_str){NULL, 0};
+        vars[i].value = (kamak_str){NULL, 0};
         vars[i].defined = false;
     }
     match_ctx m = {t, uri.ptr != NULL ? uri.ptr : "", uri.len, vars, MATCH_BUDGET};
@@ -554,7 +555,7 @@ bool mcp__uritemplate_match(const mcp__uritemplate *t, mcp_str uri, mcp__uri_var
     if (!ok) {
         for (size_t i = 0; i < t->var_count; i++) {
             vars[i].defined = false;
-            vars[i].value = (mcp_str){NULL, 0};
+            vars[i].value = (kamak_str){NULL, 0};
         }
     }
     return ok;
@@ -571,10 +572,10 @@ static unsigned hex_value(unsigned char c)
     return (unsigned)(c - 'A' + 10);
 }
 
-mcp_status mcp__pct_decode(mcp_str in, char *out, size_t *out_len)
+kamak_status kamak__pct_decode(kamak_str in, char *out, size_t *out_len)
 {
     if ((in.ptr == NULL && in.len != 0) || (out == NULL && in.len != 0) || out_len == NULL) {
-        return MCP_ERR_INVALID_ARGUMENT;
+        return KAMAK_ERR_INVALID_ARGUMENT;
     }
     size_t o = 0;
     for (size_t i = 0; i < in.len; i++) {
@@ -582,7 +583,7 @@ mcp_status mcp__pct_decode(mcp_str in, char *out, size_t *out_len)
         if (c == '%') {
             if (i + 2 >= in.len || !is_hex((unsigned char)in.ptr[i + 1]) ||
                 !is_hex((unsigned char)in.ptr[i + 2])) {
-                return MCP_ERR_PARSE;
+                return KAMAK_ERR_PARSE;
             }
             out[o++] = (char)((hex_value((unsigned char)in.ptr[i + 1]) << 4) |
                               hex_value((unsigned char)in.ptr[i + 2]));
@@ -592,5 +593,5 @@ mcp_status mcp__pct_decode(mcp_str in, char *out, size_t *out_len)
         }
     }
     *out_len = o;
-    return MCP_OK;
+    return KAMAK_OK;
 }

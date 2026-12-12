@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability
-    url: https://github.com/aoreshkov/libmcp/security/advisories/new
+    url: https://github.com/aoreshkov/libkamak/security/advisories/new
     about: Report vulnerabilities privately, never in a public issue.
   - name: Question about the MCP specification itself
     url: https://modelcontextprotocol.io
-    about: Protocol questions that are not specific to libmcp belong with the specification.
+    about: Protocol questions that are not specific to libkamak belong with the specification.

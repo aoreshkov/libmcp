@@ -31,11 +31,19 @@ mkdir -p "${OUT}"
 mkdir -p "${SRC_BASE}"
 git -C "${ROOT}" archive "${base_sha}" | tar -x -C "${SRC_BASE}"
 
+# The library name of a source tree: kamak, or mcp before the rename to Kamak.
+# TODO: drop the mcp case once no base of a comparison predates the rename.
+name() { # name SOURCE_DIR
+  if [[ -d "$1/include/kamak" ]]; then echo kamak; else echo mcp; fi
+}
 build() { # build SOURCE_DIR BUILD_DIR
+  local n N
+  n="$(name "$1")"
+  N="${n^^}"
   cmake -S "$1" -B "$2" "${EXTRA[@]}" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_SHARED_LIBS=ON \
-    -DMCP_BUILD_TESTS=OFF -DMCP_BUILD_EXAMPLES=OFF -DMCP_BUILD_FUZZERS=OFF -DMCP_INSTALL=OFF \
+    "-D${N}_BUILD_TESTS=OFF" "-D${N}_BUILD_EXAMPLES=OFF" "-D${N}_BUILD_FUZZERS=OFF" "-D${N}_INSTALL=OFF" \
     >"$2.log" 2>&1 &&
-    cmake --build "$2" --target mcp >>"$2.log" 2>&1 || {
+    cmake --build "$2" --target "${n}" >>"$2.log" 2>&1 || {
     cat "$2.log" >&2
     echo "error: building $1 failed" >&2
     exit 2
@@ -44,11 +52,11 @@ build() { # build SOURCE_DIR BUILD_DIR
 build "${SRC_BASE}" "${OUT}/base"
 build "${ROOT}" "${OUT}/head"
 
-lib() { # lib BUILD_DIR: the real file, not a SONAME symlink
+lib() { # lib BUILD_DIR NAME: the real file, not a SONAME symlink
   local f
-  f="$(find "$1" -name 'libmcp.so.*.*.*' -type f | head -n 1)"
+  f="$(find "$1" -name "lib$2.so.*.*.*" -type f | head -n 1)"
   if [[ -z "${f}" ]]; then
-    echo "error: no libmcp.so.X.Y.Z under $1" >&2
+    echo "error: no lib$2.so.X.Y.Z under $1" >&2
     exit 2
   fi
   echo "${f}"
@@ -60,10 +68,11 @@ base_ver="$(version "${SRC_BASE}")"
 head_ver="$(version "${ROOT}")"
 
 set +e
+base_name="$(name "${SRC_BASE}")"
 abidiff \
-  --headers-dir1 "${SRC_BASE}/include/mcp" --headers-dir1 "${OUT}/base/include/mcp" \
-  --headers-dir2 "${ROOT}/include/mcp" --headers-dir2 "${OUT}/head/include/mcp" \
-  "$(lib "${OUT}/base")" "$(lib "${OUT}/head")" >"${OUT}/report.txt" 2>&1
+  --headers-dir1 "${SRC_BASE}/include/${base_name}" --headers-dir1 "${OUT}/base/include/${base_name}" \
+  --headers-dir2 "${ROOT}/include/kamak" --headers-dir2 "${OUT}/head/include/kamak" \
+  "$(lib "${OUT}/base" "${base_name}")" "$(lib "${OUT}/head" kamak)" >"${OUT}/report.txt" 2>&1
 rc=$?
 set -e
 cat "${OUT}/report.txt"

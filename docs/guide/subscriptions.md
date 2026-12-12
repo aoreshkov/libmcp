@@ -22,31 +22,31 @@ event stream. Over stdio its messages share the pipe with everything else.
 Declare what the server will announce when creating it:
 
 ```c
-static mcp_status create_announcing_server(mcp_server **out)
+static kamak_status create_announcing_server(kamak_server **out)
 {
-    mcp_server_options o = MCP_SERVER_OPTIONS_INIT;
-    o.info.name = MCP_STR("config-server");
-    o.info.version = MCP_STR("1.0.0");
-    o.list_changed = MCP_LIST_TOOLS | MCP_LIST_RESOURCES; /* declares listChanged */
+    kamak_server_options o = KAMAK_SERVER_OPTIONS_INIT;
+    o.info.name = KAMAK_STR("config-server");
+    o.info.version = KAMAK_STR("1.0.0");
+    o.list_changed = KAMAK_LIST_TOOLS | KAMAK_LIST_RESOURCES; /* declares listChanged */
     o.resource_updates = true;                            /* declares resources.subscribe */
-    return mcp_server_create(&o, out);
+    return kamak_server_create(&o, out);
 }
 ```
 
 Either setting enables `subscriptions/listen`, and a subscription gets only
 what was declared. List changes are announced by themselves: adding or removing a tool, resource, template or
-prompt after `mcp_server_start()` notifies the subscriptions that asked for
-that list. `mcp_server_notify_list_changed()` announces a change the engine
+prompt after `kamak_server_start()` notifies the subscriptions that asked for
+that list. `kamak_server_notify_list_changed()` announces a change the engine
 cannot see, such as a tool whose description now reads differently.
 
 A resource update is the application's to announce, since only it knows when
 the data changed:
 
 ```c
-static mcp_status config_saved(mcp_server *srv)
+static kamak_status config_saved(kamak_server *srv)
 {
     /* Any thread may call this. Subscribers will read the resource again. */
-    return mcp_server_notify_resource_updated(srv, MCP_STR("config://app"));
+    return kamak_server_notify_resource_updated(srv, KAMAK_STR("config://app"));
 }
 ```
 
@@ -60,7 +60,7 @@ do not exist yet. A server whose resources differ between users decides with
 `subscribe_check`:
 
 ```c
-static bool may_watch(void *user, mcp_str uri, mcp_str principal, mcp_str scopes)
+static bool may_watch(void *user, kamak_str uri, kamak_str principal, kamak_str scopes)
 {
     (void)user;
     (void)scopes;
@@ -72,7 +72,7 @@ static bool may_watch(void *user, mcp_str uri, mcp_str principal, mcp_str scopes
            uri.ptr[p + principal.len] == '/';
 }
 
-static void restrict_subscriptions(mcp_server_options *o)
+static void restrict_subscriptions(kamak_server_options *o)
 {
     o->subscribe_check = may_watch;
     o->subscribe_user = NULL;
@@ -87,9 +87,9 @@ client cannot probe which resources exist.
 
 A subscription ends when the client closes it (over HTTP by closing the
 stream, which cancels the request), when its connection goes away, or when
-the server ends it. `mcp_server_end_subscriptions()` ends all of them with
+the server ends it. `kamak_server_end_subscriptions()` ends all of them with
 their final response; the HTTP server does this when it stops.
-`mcp_server_subscription_count()` tells how many are open.
+`kamak_server_subscription_count()` tells how many are open.
 
 ### Several instances
 
@@ -101,42 +101,42 @@ change.
 ## On the client
 
 ```c
-static void on_stream(mcp_client *c, mcp_client_request *rq, mcp_str method, const mcp_json *params,
+static void on_stream(kamak_client *c, kamak_client_request *rq, kamak_str method, const kamak_json *params,
                       void *user)
 {
     (void)c;
     (void)rq;
     (void)user;
-    if (mcp_str_eq(method, MCP_STR(MCP_NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED))) {
+    if (kamak_str_eq(method, KAMAK_STR(KAMAK_NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED))) {
         printf("subscribed\n"); /* params say what the server agreed to */
-    } else if (mcp_str_eq(method, MCP_STR(MCP_NOTIFICATION_RESOURCES_UPDATED))) {
-        mcp_str uri;
-        if (mcp_json_get_string(mcp_json_obj_get(params, MCP_STR("uri")), &uri) == MCP_OK) {
+    } else if (kamak_str_eq(method, KAMAK_STR(KAMAK_NOTIFICATION_RESOURCES_UPDATED))) {
+        kamak_str uri;
+        if (kamak_json_get_string(kamak_json_obj_get(params, KAMAK_STR("uri")), &uri) == KAMAK_OK) {
             printf("changed: %.*s\n", (int)uri.len, uri.ptr); /* read it again */
         }
-    } else if (mcp_str_eq(method, MCP_STR(MCP_NOTIFICATION_TOOLS_LIST_CHANGED))) {
+    } else if (kamak_str_eq(method, KAMAK_STR(KAMAK_NOTIFICATION_TOOLS_LIST_CHANGED))) {
         printf("tools changed\n"); /* list them again */
     }
 }
 
-static mcp_status watch(mcp_client *c, mcp_client_request **out)
+static kamak_status watch(kamak_client *c, kamak_client_request **out)
 {
-    static const mcp_str uris[] = {MCP_STR_INIT("config://app")};
-    mcp_listen_filter f = MCP_LISTEN_FILTER_INIT;
+    static const kamak_str uris[] = {KAMAK_STR_INIT("config://app")};
+    kamak_listen_filter f = KAMAK_LISTEN_FILTER_INIT;
     f.tools_list_changed = true;
     f.resource_uris = uris;
     f.resource_uri_count = 1;
-    mcp_client_request_options ro = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    kamak_client_request_options ro = KAMAK_CLIENT_REQUEST_OPTIONS_INIT;
     ro.on_notification = on_stream; /* the acknowledgement and every notification */
-    return mcp_client_listen(c, &f, &ro, out);
+    return kamak_client_listen(c, &f, &ro, out);
 }
 ```
 
-The notifications arrive while the client is driven (`mcp_client_poll()`,
-or `mcp_client_wait()` on another request). The subscription is a request
-like any other: `mcp_client_request_cancel()` or
-`mcp_client_request_free()` ends it. When the server ends it, it completes
-with the server's final result, or with `MCP_ERR_CANCELLED`.
+The notifications arrive while the client is driven (`kamak_client_poll()`,
+or `kamak_client_wait()` on another request). The subscription is a request
+like any other: `kamak_client_request_cancel()` or
+`kamak_client_request_free()` ends it. When the server ends it, it completes
+with the server's final result, or with `KAMAK_ERR_CANCELLED`.
 
 The client's result cache listens too: a list change or an update drops
 the cached results it concerns, so the next list or read goes to the
@@ -146,10 +146,10 @@ server.
 
 Revisions before 2026-07-28 have no `subscriptions/listen`. Their sessions
 receive list changes on the session's own stream, and a client watches a
-resource with `resources/subscribe`. libmcp covers both sides:
+resource with `resources/subscribe`. libkamak covers both sides:
 
 - The server sends list changes and resource updates to every session that
   asked for them, from the same notify calls; nothing changes for the
   application.
-- The client subscribes with `mcp_client_subscribe_resource()`, and the
+- The client subscribes with `kamak_client_subscribe_resource()`, and the
   notifications go to the client's `on_notification`.

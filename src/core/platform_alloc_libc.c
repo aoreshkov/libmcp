@@ -26,9 +26,9 @@ static void libc_free(void *ctx, void *ptr)
     free(ptr);
 }
 
-static const mcp_allocator libc_allocator = {libc_alloc, libc_realloc, libc_free, NULL};
+static const kamak_allocator libc_allocator = {libc_alloc, libc_realloc, libc_free, NULL};
 
-const mcp_allocator *mcp_allocator_default(void)
+const kamak_allocator *kamak_allocator_default(void)
 {
     return &libc_allocator;
 }

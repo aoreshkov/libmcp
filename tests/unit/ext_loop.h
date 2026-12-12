@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * Drives a client the way an external event loop would: mcp_client_poll_fds(),
+ * Drives a client the way an external event loop would: kamak_client_poll_fds(),
  * a wait on the reported descriptors (poll(), WSAPoll() or
- * WaitForMultipleObjects()), then mcp_client_poll(client, 0).
+ * WaitForMultipleObjects()), then kamak_client_poll(client, 0).
  */
-#ifndef MCP_TEST_EXT_LOOP_H
-#define MCP_TEST_EXT_LOOP_H
+#ifndef KAMAK_TEST_EXT_LOOP_H
+#define KAMAK_TEST_EXT_LOOP_H
 
-#include "mcp/client.h"
+#include "kamak/client.h"
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -23,11 +23,11 @@
 enum { EXT_LOOP_MAX_FDS = 16 };
 
 typedef struct ext_loop_stats {
-    unsigned rounds;   /* waits */
-    unsigned woken;    /* waits that ended with a ready descriptor */
-    size_t max_fds;    /* most descriptors reported at once */
-    bool saw_handles;  /* a Windows event handle was reported */
-    mcp_status failed; /* the first unexpected status, or MCP_OK */
+    unsigned rounds;     /* waits */
+    unsigned woken;      /* waits that ended with a ready descriptor */
+    size_t max_fds;      /* most descriptors reported at once */
+    bool saw_handles;    /* a Windows event handle was reported */
+    kamak_status failed; /* the first unexpected status, or KAMAK_OK */
 } ext_loop_stats;
 
 static uint64_t ext_loop_now_ms(void)
@@ -42,13 +42,13 @@ static uint64_t ext_loop_now_ms(void)
 }
 
 /* One round. Returns false once something failed (see s->failed). */
-static bool ext_loop_once(mcp_client *c, ext_loop_stats *s, int cap_ms)
+static bool ext_loop_once(kamak_client *c, ext_loop_stats *s, int cap_ms)
 {
-    mcp_poll_fd fds[EXT_LOOP_MAX_FDS];
+    kamak_poll_fd fds[EXT_LOOP_MAX_FDS];
     size_t n = 0;
     int wait = 0;
-    mcp_status st = mcp_client_poll_fds(c, fds, EXT_LOOP_MAX_FDS, &n, &wait);
-    if (st != MCP_OK) {
+    kamak_status st = kamak_client_poll_fds(c, fds, EXT_LOOP_MAX_FDS, &n, &wait);
+    if (st != KAMAK_OK) {
         s->failed = st;
         return false;
     }
@@ -59,7 +59,7 @@ static bool ext_loop_once(mcp_client *c, ext_loop_stats *s, int cap_ms)
     s->rounds++;
     int ready = 0;
 #if defined(_WIN32)
-    if (n != 0 && (fds[0].events & MCP_POLL_HANDLE) != 0) {
+    if (n != 0 && (fds[0].events & KAMAK_POLL_HANDLE) != 0) {
         HANDLE h[EXT_LOOP_MAX_FDS];
         for (size_t i = 0; i < n; i++) {
             h[i] = (HANDLE)fds[i].fd;
@@ -71,8 +71,8 @@ static bool ext_loop_once(mcp_client *c, ext_loop_stats *s, int cap_ms)
         WSAPOLLFD p[EXT_LOOP_MAX_FDS];
         for (size_t i = 0; i < n; i++) {
             p[i].fd = (SOCKET)fds[i].fd;
-            p[i].events = (SHORT)(((fds[i].events & MCP_POLL_IN) != 0 ? POLLRDNORM : 0) |
-                                  ((fds[i].events & MCP_POLL_OUT) != 0 ? POLLWRNORM : 0));
+            p[i].events = (SHORT)(((fds[i].events & KAMAK_POLL_IN) != 0 ? POLLRDNORM : 0) |
+                                  ((fds[i].events & KAMAK_POLL_OUT) != 0 ? POLLWRNORM : 0));
             p[i].revents = 0;
         }
         ready = WSAPoll(p, (ULONG)n, wait);
@@ -83,8 +83,8 @@ static bool ext_loop_once(mcp_client *c, ext_loop_stats *s, int cap_ms)
     struct pollfd p[EXT_LOOP_MAX_FDS];
     for (size_t i = 0; i < n; i++) {
         p[i].fd = (int)fds[i].fd;
-        p[i].events = (short)(((fds[i].events & MCP_POLL_IN) != 0 ? POLLIN : 0) |
-                              ((fds[i].events & MCP_POLL_OUT) != 0 ? POLLOUT : 0));
+        p[i].events = (short)(((fds[i].events & KAMAK_POLL_IN) != 0 ? POLLIN : 0) |
+                              ((fds[i].events & KAMAK_POLL_OUT) != 0 ? POLLOUT : 0));
         p[i].revents = 0;
     }
     ready = poll(p, (nfds_t)n, wait);
@@ -92,8 +92,8 @@ static bool ext_loop_once(mcp_client *c, ext_loop_stats *s, int cap_ms)
     if (ready > 0) {
         s->woken++;
     }
-    st = mcp_client_poll(c, 0);
-    if (st != MCP_OK) {
+    st = kamak_client_poll(c, 0);
+    if (st != KAMAK_OK) {
         s->failed = st;
         return false;
     }
@@ -101,16 +101,16 @@ static bool ext_loop_once(mcp_client *c, ext_loop_stats *s, int cap_ms)
 }
 
 /* Drives c until rq is done, for at most limit_ms, waiting at most 50 ms at a time. */
-static mcp_status ext_loop_until_done(mcp_client *c, mcp_client_request *rq, ext_loop_stats *s,
-                                      unsigned limit_ms)
+static kamak_status ext_loop_until_done(kamak_client *c, kamak_client_request *rq,
+                                        ext_loop_stats *s, unsigned limit_ms)
 {
     uint64_t end = ext_loop_now_ms() + limit_ms;
-    while (!mcp_client_request_done(rq) && ext_loop_now_ms() < end) {
+    while (!kamak_client_request_done(rq) && ext_loop_now_ms() < end) {
         if (!ext_loop_once(c, s, 50)) {
             return s->failed;
         }
     }
-    return mcp_client_request_done(rq) ? mcp_client_request_status(rq) : MCP_ERR_TIMEOUT;
+    return kamak_client_request_done(rq) ? kamak_client_request_status(rq) : KAMAK_ERR_TIMEOUT;
 }
 
-#endif /* MCP_TEST_EXT_LOOP_H */
+#endif /* KAMAK_TEST_EXT_LOOP_H */

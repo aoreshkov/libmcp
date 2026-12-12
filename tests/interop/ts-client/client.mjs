@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Interop test: the TypeScript SDK client (modern era, pinned to 2026-07-28)
-// against libmcp's hello_stdio_server over stdio.
+// against libkamak's hello_stdio_server over stdio.
 //   node client.mjs <path-to-hello_stdio_server>
 import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/client';
@@ -13,7 +13,7 @@ if (!serverPath) {
 }
 
 const client = new Client(
-  { name: 'libmcp-interop', version: '1.0.0' },
+  { name: 'libkamak-interop', version: '1.0.0' },
   {
     capabilities: { elicitation: {} },
     versionNegotiation: { mode: { pin: '2026-07-28' } },

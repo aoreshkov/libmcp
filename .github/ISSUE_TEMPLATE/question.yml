@@ -1,5 +1,5 @@
 name: Question
-description: Ask how to use libmcp.
+description: Ask how to use libkamak.
 labels: [question]
 body:
   - type: textarea

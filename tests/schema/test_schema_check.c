@@ -13,8 +13,8 @@
 #include "utest.h"
 #include "yyjson.h"
 
-#ifndef MCP_SPEC_DIR
-#  error "MCP_SPEC_DIR must name the spec/ directory"
+#ifndef KAMAK_SPEC_DIR
+#  error "KAMAK_SPEC_DIR must name the spec/ directory"
 #endif
 
 /* ---- helpers ------------------------------------------------------------ */
@@ -385,7 +385,7 @@ static schema_check *load_spec(const char *version)
 {
     char path[1024];
     char err[512];
-    (void)snprintf(path, sizeof path, "%s/%s/schema.json", MCP_SPEC_DIR, version);
+    (void)snprintf(path, sizeof path, "%s/%s/schema.json", KAMAK_SPEC_DIR, version);
     schema_check *sc = schema_check_load_file(path, err, sizeof err);
     if (sc == NULL) {
         printf("%s: %s\n", path, err);
@@ -412,7 +412,7 @@ UTEST(schema_check, vendored_schemas_load)
 static char *example(const char *rel, const char *ptr, const char *json, size_t *len)
 {
     char path[1024];
-    (void)snprintf(path, sizeof path, "%s/2026-07-28/examples/%s", MCP_SPEC_DIR, rel);
+    (void)snprintf(path, sizeof path, "%s/2026-07-28/examples/%s", KAMAK_SPEC_DIR, rel);
     size_t n;
     char *text = schema_check_read_file(path, &n);
     if (text == NULL) {
