@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0
+# Publishes the API reference (Doxygen, from the public headers) of main to GitHub Pages:
+# https://aoreshkov.github.io/libmcp/
+# Needs Settings > Pages > Build and deployment > Source set to "GitHub Actions". Only main can
+# deploy: the github-pages environment allows the default branch only.
+# Pull requests are checked by the `api docs` job in ci.yml, which fails on any Doxygen warning.
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "include/**"
+      - "docs/api/**"
+      - ".github/scripts/install-doxygen.sh"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time. A deployment that has started finishes; of the runs queued behind it,
+# only the newest is kept.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Doxygen (release archive, checksum verified)
+        run: .github/scripts/install-doxygen.sh
+      # MCP_DOCS_VERSION is shown next to the project name on every page, e.g. "main (61f5970)".
+      - name: Doxygen
+        run: |
+          mkdir -p build/docs
+          MCP_DOCS_VERSION="${GITHUB_REF_NAME} (${GITHUB_SHA::7})" doxygen docs/api/Doxyfile
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: build/docs/html
+
+  deploy:
+    name: deploy
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write # deploy to GitHub Pages
+      id-token: write # the OIDC token that shows Pages which ref the deployment comes from
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

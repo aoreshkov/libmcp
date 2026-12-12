@@ -1,6 +1,6 @@
 # MCP C SDK: Implementation Plan
 
-Status: draft v2, 2026-12-05 (owner decisions recorded in §11, last 2026-12-08). Progress (§12) updated 2026-12-12: P0–P4 verified in CI (P2's 24 CPU-hours of HTTP fuzzing reached 2026-12-12, with no findings); P5 implemented (the independent auth review remains); two whole-project reviews done and fixed; P6 done except hosting the API reference and recording the ABI baseline at the first release (Tasks extension, OpenTelemetry trace context, deprecation reporting, API review, per-feature examples, API reference and ABI check, external event loops, SSE stream replay, a user guide); P7 not started.
+Status: draft v2, 2026-12-05 (owner decisions recorded in §11, last 2026-12-08). Progress (§12) updated 2026-12-12: P0–P4 verified in CI (P2's 24 CPU-hours of HTTP fuzzing reached 2026-12-12, with no findings); P5 implemented (the independent auth review remains); two whole-project reviews done and fixed; P6 done except recording the ABI baseline at the first release (Tasks extension, OpenTelemetry trace context, deprecation reporting, API review, per-feature examples, API reference and ABI check, external event loops, SSE stream replay, a user guide, the API reference on GitHub Pages); P7 not started.
 Project: repo `libmcp` (github.com/aoreshkov/libmcp), library `libmcp`, CMake package `mcp`, licence Apache-2.0. Community implementation and candidate official SDK
 Target spec: **MCP 2026-07-28** (current), with dual-era support for **2025-11-25** (legacy)
 Target quality bar: **SEP-1730 Tier 2 at 1.0, then Tier 1**
@@ -581,7 +581,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 - **Fuzzing**: `fuzz_server` and `fuzz_http` reach session paths (#12). New targets: `fuzz_oauth` (#26) and `fuzz_stdio` (#28). That makes nine targets, all in the nightly workflow and run for 2 minutes on every PR.
 - **CodeQL**: the alerts in library and example code are fixed (#33).
 
-### P6 (2026-12-09 to 2026-12-12): done except hosting and the ABI baseline
+### P6 (2026-12-09 to 2026-12-12): done except the ABI baseline
 
 - **Tasks extension** (`io.modelcontextprotocol/tasks`; #15, #17, #18):
   - Server: `mcp_server_options.tasks` turns it on, and tools opt in with `mcp_tool_def.task_support`.
@@ -626,14 +626,16 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
   - Any Doxygen warning, including an undocumented declaration, fails the `api docs` CI job. CI uses Doxygen 1.15.0, pinned by checksum.
   - `scripts/abi_check.sh` compares the shared library with the PR base using libabigail's `abidiff`.
   - The `abi` job only reports before 1.0. From 1.0 it fails an incompatible change without a major version bump (`docs/VERSIONING.md`).
+- **Hosted API reference**: the `pages` workflow publishes the reference of `main` to <https://aoreshkov.github.io/libmcp/> when a push changes `include/` or `docs/api/`, or by hand.
+  - A build job without write permissions runs Doxygen and uploads the site; a deploy job with only `pages: write` and `id-token: write` deploys it through the `github-pages` environment, which accepts the default branch only. Pull requests never deploy; the `api docs` job still checks them.
+  - Every page shows the branch and commit (`PROJECT_NUMBER` from `MCP_DOCS_VERSION`). Both workflows install Doxygen with `.github/scripts/install-doxygen.sh`, so they build with the same pinned release.
+  - Each deployment replaces the whole site. Versioned references (one directory per release, plus `main`) can come with 0.1.0.
 - **CI**: an MSVC ARM64 cross build (#13). The `ci` workflow has 26 jobs since #34 added the API docs and ABI jobs. A flaky unit test that could die of `SIGPIPE` when the server closed first was fixed in #39 (`MSG_NOSIGNAL`, or `SO_NOSIGPIPE` on macOS).
 - **State of `main` on 2026-12-12** (run `48980173917`, `3e68e87`):
   - Server conformance: all 50 scenarios of 2026-07-28 (196/196 checks) and all 33 of 2025-11-25 (80/80).
   - Client conformance: 50 of 50 scenario runs, auth included.
   - Coverage (llvm-cov, `src/`): 89.3% of lines (the gate is 85%), 98.4% of functions, 75.4% of branches.
-- **Still open in P6**:
-  - Hosting the API reference: CI builds it as an artifact only.
-  - Recording the ABI baseline at the first release.
+- **Still open in P6**: recording the ABI baseline at the first release.
 
 ### Next (as of 2026-12-12)
 
@@ -708,7 +710,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
    - §10 item 9 (ending a subscription): [modelcontextprotocol#3348](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/3348), open. libmcp matches its proposed fix. Optional: a short comment there adding libmcp as another implementation that follows `subscriptions.mdx`.
    - TS SDK ordering of notifications against responses: [typescript-sdk#3018](https://github.com/modelcontextprotocol/typescript-sdk/issues/3018), open, fix PRs #3023 and #2967. Nothing to add.
 6. **SDK Working Group**: decided 2026-12-08, contact now (§11). The owner sends the message.
-7. **P6 remainder**: a hosted API reference, and the ABI baseline at the first release. Done: the user guide (#40), and the two items deferred from P4, the fd export for external event loops (#36) and server-side replay on `Last-Event-ID`, for response streams (#37) and the session's `GET` stream (#41).
+7. **P6 remainder**: the ABI baseline at the first release. Done: the API reference on GitHub Pages, the user guide (#40), and the two items deferred from P4, the fd export for external event loops (#36) and server-side replay on `Last-Event-ID`, for response streams (#37) and the session's `GET` stream (#41).
 8. **P7 (1.0)**:
    - API freeze.
    - OSS-Fuzz onboarding.

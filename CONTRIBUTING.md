@@ -29,7 +29,9 @@ so it can be proposed as an official SDK later.
    scripts/coverage.sh 85
    ```
    Every public declaration needs a Doxygen comment: `mkdir -p build/docs && doxygen docs/api/Doxyfile` must finish
-   without a warning (CI pins Doxygen 1.15.0). To compare the ABI with `main` as CI does
+   without a warning (CI pins Doxygen 1.15.0, in `.github/scripts/install-doxygen.sh`). After a
+   merge, the `pages` workflow publishes the reference of `main` to
+   <https://aoreshkov.github.io/libmcp/>. To compare the ABI with `main` as CI does
    (libabigail's `abidiff`): `scripts/abi_check.sh origin/main`.
    A change that users see also updates the [user guide](docs/guide/README.md). Its C blocks are
    compiled with the tests (target `mcp_guide_snippets`): each chapter's blocks form one C file,

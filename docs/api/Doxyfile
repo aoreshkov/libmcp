@@ -2,10 +2,13 @@
 # API reference for the public headers. Run from the repository root:
 #   mkdir -p build/docs && doxygen docs/api/Doxyfile
 # Output: build/docs/html/index.html. Any warning fails the run, including an
-# undocumented public declaration.
+# undocumented public declaration. .github/workflows/pages.yml publishes the
+# reference of main to https://aoreshkov.github.io/libmcp/.
 
 PROJECT_NAME           = libmcp
 PROJECT_BRIEF          = "C implementation of the Model Context Protocol"
+# Set by .github/workflows/pages.yml to the branch and commit published; empty otherwise.
+PROJECT_NUMBER         = $(MCP_DOCS_VERSION)
 OUTPUT_DIRECTORY       = build/docs
 INPUT                  = docs/api/mainpage.md include/mcp
 FILE_PATTERNS          = *.h config.h.in
