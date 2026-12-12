@@ -41,6 +41,7 @@ UTEST(http_client, unavailable_without_libcurl)
 #  if !defined(_WIN32)
 #    include <arpa/inet.h>
 #    include <netinet/in.h>
+#    include <poll.h>
 #    include <sys/socket.h>
 #    include <unistd.h>
 #  endif
@@ -769,6 +770,230 @@ UTEST(http_client, failed_resume_ends_its_exchange)
     fake_stop(f);
     (void)curl_multi_cleanup(f->other);
 }
+
+#  if !defined(_WIN32)
+/* ---- A TCP proxy that cuts a response stream after its first event ---------------------- */
+
+typedef struct proxy {
+    int listener;
+    uint16_t port;
+    uint16_t upstream;
+    mcp__thread th;
+    atomic_int stop;
+    atomic_int armed; /* cut the next connection whose response carries an event id */
+    atomic_int cuts;
+} proxy;
+
+static bool send_all(int fd, const char *p, size_t n)
+{
+    while (n != 0) {
+        ssize_t k = send(fd, p, n, 0);
+        if (k <= 0) {
+            return false;
+        }
+        p += k;
+        n -= (size_t)k;
+    }
+    return true;
+}
+
+static bool has_event_id(const char *p, size_t n)
+{
+    for (size_t i = 0; i + 5 <= n; i++) {
+        if (memcmp(p + i, "\nid: ", 5) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int connect_upstream(uint16_t port)
+{
+    int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (s >= 0 && connect(s, (struct sockaddr *)&a, sizeof a) != 0) {
+        close(s);
+        s = -1;
+    }
+    return s;
+}
+
+static void run_proxy(void *arg)
+{
+    proxy *p = arg;
+    enum { MAXC = 8 };
+    int down[MAXC];
+    int up[MAXC];
+    size_t n = 0;
+    static char buf[65536];
+    while (!atomic_load(&p->stop)) {
+        struct pollfd f[1 + 2 * MAXC];
+        size_t k = 0;
+        f[k++] = (struct pollfd){p->listener, POLLIN, 0};
+        for (size_t i = 0; i < n; i++) {
+            f[k++] = (struct pollfd){down[i], POLLIN, 0};
+            f[k++] = (struct pollfd){up[i], POLLIN, 0};
+        }
+        if (poll(f, (nfds_t)k, 20) <= 0) {
+            continue;
+        }
+        bool drop[MAXC] = {false};
+        for (size_t i = 0; i < n; i++) {
+            if ((f[1 + 2 * i].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                ssize_t m = recv(down[i], buf, sizeof buf, 0);
+                drop[i] = m <= 0 || !send_all(up[i], buf, (size_t)m);
+            }
+            if (!drop[i] && (f[2 + 2 * i].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                ssize_t m = recv(up[i], buf, sizeof buf, 0);
+                drop[i] = m <= 0 || !send_all(down[i], buf, (size_t)m);
+                if (!drop[i] && has_event_id(buf, (size_t)m) && atomic_exchange(&p->armed, 0)) {
+                    drop[i] = true; /* the client sees its stream break after this event */
+                    atomic_fetch_add(&p->cuts, 1);
+                }
+            }
+        }
+        size_t w = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (drop[i]) {
+                close(down[i]);
+                close(up[i]);
+            } else {
+                down[w] = down[i];
+                up[w] = up[i];
+                w++;
+            }
+        }
+        n = w;
+        if ((f[0].revents & POLLIN) != 0) {
+            int d = accept(p->listener, NULL, NULL);
+            int u = d >= 0 ? connect_upstream(p->upstream) : -1;
+            if (u >= 0 && n < MAXC) {
+                down[n] = d;
+                up[n] = u;
+                n++;
+            } else {
+                if (d >= 0) {
+                    close(d);
+                }
+                if (u >= 0) {
+                    close(u);
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        close(down[i]);
+        close(up[i]);
+    }
+}
+
+static bool proxy_start(proxy *p, uint16_t upstream)
+{
+    memset(p, 0, sizeof *p);
+    p->upstream = upstream;
+    p->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof a;
+    if (p->listener < 0 || bind(p->listener, (struct sockaddr *)&a, sizeof a) != 0 ||
+        listen(p->listener, 8) != 0 || getsockname(p->listener, (struct sockaddr *)&a, &len) != 0) {
+        return false;
+    }
+    p->port = ntohs(a.sin_port);
+    return mcp__thread_create(&p->th, run_proxy, p) == MCP_OK;
+}
+
+static void proxy_stop(proxy *p)
+{
+    atomic_store(&p->stop, 1);
+    mcp__thread_join(&p->th);
+    close(p->listener);
+}
+
+/* Progress, a pause (in which the stream breaks), more progress, then the result. */
+static mcp_status h_steps(mcp_call *call, void *user)
+{
+    (void)user;
+    mcp_status st = mcp_call_progress(call, 1, 2, MCP_STR("first"));
+    sleep_ms(300);
+    if (st == MCP_OK) {
+        st = mcp_call_progress(call, 2, 2, MCP_STR("second"));
+    }
+    return st == MCP_OK ? mcp_call_add_text(call, MCP_STR("steps done")) : st;
+}
+
+UTEST(http_client, a_broken_stream_is_resumed_from_the_servers_replay)
+{
+    mcp_server_options sopt = MCP_SERVER_OPTIONS_INIT;
+    sopt.info.name = MCP_STR("srv");
+    sopt.info.version = MCP_STR("1");
+    mcp_server *srv = NULL;
+    ASSERT_EQ(MCP_OK, mcp_server_create(&sopt, &srv));
+    mcp_tool_def t = MCP_TOOL_DEF_INIT;
+    t.name = MCP_STR("steps");
+    t.fn = h_steps;
+    ASSERT_EQ(MCP_OK, mcp_server_add_tool(srv, &t));
+    ASSERT_EQ(MCP_OK, mcp_server_start(srv));
+    mcp_http_options ao = MCP_HTTP_OPTIONS_INIT;
+    ao.sse_replay_bytes = 65536;
+    mcp_http_server_options so = MCP_HTTP_SERVER_OPTIONS_INIT;
+    so.workers = 2;
+    so.http = &ao;
+    mcp_http_server *hs = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_server_create(srv, &so, &hs));
+    mcp__thread th;
+    ASSERT_EQ(MCP_OK, mcp__thread_create(&th, run_server, hs));
+    proxy px;
+    ASSERT_TRUE(proxy_start(&px, mcp_http_server_port(hs)));
+    char url[64];
+    (void)snprintf(url, sizeof url, "http://127.0.0.1:%u/mcp", (unsigned)px.port);
+
+    mcp_http_client_options ho = MCP_HTTP_CLIENT_OPTIONS_INIT;
+    ho.url = url;
+    ho.connect_timeout_ms = 2000;
+    mcp_client_transport tr = MCP_CLIENT_TRANSPORT_INIT;
+    ASSERT_EQ(MCP_OK, mcp_http_client_transport_create(&ho, &tr));
+    static const mcp_str legacy[] = {{MCP_PROTOCOL_2025_11_25, sizeof MCP_PROTOCOL_2025_11_25 - 1}};
+    mcp_client_options o = MCP_CLIENT_OPTIONS_INIT;
+    o.info.name = MCP_STR("http-test");
+    o.info.version = MCP_STR("1");
+    o.request_timeout_ms = 10000;
+    o.versions = legacy;
+    o.version_count = 1;
+    mcp_client *c = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_create(&o, &tr, &c));
+    mcp_client_request *rq = NULL;
+    ASSERT_EQ(MCP_OK, mcp_client_ping(c, NULL, &rq)); /* initialize the session first */
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    mcp_client_request_free(rq);
+
+    /* The stream breaks after the first progress event; the client resumes with
+       Last-Event-ID, and the server replays the rest. */
+    atomic_store(&px.armed, 1);
+    mcp_client_request_options ro = MCP_CLIENT_REQUEST_OPTIONS_INIT;
+    ro.on_progress = on_progress;
+    g_progress = 0;
+    ASSERT_EQ(MCP_OK, mcp_client_call_tool(c, MCP_STR("steps"), MCP_STR(""), &ro, &rq));
+    EXPECT_EQ(MCP_OK, mcp_client_wait(rq));
+    EXPECT_TRUE(first_text(rq, "steps done"));
+    EXPECT_EQ(2, g_progress);
+    EXPECT_EQ(1, atomic_load(&px.cuts));
+    mcp_client_request_free(rq);
+
+    mcp_client_destroy(c);
+    proxy_stop(&px);
+    mcp_http_server_stop(hs);
+    mcp__thread_join(&th);
+    mcp_http_server_destroy(hs);
+    mcp_server_destroy(srv);
+}
+#  endif
 
 UTEST(http_client, errors)
 {

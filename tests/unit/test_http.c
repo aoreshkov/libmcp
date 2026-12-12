@@ -902,6 +902,315 @@ UTEST(http_adapter, disconnect_cancels_and_streams_keep_alive)
     mcp_server_destroy(srv);
 }
 
+/* ---- Stream resumption ------------------------------------------------------- */
+
+static mcp_http_endpoint *replay_endpoint(mcp_server *srv, size_t bytes, uint32_t timeout_ms)
+{
+    mcp_http_options o = MCP_HTTP_OPTIONS_INIT;
+    o.sse_replay_bytes = bytes;
+    o.sse_replay_timeout_ms = timeout_ms;
+    mcp_http_endpoint *ep = NULL;
+    return mcp_http_endpoint_create(srv, &o, &ep) == MCP_OK ? ep : NULL;
+}
+
+/* Starts the deferred tool in the session, with a progress token; the call is in g_def. */
+static mcp_http_exchange *start_deferred(mcp_http_endpoint *ep, const char *sid, resp *r)
+{
+    req_builder b;
+    rb_legacy(&b, LEGACY_CALL("7", "defer"), sid);
+    resp_init(r);
+    mcp_http_responder res = {r_start, r_write, r_end, r};
+    mcp_http_exchange *x = NULL;
+    mcp__mutex_lock(&g_def.mu);
+    g_def.call = NULL;
+    mcp__mutex_unlock(&g_def.mu);
+    return mcp_http_handle(ep, &b.req, &res, &x) == MCP_PENDING ? x : NULL;
+}
+
+/* The stream number of the first event id in body, or 0. */
+static unsigned long long stream_of(const char *body)
+{
+    const char *p = strstr(body, "id: ");
+    return p != NULL ? strtoull(p + 4, NULL, 10) : 0;
+}
+
+/* GET with Last-Event-ID "<stream>-<seq>"; the exchange if the stream goes on. */
+static int resume(mcp_http_endpoint *ep, const char *sid, const char *last_id, resp *r,
+                  mcp_http_exchange **out)
+{
+    req_builder b;
+    rb_session(&b, "GET", sid, "2025-11-25", NULL);
+    rb_hdr(&b, "Last-Event-ID", last_id);
+    resp_init(r);
+    mcp_http_responder res = {r_start, r_write, r_end, r};
+    *out = NULL;
+    mcp_status st = mcp_http_handle(ep, &b.req, &res, out);
+    return st == MCP_OK || st == MCP_PENDING ? r->status : -1;
+}
+
+UTEST(http_adapter, a_resumed_stream_replays_and_carries_on)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp__mutex_init(&g_def.mu);
+    mcp_http_endpoint *ep = replay_endpoint(srv, 65536, 0);
+    ASSERT_TRUE(ep != NULL);
+    char sid[33];
+    ASSERT_TRUE(open_session(ep, sid));
+
+    resp r;
+    mcp_http_exchange *x = start_deferred(ep, sid, &r);
+    ASSERT_TRUE(x != NULL);
+    ASSERT_TRUE(g_def.call != NULL);
+    ASSERT_EQ(MCP_OK, mcp_call_progress(g_def.call, 1, 3, MCP_STR("one")));
+    EXPECT_EQ(200, r.status);
+    unsigned long long no = stream_of(r.body);
+    ASSERT_TRUE(no != 0);
+    char id[64];
+    (void)snprintf(id, sizeof id, "id: %llu-1\nevent: message\ndata: ", no);
+    EXPECT_TRUE(strstr(r.body, id) != NULL);
+
+    /* The client goes away: the call goes on, and what it sends meanwhile is kept. */
+    mcp_http_exchange_close(x);
+    EXPECT_FALSE(mcp_call_is_cancelled(g_def.call));
+    ASSERT_EQ(MCP_OK, mcp_call_progress(g_def.call, 2, 3, MCP_STR("two")));
+    EXPECT_TRUE(strstr(r.body, "two") == NULL);
+    EXPECT_EQ(0, r.ended);
+    mcp_http_endpoint_keepalive(ep); /* no keep-alive for the gone connection */
+    EXPECT_TRUE(strstr(r.body, "keepalive") == NULL);
+
+    /* Ids that do not resume: malformed, an unknown stream, a future event, another session. */
+    resp g;
+    mcp_http_exchange *y = NULL;
+    static const char *const bad[] = {"x",    "1",     "-1",      "1-",
+                                      "01-1", "1-1-1", "99999-1", "18446744073709551616-1"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        EXPECT_EQ(400, resume(ep, sid, bad[i], &g, &y));
+        EXPECT_TRUE(y == NULL);
+    }
+    char last[64];
+    (void)snprintf(last, sizeof last, "%llu-9", no);
+    EXPECT_EQ(400, resume(ep, sid, last, &g, &y));
+    char other[33];
+    ASSERT_TRUE(open_session(ep, other));
+    (void)snprintf(last, sizeof last, "%llu-1", no);
+    EXPECT_EQ(400, resume(ep, other, last, &g, &y));
+    EXPECT_EQ(404, resume(ep, "0123456789abcdef0123456789abcdef", last, &g, &y));
+
+    /* Resumed after the first event: the second is replayed, and the stream goes on. */
+    EXPECT_EQ(200, resume(ep, sid, last, &g, &y));
+    ASSERT_TRUE(y != NULL);
+    EXPECT_TRUE(strstr(g.headers, "text/event-stream") != NULL);
+    EXPECT_TRUE(strstr(g.body, "one") == NULL);
+    (void)snprintf(id, sizeof id, "id: %llu-2\n", no);
+    EXPECT_TRUE(strstr(g.body, id) != NULL);
+    EXPECT_TRUE(strstr(g.body, "two") != NULL);
+    EXPECT_EQ(0, g.ended);
+    mcp_http_endpoint_keepalive(ep);
+    EXPECT_TRUE(strstr(g.body, ": keepalive") != NULL);
+
+    /* A second resume while the first still carries the stream: the first ends. */
+    resp g2;
+    mcp_http_exchange *y2 = NULL;
+    (void)snprintf(last, sizeof last, "%llu-2", no);
+    EXPECT_EQ(200, resume(ep, sid, last, &g2, &y2));
+    ASSERT_TRUE(y2 != NULL);
+    EXPECT_EQ(1, g.ended);
+    EXPECT_TRUE(strstr(g2.body, "data:") == NULL); /* nothing after event 2 yet */
+    mcp_http_exchange_close(y);
+
+    /* The response arrives on the resumed stream, which then ends. */
+    ASSERT_EQ(MCP_OK, mcp_call_add_text(g_def.call, MCP_STR("finished")));
+    mcp_call_complete(g_def.call, MCP_OK);
+    g_def.call = NULL;
+    (void)snprintf(id, sizeof id, "id: %llu-3\n", no);
+    EXPECT_TRUE(strstr(g2.body, id) != NULL);
+    EXPECT_TRUE(strstr(g2.body, "finished") != NULL);
+    EXPECT_EQ(1, g2.ended);
+    EXPECT_TRUE(strstr(r.body, "finished") == NULL);
+    mcp_http_exchange_close(y2);
+
+    /* Delivered: nothing left to resume. */
+    EXPECT_EQ(400, resume(ep, sid, last, &g, &y));
+    EXPECT_EQ((size_t)0, mcp_http_endpoint_open_count(ep));
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+UTEST(http_adapter, a_response_stored_while_away_is_replayed_whole)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp__mutex_init(&g_def.mu);
+    mcp_http_endpoint *ep = replay_endpoint(srv, 65536, 0);
+    ASSERT_TRUE(ep != NULL);
+    char sid[33];
+    ASSERT_TRUE(open_session(ep, sid));
+    resp r;
+    mcp_http_exchange *x = start_deferred(ep, sid, &r);
+    ASSERT_TRUE(x != NULL && g_def.call != NULL);
+    ASSERT_EQ(MCP_OK, mcp_call_progress(g_def.call, 1, 2, MCP_STR("one")));
+    unsigned long long no = stream_of(r.body);
+    mcp_http_exchange_close(x);
+    ASSERT_EQ(MCP_OK, mcp_call_add_text(g_def.call, MCP_STR("finished")));
+    mcp_call_complete(g_def.call, MCP_OK);
+    g_def.call = NULL;
+    EXPECT_EQ(0, r.ended);
+
+    /* The whole rest at once, and the response ends: no exchange to keep. */
+    resp g;
+    mcp_http_exchange *y = NULL;
+    char last[64];
+    (void)snprintf(last, sizeof last, "%llu-1", no);
+    EXPECT_EQ(200, resume(ep, sid, last, &g, &y));
+    EXPECT_TRUE(y == NULL);
+    EXPECT_TRUE(strstr(g.body, "finished") != NULL);
+    EXPECT_TRUE(strstr(g.body, "one") == NULL);
+    EXPECT_EQ(1, g.ended);
+    EXPECT_EQ(400, resume(ep, sid, last, &g, &y));
+
+    /* Another one never resumed: destroying the endpoint releases it. */
+    x = start_deferred(ep, sid, &r);
+    ASSERT_TRUE(x != NULL && g_def.call != NULL);
+    ASSERT_EQ(MCP_OK, mcp_call_progress(g_def.call, 1, 2, MCP_STR("one")));
+    mcp_http_exchange_close(x);
+    mcp_call_complete(g_def.call, MCP_OK);
+    g_def.call = NULL;
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+UTEST(http_adapter, an_unresumed_stream_expires_and_old_events_are_dropped)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp__mutex_init(&g_def.mu);
+    /* Room for about one event. */
+    mcp_http_endpoint *ep = replay_endpoint(srv, 1, 20);
+    ASSERT_TRUE(ep != NULL);
+    char sid[33];
+    ASSERT_TRUE(open_session(ep, sid));
+    resp r;
+    mcp_http_exchange *x = start_deferred(ep, sid, &r);
+    ASSERT_TRUE(x != NULL && g_def.call != NULL);
+    ASSERT_EQ(MCP_OK, mcp_call_progress(g_def.call, 1, 3, MCP_STR("one")));
+    ASSERT_EQ(MCP_OK, mcp_call_progress(g_def.call, 2, 3, MCP_STR("two")));
+    unsigned long long no = stream_of(r.body);
+    mcp_http_exchange_close(x);
+    ASSERT_EQ(MCP_OK, mcp_call_progress(g_def.call, 3, 3, MCP_STR("three")));
+
+    /* Event 2 was dropped for event 3: a resume after event 1 would miss it. */
+    resp g;
+    mcp_http_exchange *y = NULL;
+    char last[64];
+    (void)snprintf(last, sizeof last, "%llu-1", no);
+    EXPECT_EQ(400, resume(ep, sid, last, &g, &y));
+    (void)snprintf(last, sizeof last, "%llu-2", no);
+    EXPECT_EQ(200, resume(ep, sid, last, &g, &y));
+    ASSERT_TRUE(y != NULL);
+    EXPECT_TRUE(strstr(g.body, "three") != NULL);
+    mcp_http_exchange_close(y);
+
+    /* Not resumed in time: the call is cancelled. */
+    EXPECT_FALSE(mcp_call_is_cancelled(g_def.call));
+    tsleep_ms(40);
+    mcp_http_endpoint_keepalive(ep);
+    EXPECT_TRUE(mcp_call_is_cancelled(g_def.call));
+    EXPECT_EQ(400, resume(ep, sid, last, &g, &y));
+    mcp_call_complete(g_def.call, MCP_OK);
+    g_def.call = NULL;
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+/* Sends progress from another thread while the test resumes and leaves the stream. */
+static void send_steps(void *arg)
+{
+    mcp_call *call = arg;
+    mcp_status st = MCP_OK;
+    for (int i = 0; i < 200 && st == MCP_OK; i++) {
+        st = mcp_call_progress(call, i, 200, MCP_STR("step"));
+    }
+    if (st == MCP_OK) {
+        st = mcp_call_add_text(call, MCP_STR("finished"));
+    }
+    mcp_call_complete(call, st);
+}
+
+UTEST(http_adapter, resumes_race_a_call_sending_from_another_thread)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp__mutex_init(&g_def.mu);
+    mcp_http_endpoint *ep = replay_endpoint(srv, (size_t)1 << 20, 0);
+    ASSERT_TRUE(ep != NULL);
+    char sid[33];
+    ASSERT_TRUE(open_session(ep, sid));
+    for (int round = 0; round < 20; round++) {
+        resp r;
+        mcp_http_exchange *x = start_deferred(ep, sid, &r);
+        ASSERT_TRUE(x != NULL && g_def.call != NULL);
+        mcp_call *call = g_def.call;
+        g_def.call = NULL;
+        ASSERT_EQ(MCP_OK, mcp_call_progress(call, 0, 200, MCP_STR("start")));
+        unsigned long long no = stream_of(r.body);
+        char last[64];
+        (void)snprintf(last, sizeof last, "%llu-1", no);
+        mcp__thread th;
+        ASSERT_EQ(MCP_OK, mcp__thread_create(&th, send_steps, call));
+        /* Leave and resume until the response has come through. */
+        mcp_http_exchange_close(x);
+        bool finished = false;
+        resp *g = malloc(sizeof *g);
+        ASSERT_TRUE(g != NULL);
+        for (int i = 0; i < 100000 && !finished; i++) {
+            mcp_http_exchange *y = NULL;
+            int status = resume(ep, sid, last, g, &y);
+            mcp__mutex_lock(&g->mu);
+            finished = strstr(g->body, "finished") != NULL;
+            mcp__mutex_unlock(&g->mu);
+            mcp_http_exchange_close(y);
+            if (status == 400) {
+                break; /* delivered to the previous resume */
+            }
+            EXPECT_EQ(200, status);
+        }
+        mcp__thread_join(&th);
+        free(g);
+        mcp_http_endpoint_keepalive(ep);
+    }
+    EXPECT_EQ((size_t)0, mcp_http_endpoint_open_count(ep));
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
+UTEST(http_adapter, without_replay_a_last_event_id_opens_the_session_stream)
+{
+    mcp_server *srv = make_server();
+    ASSERT_TRUE(srv != NULL);
+    mcp__mutex_init(&g_def.mu);
+    mcp_http_endpoint *ep = NULL;
+    ASSERT_EQ(MCP_OK, mcp_http_endpoint_create(srv, NULL, &ep));
+    char sid[33];
+    ASSERT_TRUE(open_session(ep, sid));
+    resp r;
+    mcp_http_exchange *x = start_deferred(ep, sid, &r);
+    ASSERT_TRUE(x != NULL && g_def.call != NULL);
+    ASSERT_EQ(MCP_OK, mcp_call_progress(g_def.call, 1, 2, MCP_STR("one")));
+    EXPECT_TRUE(strstr(r.body, "id:") == NULL); /* events carry no id */
+    mcp_http_exchange_close(x);
+    EXPECT_TRUE(mcp_call_is_cancelled(g_def.call));
+    mcp_call_complete(g_def.call, MCP_OK);
+    g_def.call = NULL;
+    resp g;
+    mcp_http_exchange *y = NULL;
+    EXPECT_EQ(200, resume(ep, sid, "1-1", &g, &y));
+    ASSERT_TRUE(y != NULL);
+    mcp_http_exchange_close(y);
+    mcp_http_endpoint_destroy(ep);
+    mcp_server_destroy(srv);
+}
+
 /* ---- Built-in server over loopback ------------------------------------------ */
 
 #if defined(_WIN32)

@@ -26,8 +26,11 @@
  * sends with every later request. A GET with it opens the session's stream
  * for list_changed and `resources/updated` notifications, and a DELETE ends
  * the session. Requests naming an unknown or expired session get `404`.
- * Stream resumption (`Last-Event-ID`) is not supported: a closed stream
- * cancels its request, as in the stateless revision.
+ * A closed response stream cancels its request, as in the stateless
+ * revision, unless stream resumption is on (`sse_replay_bytes`): then the
+ * request goes on, and the client can resume the stream with a GET carrying
+ * `Last-Event-ID` (2025-03-26 and later). The session's GET stream itself is
+ * not resumable.
  */
 #ifndef MCP_HTTP_H
 #define MCP_HTTP_H
@@ -78,6 +81,25 @@ typedef struct mcp_http_options {
      * ::mcp_http_request.principal. NULL: none. Copied.
      */
     const mcp_auth_resource_options *auth;
+    /**
+     * Stream resumption in sessions: each event of an SSE response stream
+     * carries an `id`, and the stream keeps its latest events, up to this
+     * many bytes. When the client disconnects, the request is not cancelled;
+     * a GET with the session's id and `Last-Event-ID` resumes the stream: the
+     * events after that id are replayed, then the stream goes on until the
+     * response. An id the stream no longer holds the events after gets 400,
+     * and so does one of an unknown stream; resuming a stream that another
+     * connection still carries ends that connection and takes the stream
+     * over. 0: off (a closed stream cancels its request).
+     * Responses that are a single JSON body are not resumable.
+     */
+    size_t sse_replay_bytes;
+    /**
+     * With `sse_replay_bytes`: how long a disconnected stream waits to be
+     * resumed. Then its request is cancelled and its events are dropped.
+     * 0: 60 seconds.
+     */
+    uint32_t sse_replay_timeout_ms;
 } mcp_http_options;
 
 /** Initializes an ::mcp_http_options with its defaults. */
