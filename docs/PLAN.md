@@ -1,6 +1,6 @@
 # MCP C SDK: Implementation Plan
 
-Status: draft v2, 2026-12-05 (owner decisions recorded in §11, last 2026-12-08). Progress (§12) updated 2026-12-08: P0–P4 verified in CI; P5 implemented (resource server, OAuth client, token store and loopback helper done; internal pre-review done and fixed; the independent review remains).
+Status: draft v2, 2026-12-05 (owner decisions recorded in §11, last 2026-12-08). Progress (§12) updated 2026-12-12: P0–P4 verified in CI (P2's 24 CPU-hours of HTTP fuzzing about a third done); P5 implemented (the independent auth review remains); two whole-project reviews done and fixed; P6 mostly done (Tasks extension, OpenTelemetry trace context, deprecation reporting, API review, per-feature examples, API reference and ABI check; a user guide remains); P7 not started.
 Project: repo `libmcp` (github.com/aoreshkov/libmcp), library `libmcp`, CMake package `mcp`, licence Apache-2.0. Community implementation and candidate official SDK
 Target spec: **MCP 2026-07-28** (current), with dual-era support for **2025-11-25** (legacy)
 Target quality bar: **SEP-1730 Tier 2 at 1.0, then Tier 1**
@@ -433,7 +433,7 @@ Settled against the vendored schema (`spec/2026-07-28/schema.json`, spec commit 
 | 3 | stdio in 2026-07-28 | Unchanged framing: newline-delimited, no embedded newlines, one message per line; stderr for logs. No server→client requests. Cancellation via `notifications/cancelled`. Shutdown: close stdin, wait, then SIGTERM, then SIGKILL (Windows: `TerminateProcess` or Job Objects). The client SHOULD restart a crashed server. The same framing is RECOMMENDED for custom byte-stream transports (TCP, Unix sockets). |
 | 4 | JSON-RPC batching | Not in the schema: `JSONRPCMessage` = request, notification, result response or error response. No batching on any transport. Of the older revisions, only 2025-03-26 has batches: sessions of that revision receive them, and libmcp never sends one except to answer one. |
 | 5 | `completion/complete`, capabilities | `completion/complete` still exists. `ServerCapabilities` = `{completions, experimental, extensions, logging?, prompts, resources, tools}`. `ClientCapabilities` = `{elicitation{form,url}, experimental, extensions, roots?, sampling?}`. `ping` is gone. Full method list: `server/discover`, `subscriptions/listen`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `resources/templates/list`, `prompts/list`, `prompts/get`, `completion/complete`. Input requests: `elicitation/create`, `sampling/createMessage`, `roots/list`. Notifications: `cancelled`, `progress`, `message`, `*/list_changed`, `resources/updated`, `subscriptions/acknowledged`. |
-| 6 | Tasks extension | Deferred to P6. It lives in the separate `modelcontextprotocol/ext-tasks` repository. |
+| 6 | Tasks extension | Deferred to P6, implemented 2026-12-09 (server and client, §12). It lives in the separate `modelcontextprotocol/ext-tasks` repository. |
 | 7 | Conformance pins | Resolved in P2: `@modelcontextprotocol/conformance` **0.2.0-alpha.12** (the first release with the frozen `requirements/2026-07-28.yaml`), pinned with a lockfile in `tests/conformance/` and installed with `npm ci --ignore-scripts`. Bump deliberately; the baseline file must change with it. |
 | 8 | Licence | Apache-2.0 for code, CC-BY-4.0 for docs, DCO sign-off (see §11). |
 | 9 | Ending a subscription (found in P2) | The pages disagree. `basic/patterns/cancellation` says a server that tears down a long-lived request **MUST** send `notifications/cancelled`; `basic/patterns/subscriptions` says it **SHOULD** end a `subscriptions/listen` stream with a final `SubscriptionsListenResult`. libmcp sends the final result on a graceful end (`mcp_server_end_subscriptions()`, HTTP server stop) and nothing when the client closed the stream. Reported upstream by others as [modelcontextprotocol#3348](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/3348) (open, checked 2026-12-07). Its proposed fix aligns `cancellation.mdx` with Graceful Closure, which is what libmcp already does. |
@@ -565,7 +565,66 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
   - A C4701 false positive is fixed by initializing the variable.
   - The `msvc` preset is now Ninja with `cl`. It must run from a Visual Studio Developer Command Prompt (CI uses `ilammy/msvc-dev-cmd`).
 
-### Next (as of 2026-12-06)
+### Review and hardening (2026-12-08 to 2026-12-12)
+
+- **First whole-project review** (2026-12-08): 11 modules × 10 lenses, the method of the auth pre-review applied to the whole tree, with an adversarial verifier per finding. 55 findings: 2 high, 17 medium, the rest low or info. Fixed in PRs #1–#11, each with tests.
+- **Second whole-project review** (2026-12-10): 73 findings: 2 high, 15 medium, 54 low, 2 info. Fixed in PRs #23–#33; one low finding is only partly changed, by choice. The fixes cover:
+  - server and HTTP lifecycle and connection handling;
+  - client session handling and the error wire format;
+  - stdio descriptor ownership, queues and read limits;
+  - OAuth client and resource server hardening;
+  - client callback lifetimes and input limits;
+  - JSON-RPC batches in 2025-03-26 sessions, which that revision requires (§10 item 4);
+  - a per-principal task limit;
+  - sending notifications without holding a lock.
+- Both reports stay private (`docs/private/`, not in git).
+- **Fuzzing**: `fuzz_server` and `fuzz_http` reach session paths (#12). New targets: `fuzz_oauth` (#26) and `fuzz_stdio` (#28). That makes nine targets, all in the nightly workflow and run for 2 minutes on every PR.
+- **CodeQL**: the alerts in library and example code are fixed (#33).
+
+### P6 (2026-12-09 to 2026-12-12): mostly done
+
+- **Tasks extension** (`io.modelcontextprotocol/tasks`; #15, #17, #18):
+  - Server: `mcp_server_options.tasks` turns it on, and tools opt in with `mcp_tool_def.task_support`.
+    - `mcp_call_create_task()` hands the task to the client at once; the call carries on detached from its connection.
+    - Input requests surface as `input_required` and resume once `tasks/update` has answered them.
+    - `tasks/get`, `tasks/update` and `tasks/cancel` are served. Tasks are bound to the creating principal, expire after their TTL and are capped in number, per principal since #31.
+    - A client without the extension gets `-32021` for a task-required tool.
+  - Client: with `mcp_client_options.tasks` set, it follows a returned task to its end.
+    - It polls `tasks/get` and answers input requests through the usual callbacks.
+    - Cancelling, freeing or timing out the request sends `tasks/cancel`.
+    - Tasks can also be driven by hand: `mcp_client_get_task`, `mcp_client_update_task`, `mcp_client_cancel_task`, the `on_task` callback and `mcp_client_request_task_id()`.
+  - Status subscriptions: `subscriptions/listen` accepts `notifications.taskIds`, and each status change sends `notifications/tasks`. The client subscribes while following a task and then polls less often.
+  - The extension's schema is vendored under `spec/ext-tasks` (test-only), and every task result is checked against it. All 2026-07-28 server scenarios pass, and the conformance baseline is empty.
+- **OpenTelemetry and deprecations** (#16):
+  - W3C trace context (`traceparent`, `tracestate`, `baggage`) and extension members can go in a request's `_meta`. They are validated, sent in both eras and kept out of the cache key. Servers read them with `mcp_call_trace_context()` and `mcp_call_meta()`.
+  - Deprecated protocol features are reported once per object through `on_deprecation` hooks. Their API is marked `MCP_DEPRECATED`; `MCP_NO_DEPRECATION_WARNINGS` turns the compiler warnings off.
+- **API review before the ABI baseline** (#14, #21):
+  - Nested option structs are now pointers, so they can grow.
+  - Transport constructors write only `struct_size` bytes.
+  - The `*_INIT` macros work from C++11; the header test is built as C++11, 17 and 20.
+  - `mcp_implementation` gained `description` and `icons`.
+  - The OAuth credential and token structs start with `struct_size`.
+  - `mcp_client_complete` was added.
+  - `core.h` now writes down the API conventions.
+  - The breaking changes have migration notes in `CHANGELOG.md`.
+- **HTTP+SSE (2024-11-05) client fallback** (#20; deferred from P4): when the `initialize` POST gets a 4xx, the client opens the GET stream and waits for the `endpoint` event (same origin only), then posts there. The fallback is reported once as deprecated.
+- **Examples** (#22): one runnable example per feature area: `stdio_client`, `tasks`, `subscriptions`, `http_server` and `http_client`, next to `hello_stdio_server`, `everything_server` and `everything_client`. The three self-contained ones run as CTest smoke tests.
+- **API reference and ABI check** (#34):
+  - `docs/api/Doxyfile` builds the reference from the public headers.
+  - Any Doxygen warning, including an undocumented declaration, fails the `api docs` CI job. CI uses Doxygen 1.15.0, pinned by checksum.
+  - `scripts/abi_check.sh` compares the shared library with the PR base using libabigail's `abidiff`.
+  - The `abi` job only reports before 1.0. From 1.0 it fails an incompatible change without a major version bump (`docs/VERSIONING.md`).
+- **CI**: an MSVC ARM64 cross build (#13). The `ci` workflow has 26 jobs since #34 added the API docs and ABI jobs.
+- **State of `main` on 2026-12-12** (run `48891217455`, `d214900`):
+  - Server conformance: all 50 scenarios of 2026-07-28 (196/196 checks) and all 33 of 2025-11-25 (80/80).
+  - Client conformance: 50 of 50 scenario runs, auth included.
+  - Coverage (llvm-cov, `src/`): 89.2% of lines (the gate is 85%), 98.4% of functions, 75.2% of branches.
+- **Still open in P6**:
+  - A user guide beyond the README and the API reference. The exit bar is "docs cover every feature with examples".
+  - Hosting the API reference: CI builds it as an artifact only.
+  - Recording the ABI baseline at the first release.
+
+### Next (as of 2026-12-12)
 
 1. **Windows stdio client**: done 2026-12-07 (`6bdce3f`). MinGW, MSVC and clang-cl CI pass (run `47762422540`), and the tests also passed on a Windows 11 host from a local MinGW cross build.
    - `CreateProcessW` with an explicit handle list, started suspended and placed in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
@@ -578,7 +637,12 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
    - The retry is unconditional, as the spec words it, so an unchanged schema costs one extra round trip before the error is reported.
    - A failed refresh reports the original `-32020`. Cancelling, freeing or timing out the call stops the refresh.
    - The cached `tools/list` results are dropped. There is no retry over stdio or in the legacy era.
-3. **HTTP parser fuzzing**: about 20 of the 24 CPU-hours remain, to come from the nightly `fuzz` workflow. Check its first run.
+3. **HTTP parser fuzzing** (the P2 criterion is 24 CPU-hours): about 8 of the 24 CPU-hours were done by 2026-12-12, with no findings.
+   - Local campaign of 2026-12-05: about 4 CPU-hours.
+   - CI: 4.1 CPU-hours, from five nightly runs of 30 minutes and 48 PR runs of 2 minutes, one core each.
+   - About 16 CPU-hours remain. At the nightly rate that takes about a month.
+   - Each nightly run starts from the seeds, because the corpus is not kept between runs, so it covers the same ground again. The last run reached 3,598 edges in 30 minutes (14.1 M executions), below the local plateau of 3,755.
+   - Options: keep the corpus between nightly runs, or run a local campaign of about 16 CPU-hours, which closes the criterion at once. OSS-Fuzz (P7) takes over later.
 4. **P5 Authorization**: the next phase on the critical path.
    - Resource server: done 2026-12-07. `mcp/auth.h`, set through `mcp_http_options.auth`.
      - It serves the PRM document at the path-inserted well-known URI, through `mcp_http_endpoint_metadata()` or the built-in server's route.
@@ -634,3 +698,19 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
    - §10 item 9 (ending a subscription): [modelcontextprotocol#3348](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/3348), open. libmcp matches its proposed fix. Optional: a short comment there adding libmcp as another implementation that follows `subscriptions.mdx`.
    - TS SDK ordering of notifications against responses: [typescript-sdk#3018](https://github.com/modelcontextprotocol/typescript-sdk/issues/3018), open, fix PRs #3023 and #2967. Nothing to add.
 6. **SDK Working Group**: decided 2026-12-08, contact now (§11). The owner sends the message.
+7. **P6 remainder**: a user guide, a hosted API reference, and the ABI baseline at the first release. Still deferred from P4:
+   - a file-descriptor export so that external event loops can drive the client (`mcp_loop`);
+   - server-side replay of SSE streams on `Last-Event-ID`.
+8. **P7 (1.0)**:
+   - API freeze.
+   - OSS-Fuzz onboarding.
+   - Sigstore-signed releases and an SBOM.
+   - A published ROADMAP, issue labels and SLAs.
+   - A tier-check run.
+   - Then the Tier 2 application.
+
+   `docs/VERSIONING.md` and `docs/DEPENDENCIES.md` already exist.
+9. **Repository settings (owner)**: OpenSSF Scorecard also scores the following:
+   - the OpenSSF Best Practices badge;
+   - branch protection or a ruleset on `main`;
+   - a second reviewer, for the Code-Review check.
