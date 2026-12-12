@@ -133,6 +133,9 @@ Migration notes for code written against earlier snapshots of `main`:
 
 ### Added
 
+- A user guide, `docs/guide/`: getting started, servers, input requests, clients, transports,
+  subscriptions, tasks, authorization, JSON, and operating libmcp. The test build compiles every C
+  block of the guide with the project's warnings (`cmake/McpGuideSnippets.cmake`).
 - `mcp_client_poll_fds`: drives a client from an external event loop. It reports the descriptors
   the transport waits on (stdio: the pipes, on Windows their event handles; HTTP: libcurl's
   sockets) and the longest wait before `mcp_client_poll(client, 0)` must run, request timeouts

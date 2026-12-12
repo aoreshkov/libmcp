@@ -48,6 +48,14 @@ Conformance with the [MCP conformance suite](https://github.com/modelcontextprot
   2026-07-28, 4 for 2025-11-25), and so do the 39 authorization scenarios outside the extensions
   (25 for 2026-07-28, 14 for 2025-11-25).
 
+## Documentation
+
+- [User guide](docs/guide/README.md): building servers and clients, one feature at a time.
+- API reference: every public declaration is documented in its header; `doxygen docs/api/Doxyfile`
+  builds the HTML reference into `build/docs`.
+- [Deploying a libmcp HTTP server](docs/DEPLOYMENT.md) behind a reverse proxy.
+- [Versioning and compatibility](docs/VERSIONING.md).
+
 ## Building
 
 Requirements: CMake ≥ 3.25, a C17 compiler (GCC ≥ 9, Clang ≥ 10, MSVC 2022), Ninja (recommended).
