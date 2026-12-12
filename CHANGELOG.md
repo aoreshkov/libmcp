@@ -133,6 +133,12 @@ Migration notes for code written against earlier snapshots of `main`:
 
 ### Added
 
+- Stream resumption on the HTTP server, for sessions of 2025-03-26 to 2025-11-25:
+  `mcp_http_options.sse_replay_bytes` (off by default) gives SSE events ids and keeps each response
+  stream's latest events. A client that loses the connection resumes with a GET carrying
+  `Last-Event-ID`: the events after it are replayed, and the stream goes on until the response.
+  The request is cancelled only if no resume comes within `sse_replay_timeout_ms` (60 s by
+  default). The session's GET stream is not resumable.
 - API reference: `doxygen docs/api/Doxyfile` builds it into `build/docs/html`. Every public
   declaration is documented, and CI fails on any Doxygen warning.
 - An ABI check in CI: `scripts/abi_check.sh` compares the shared library with the pull request's
