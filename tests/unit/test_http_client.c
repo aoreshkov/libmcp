@@ -17,7 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ext_loop.h"
 #include "mcp/client.h"
 #include "mcp/http.h"
 #include "mcp/http_client.h"
@@ -38,6 +37,8 @@ UTEST(http_client, unavailable_without_libcurl)
 #else
 
 #  include <curl/curl.h>
+
+#  include "ext_loop.h"
 
 #  if !defined(_WIN32)
 #    include <arpa/inet.h>
