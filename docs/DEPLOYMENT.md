@@ -48,7 +48,7 @@ if (mcp_http_server_create(srv, &o, &hs) == MCP_OK) {
 | `idle_timeout_ms` | 60 s | Keep-alive idle time between requests. |
 | `sse_keepalive_ms` | 15 s | Interval of SSE comment lines on open streams. Keep it below the proxy's read timeout. |
 | `drain_timeout_ms` | 10 s | On stop, open subscriptions end with their final response and in-flight requests get this long to finish. After that they are cancelled. |
-| `http.sse_replay_bytes` | 0 (off) | Sessions (2025-03-26 to 2025-11-25) only: SSE events carry ids, and each response stream keeps its latest events up to this many bytes. A client that loses the connection resumes the stream with `Last-Event-ID` instead of losing the request. |
+| `http.sse_replay_bytes` | 0 (off) | Sessions (2025-03-26 to 2025-11-25) only: SSE events carry ids, and each response stream and each session's GET stream keeps its latest events up to this many bytes. A client that loses the connection resumes the stream with `Last-Event-ID` instead of losing the request or the notifications sent meanwhile. Budget memory for up to `max_sessions` GET streams plus the open response streams. |
 | `http.sse_replay_timeout_ms` | 60 s | How long a disconnected stream waits to be resumed before its request is cancelled. |
 
 Set `allowed_hosts` to `"*"` only if the proxy validates `Host` itself.

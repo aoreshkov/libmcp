@@ -87,7 +87,7 @@ struct mcp_http_exchange {
     mcp_conn *conn;       /* one per exchange: closing it cancels the request */
     mcp_session *session; /* a reference, or NULL */
     bool provisional;     /* session created for this request; initialize may activate it */
-    bool get;             /* a session's GET stream */
+    bool get;             /* a session's GET stream (resumable with sse_replay_bytes) */
     mcp__mutex mu;        /* serializes responder calls; guards the flags below */
     mcp__atomic refs;     /* the engine (until done) and the caller (until close) */
     bool started;
@@ -99,10 +99,11 @@ struct mcp_http_exchange {
     mcp_http_exchange *prev;
     mcp_http_exchange *next;
     /*
-     * A resumable response stream (sse_replay_bytes), guarded by mu. Its events
-     * are kept, and `target` is the exchange whose responder carries it: this
-     * one, a GET that resumed it, or NULL while the client is away. Writes to
-     * another exchange's responder take that exchange's mu after this one's.
+     * A resumable stream (sse_replay_bytes): a response stream or a session's
+     * GET stream, guarded by mu. Its events are kept, and `target` is the
+     * exchange whose responder carries it: this one, a GET that resumed it, or
+     * NULL while the client is away. Writes to another exchange's responder
+     * take that exchange's mu after this one's.
      */
     uint64_t stream_no;
     uint64_t seq;  /* the last event's number */
@@ -118,7 +119,7 @@ struct mcp_http_exchange {
     /* A GET that resumes a stream: that stream, with a reference. */
     mcp_http_exchange *resumes;
     bool resumable;
-    bool delivered; /* the response reached the client: nothing left to resume */
+    bool delivered; /* the response reached the client, or the stream ended: nothing to resume */
     bool final_stored;
     bool listed; /* guarded by ep->mu */
     bool resume; /* a GET that resumes a stream (see resumes) */
@@ -550,20 +551,28 @@ static bool streams_remove(mcp_http_exchange *x)
     return was;
 }
 
+static void get_detach(mcp_http_exchange *x);
+static void stream_finish(mcp_http_exchange *x, bool end_response);
+
 /*
  * x, taken out of ep->streams with the list's reference: unless a GET carries
- * it again, its events are dropped and its request is cancelled.
+ * it again, its events are dropped and its request is cancelled (a session's
+ * GET stream ends instead).
  */
 static void stream_abandon(mcp_http_exchange *x)
 {
     mcp__mutex_lock(&x->mu);
     bool away = x->target == NULL;
-    bool cancel = away && !x->ended;
+    bool cancel = away && !x->ended && !x->get;
     if (away) {
         x->delivered = true; /* nothing to resume any more */
         events_free(x);
     }
     mcp__mutex_unlock(&x->mu);
+    if (away && x->get) {
+        get_detach(x);
+        stream_finish(x, false);
+    }
     if (cancel) {
         mcp_conn_cancel_all(x->conn);
     }
@@ -992,40 +1001,99 @@ static void session_drop(mcp_http_endpoint *ep, mcp_session *s)
 
 /* ---- GET streams --------------------------------------------------------------- */
 
+/*
+ * The session's sink. A resumable stream keeps its events even while the
+ * client is away, for a GET with Last-Event-ID to replay.
+ */
 static mcp_status stream_send(void *ctx, mcp_str message, unsigned flags)
 {
     (void)flags;
     mcp_http_exchange *x = ctx;
     mcp_status st = MCP_ERR_IO;
     mcp__mutex_lock(&x->mu);
-    if (!x->closed && !x->ended) {
-        static const char pre[] = "event: message\ndata: ";
-        st = x->res.write(x->res.ctx, pre, sizeof pre - 1);
-        if (st == MCP_OK) {
-            st = x->res.write(x->res.ctx, message.ptr, message.len);
-        }
-        if (st == MCP_OK) {
-            st = x->res.write(x->res.ctx, "\n\n", 2);
-        }
+    if (x->resumable) {
+        stream_send_locked(x, message, 0);
+        st = x->delivered ? MCP_ERR_IO : MCP_OK;
+    } else if (!x->closed && !x->ended) {
+        st = write_event(&x->res, (mcp_str){NULL, 0}, message);
     }
     mcp__mutex_unlock(&x->mu);
     return st;
 }
 
-/* Ends a GET stream; whoever ends it first drops the stream's own reference. */
+/*
+ * Ends a GET stream; whoever ends it first drops the stream's own reference.
+ * A resumable one drops its events, leaves ep->streams, and ends the response
+ * of a GET that resumed it.
+ */
 static void stream_finish(mcp_http_exchange *x, bool end_response)
 {
+    mcp_http_exchange *carrier = NULL;
     mcp__mutex_lock(&x->mu);
     bool drop = !x->ended;
     x->ended = true;
-    if (drop && end_response && !x->closed) {
+    mcp_http_exchange *t = x->resumable ? x->target : x;
+    if (x->resumable) {
+        x->target = NULL;
+        x->delivered = true;
+        events_free(x);
+    }
+    if (drop && end_response && t == x && !x->closed) {
         x->res.end(x->res.ctx);
+    } else if (drop && t != NULL && t != x) {
+        mcp__mutex_lock(&t->mu);
+        if (!t->closed && !t->ended) {
+            t->res.end(t->res.ctx);
+        }
+        if (!t->ended) {
+            t->ended = true;
+            carrier = t;
+        }
+        mcp__mutex_unlock(&t->mu);
     }
     mcp__mutex_unlock(&x->mu);
+    if (carrier != NULL) {
+        list_remove(carrier);
+        exchange_unref(carrier); /* its stream reference */
+    }
     if (drop) {
         list_remove(x);
+        if (streams_remove(x)) {
+            exchange_unref(x);
+        }
         exchange_unref(x);
     }
+}
+
+/* Detaches x from its session, if it is still the session's stream. */
+static void get_detach(mcp_http_exchange *x)
+{
+    mcp_http_endpoint *ep = x->ep;
+    mcp__mutex_lock(&ep->smu);
+    for (hsess *r = ep->sessions; r != NULL; r = r->next) {
+        if (r->stream == x) {
+            r->stream = NULL;
+            r->last_used = mcp__mono_ms();
+            mcp_session_set_sink(r->s, NULL);
+            break;
+        }
+    }
+    mcp__mutex_unlock(&ep->smu);
+}
+
+/*
+ * Under smu: true if x, a session's stream, waits for a resume (its client
+ * has left it); it then no longer can be resumed, for a new GET to replace it.
+ */
+static bool stream_claim_locked(mcp_http_exchange *x)
+{
+    mcp__mutex_lock(&x->mu);
+    bool away = x->resumable && x->target == NULL;
+    if (away) {
+        x->delivered = true;
+    }
+    mcp__mutex_unlock(&x->mu);
+    return away;
 }
 
 /* Under smu: detaches r's stream, returning it with a reference (or NULL). */
@@ -1285,7 +1353,8 @@ static mcp_status handle_resume(mcp_http_endpoint *ep, const mcp_header *h, size
 
 /*
  * GET with Mcp-Session-Id: the session's stream for unsolicited messages, or
- * with Last-Event-ID (and stream resumption on) a response stream resumed.
+ * with Last-Event-ID (and stream resumption on) a stream resumed: a response
+ * stream or the session's own.
  */
 static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t hn,
                              mcp_str principal, const mcp_http_responder *res,
@@ -1314,15 +1383,17 @@ static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t 
     }
     x->get = true;
     int status = 200;
+    mcp_http_exchange *old = NULL; /* a stream its client left, replaced by this one */
     mcp__mutex_lock(&ep->smu);
     hsess *r = session_find_locked(ep, sid->value, principal);
     if (r == NULL) {
         status = 404;
     } else if (!version_matches(h, hn, r)) {
         status = 400;
-    } else if (r->stream != NULL) {
+    } else if (r->stream != NULL && !stream_claim_locked(r->stream)) {
         status = 409;
     } else {
+        old = stream_take_locked(r);
         /* Listed before it is published: a DELETE may end it as soon as smu is released. */
         list_add(x);
         r->stream = x;
@@ -1335,6 +1406,14 @@ static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t 
         x->sse = true;
         mcp_status st =
             res->start(res->ctx, 200, sse_headers, MCP__ARRAY_LEN(sse_headers), MCP_HTTP_STREAM);
+        if (st == MCP_OK && ep->replay_bytes != 0) {
+            x->resumable = true;
+            x->target = x;
+            mcp__mutex_lock(&ep->mu);
+            x->stream_no = ++ep->next_stream;
+            mcp__mutex_unlock(&ep->mu);
+            stream_list_locked(x, 0);
+        }
         mcp__mutex_unlock(&x->mu);
         if (st == MCP_OK) {
             mcp_sink sink = {stream_send, NULL, x};
@@ -1342,6 +1421,7 @@ static mcp_status handle_get(mcp_http_endpoint *ep, const mcp_header *h, size_t 
         }
     }
     mcp__mutex_unlock(&ep->smu);
+    stream_end(old);
     if (status != 200) {
         exchange_free(x);
         respond_simple(res, status,
@@ -1665,22 +1745,14 @@ void mcp_http_exchange_close(mcp_http_exchange *x)
             stream_list_locked(x, now_nonzero());
         }
     }
+    /* A session's resumable stream stays until it is resumed, replaced or expires. */
+    bool detach = x->get && !(kept && !x->delivered);
     mcp__mutex_unlock(&x->mu);
-    if (x->get) {
+    if (detach) {
         /* The client left the session's stream: detach it, if still attached. */
-        mcp_http_endpoint *ep = x->ep;
-        mcp__mutex_lock(&ep->smu);
-        for (hsess *r = ep->sessions; r != NULL; r = r->next) {
-            if (r->stream == x) {
-                r->stream = NULL;
-                r->last_used = mcp__mono_ms();
-                mcp_session_set_sink(r->s, NULL);
-                break;
-            }
-        }
-        mcp__mutex_unlock(&ep->smu);
+        get_detach(x);
         stream_finish(x, false);
-    } else if (!ended && !kept) {
+    } else if (!x->get && !ended && !kept) {
         mcp_conn_cancel_all(x->conn); /* the client is gone */
     }
     exchange_unref(x);
