@@ -1,6 +1,6 @@
 # MCP C SDK: Implementation Plan
 
-Status: draft v2, 2026-12-05 (owner decisions recorded in §11, last 2026-12-08). Progress (§12) updated 2026-12-12: P0–P4 verified in CI (P2's 24 CPU-hours of HTTP fuzzing about a third done); P5 implemented (the independent auth review remains); two whole-project reviews done and fixed; P6 mostly done (Tasks extension, OpenTelemetry trace context, deprecation reporting, API review, per-feature examples, API reference and ABI check; a user guide remains); P7 not started.
+Status: draft v2, 2026-12-05 (owner decisions recorded in §11, last 2026-12-08). Progress (§12) updated 2026-12-12: P0–P4 verified in CI (P2's 24 CPU-hours of HTTP fuzzing reached 2026-12-12, with no findings); P5 implemented (the independent auth review remains); two whole-project reviews done and fixed; P6 mostly done (Tasks extension, OpenTelemetry trace context, deprecation reporting, API review, per-feature examples, API reference and ABI check, external event loops, SSE stream replay; a user guide remains); P7 not started.
 Project: repo `libmcp` (github.com/aoreshkov/libmcp), library `libmcp`, CMake package `mcp`, licence Apache-2.0. Community implementation and candidate official SDK
 Target spec: **MCP 2026-07-28** (current), with dual-era support for **2025-11-25** (legacy)
 Target quality bar: **SEP-1730 Tier 2 at 1.0, then Tier 1**
@@ -474,7 +474,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 - **In-memory transport**: the sans-I/O `mcp_server_dispatch` + `mcp_sink` pair serves as the in-memory transport for server tests. A paired client/server in-memory transport arrives with the client engine (P3).
 - **macOS and Windows**: built and tested in CI since 2026-12-06 (see "CI" below).
 
-### P2 (2026-12-05): exit criteria met (fuzzing partially), verified in CI 2026-12-06
+### P2 (2026-12-05): exit criteria met, verified in CI 2026-12-06 (fuzzing completed 2026-12-12)
 
 - **Conformance**: `examples/everything_server` passes **all 37 scenarios** of `--requirements 2026-07-28` (100%, criterion ≥ 90%), 164 checks in total. The unscored `http-header-validation` (14/14) and `http-custom-header-server-validation` (10/10) also pass. Expected failures (`tests/conformance/conformance-baseline.yml`): the nine `tasks-*` extension scenarios (P6) and `json-schema-2020-12`, which connects with the legacy `initialize` handshake (P4). CI job `conformance` runs `tests/conformance/run.sh`. The suite also passes against the ASan/UBSan build of the server.
 - **Engine**: `subscriptions/listen` (ack first, `subscriptionId` on every notification, honored subset of the filter, final result on graceful end, cancellation by stream close or `notifications/cancelled`), `mcp_server_notify_list_changed()` / `notify_resource_updated()`, runtime add/remove of tools, resources, templates and prompts after start (immutable catalog snapshots, automatic `list_changed` for declared lists), HTTP request-header validation (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*` for reachable `x-mcp-header` parameters, base64 sentinel, numeric integer comparison), and sink flags for `400`/`404`.
@@ -482,12 +482,12 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
 - **Built-in HTTP/1.1 server**: poll loop plus worker pool, keep-alive and pipelining, chunked SSE, `100-continue`, header/idle timeouts (`408`), size limits (`413`/`414`/`431`), `/healthz`, graceful drain (final subscription results, then cancellation after `drain_timeout_ms`), async-signal-safe stop. Strict request parser with the smuggling defences listed in `docs/DEPLOYMENT.md`. The parser is part of the freestanding core.
 - **Deployment guide**: `docs/DEPLOYMENT.md` (nginx, Caddy, Envoy, scaling out with shared state keys).
 - **Tests**: parser (every split point, smuggling vectors, limits), engine HTTP rules and subscriptions, adapter (transport rules, JSON/SSE/202/400/404, disconnect cancels, keep-alive, OOM sweep), built-in server over loopback (pipelining, chunked, errors, `100-continue`, `408`, drain). dev, ASan+UBSan (gcc, clang), TSan (30 repeated runs of the HTTP tests), MSan, clang-tidy and clang-format are clean; line coverage 89%.
-- **Fuzzing**: `fuzz/fuzz_http.c` checks parser invariants (determinism, views in bounds, tokens, no early commit on any prefix) and drives every complete request through the adapter and engine header validation; seeds in `fuzz/corpus/http`. Local campaign (2026-12-05): 12 workers × 20 min ≈ 4 CPU-hours, 607 M executions, coverage plateaued at 3,755 edges, corpus 8,447 inputs, **no crashes, timeouts or OOMs**. That leaves about 20 of the 24 CPU-hours. The rest of the 24 CPU-hour criterion runs in CI (nightly `fuzz` workflow, now covering all five targets) or OSS-Fuzz (P7).
+- **Fuzzing**: `fuzz/fuzz_http.c` checks parser invariants (determinism, views in bounds, tokens, no early commit on any prefix) and drives every complete request through the adapter and engine header validation; seeds in `fuzz/corpus/http`. Local campaign (2026-12-05): 12 workers × 20 min ≈ 4 CPU-hours, 607 M executions, coverage plateaued at 3,755 edges, corpus 8,447 inputs, **no crashes, timeouts or OOMs**. That left about 20 of the 24 CPU-hours. CI added 4.1 (nightly `fuzz` workflow and PR runs), and a second local campaign on 2026-12-12 added about 16 (24 workers × 40 min, 468 M executions, coverage up to 4,177 edges, corpus 8,263 inputs, **no crashes, timeouts or OOMs**). That makes about 24 CPU-hours, so the criterion is met (see Next, item 3). OSS-Fuzz (P7) takes over from here.
 - **macOS and Windows**: the socket code builds and its loopback tests pass in CI since 2026-12-06 (see "CI" below).
 
 ### P3 (2026-12-05): exit criteria met, verified in CI 2026-12-06
 
-- **Client engine** (`mcp/client.h`, `src/client/`): sans-I/O over a transport vtable. Per-request `_meta` (protocol version, capabilities derived from the registered callbacks, client info, log level, progress token), `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` / `Mcp-Param-*` headers over HTTP, one retry on `-32022` with the best mutually supported version, MRTR loop (synchronous or deferred input callbacks, new id per round, `requestState` echoed verbatim and omitted when absent, round limit, unknown methods and result types rejected, missing `resultType` = complete), cancellation (stream close over HTTP, `notifications/cancelled` over stdio), timeouts, progress and notification routing by token, exchange and `subscriptionId`, `subscriptions/listen`, result cache (`ttlMs`, private entries bound to the auth context, invalidation by `list_changed` / `resources/updated`, LRU), and client-side `x-mcp-header` validation that drops invalid tools from `tools/list` with a warning. Blocking use: `mcp_client_wait()` / `mcp_client_poll()`. Integration with external event loops (`mcp_loop`, fd export) is deferred to P4 (and again in P4, see below).
+- **Client engine** (`mcp/client.h`, `src/client/`): sans-I/O over a transport vtable. Per-request `_meta` (protocol version, capabilities derived from the registered callbacks, client info, log level, progress token), `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` / `Mcp-Param-*` headers over HTTP, one retry on `-32022` with the best mutually supported version, MRTR loop (synchronous or deferred input callbacks, new id per round, `requestState` echoed verbatim and omitted when absent, round limit, unknown methods and result types rejected, missing `resultType` = complete), cancellation (stream close over HTTP, `notifications/cancelled` over stdio), timeouts, progress and notification routing by token, exchange and `subscriptionId`, `subscriptions/listen`, result cache (`ttlMs`, private entries bound to the auth context, invalidation by `list_changed` / `resources/updated`, LRU), and client-side `x-mcp-header` validation that drops invalid tools from `tools/list` with a warning. Blocking use: `mcp_client_wait()` / `mcp_client_poll()`. Integration with external event loops (`mcp_loop`, fd export) is deferred to P4 (and again in P4, see below); the fd export came in P6 (#36).
 - **Transports**: in-memory pair (`mcp_memory_transport_create`, HTTP or stdio semantics), stdio client (`posix_spawnp`, non-blocking pipes, SIGPIPE-safe writes, close stdin → SIGTERM → SIGKILL on destroy; descriptor mode; Windows returns `MCP_ERR_UNSUPPORTED` for now), Streamable HTTP client on libcurl multi (`mcp/http_client.h`, JSON or SSE responses, no redirects, http/https only; optional via `MCP_WITH_CURL`). WHATWG SSE parser in the core (`src/transport/sse.c`).
 - **Shared code**: `x-mcp-header` collection and value encoding moved to `src/protocol/xheader.c`, used by server and client.
 - **`examples/everything_client`**: HTTP URL or `--stdio <cmd>`; discovers, lists and calls every tool (or the `toolCalls` from `MCP_CONFORMANCE_CONTEXT` after listing), reads resources, gets prompts; accepts elicitations with schema defaults. Verified over stdio against `hello_stdio_server`.
@@ -535,8 +535,8 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
   - UBSan fix: `memcpy` from NULL with length 0 when the HTTP client opened a stream without an event id.
 - **Deferred**:
   - The 2024-11-05 HTTP+SSE client fallback (no requirement set tests it).
-  - `mcp_loop` / fd export for external event loops (blocking `mcp_client_wait` / `mcp_client_poll` remain the integration points).
-  - Server-side resumability of legacy SSE streams (event replay).
+  - `mcp_loop` / fd export for external event loops (blocking `mcp_client_wait` / `mcp_client_poll` remain the integration points). The fd export was done in P6 (#36).
+  - Server-side resumability of legacy SSE streams (event replay). Done in P6 (#37) for response streams.
   - Refresh-and-retry on `-32020`, and the Windows stdio client, still open from P3 (both done 2026-12-07).
 
 ### CI (2026-12-06): every job green, P0 exit criteria met
@@ -608,6 +608,15 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
   - `core.h` now writes down the API conventions.
   - The breaking changes have migration notes in `CHANGELOG.md`.
 - **HTTP+SSE (2024-11-05) client fallback** (#20; deferred from P4): when the `initialize` POST gets a 4xx, the client opens the GET stream and waits for the `endpoint` event (same origin only), then posts there. The fallback is reported once as deprecated.
+- **External event loops** (#36; deferred from P4): `mcp_client_poll_fds()` reports what the client waits on and the nearest deadline. The application waits on those in its own loop, then calls `mcp_client_poll(client, 0)`.
+  - Entries are `mcp_poll_fd` (`fd`, `events`: `MCP_POLL_IN`, `MCP_POLL_OUT`, or `MCP_POLL_HANDLE` for a Windows event handle). Transports provide them through a new last member of `mcp_client_transport`, `fds`.
+  - stdio: the pipe ends (event handles on Windows). Streamable HTTP: libcurl's sockets through `curl_multi_waitfds` (libcurl 8.8 and later) or `curl_multi_fdset`, with `curl_multi_timeout` bounded by pending reconnects.
+  - The OAuth flow still blocks inside `mcp_client_poll()` (§11). A ready-made `mcp_loop` object was not added: the fd export covers the need.
+- **SSE stream replay** (#37; deferred from P4): with `mcp_http_options.sse_replay_bytes` set, a session's SSE response stream gives each event an `id` and keeps its latest events up to that many bytes.
+  - A client disconnect parks the stream instead of cancelling the request. A `GET` with the session id and `Last-Event-ID` replays the events after that id, then the stream carries on until the response. Resuming a stream that another connection still carries takes it over.
+  - An id whose events are gone, or an unknown stream, gets 400 (404 stays for an expired session). A parked stream that is not resumed within `sse_replay_timeout_ms` (60 s by default) is cancelled.
+  - Off by default. Single-JSON-body responses and the session's own `GET` stream are not resumable.
+  - Tested end to end: the libmcp client resumes through a proxy that cuts the connection.
 - **Examples** (#22): one runnable example per feature area: `stdio_client`, `tasks`, `subscriptions`, `http_server` and `http_client`, next to `hello_stdio_server`, `everything_server` and `everything_client`. The three self-contained ones run as CTest smoke tests.
 - **API reference and ABI check** (#34):
   - `docs/api/Doxyfile` builds the reference from the public headers.
@@ -623,6 +632,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
   - A user guide beyond the README and the API reference. The exit bar is "docs cover every feature with examples".
   - Hosting the API reference: CI builds it as an artifact only.
   - Recording the ABI baseline at the first release.
+  - Optional: replay for the session's own `GET` stream, which still reopens without `Last-Event-ID`.
 
 ### Next (as of 2026-12-12)
 
@@ -637,12 +647,11 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
    - The retry is unconditional, as the spec words it, so an unchanged schema costs one extra round trip before the error is reported.
    - A failed refresh reports the original `-32020`. Cancelling, freeing or timing out the call stops the refresh.
    - The cached `tools/list` results are dropped. There is no retry over stdio or in the legacy era.
-3. **HTTP parser fuzzing** (the P2 criterion is 24 CPU-hours): about 8 of the 24 CPU-hours were done by 2026-12-12, with no findings.
+3. **HTTP parser fuzzing** (the P2 criterion is 24 CPU-hours): done 2026-12-12. About 24 CPU-hours in total, with no findings.
    - Local campaign of 2026-12-05: about 4 CPU-hours.
    - CI: 4.1 CPU-hours, from five nightly runs of 30 minutes and 48 PR runs of 2 minutes, one core each.
-   - About 16 CPU-hours remain. At the nightly rate that takes about a month.
-   - Each nightly run starts from the seeds, because the corpus is not kept between runs, so it covers the same ground again. The last run reached 3,598 edges in 30 minutes (14.1 M executions), below the local plateau of 3,755.
-   - Options: keep the corpus between nightly runs, or run a local campaign of about 16 CPU-hours, which closes the criterion at once. OSS-Fuzz (P7) takes over later.
+   - Local campaign of 2026-12-12: about 16 CPU-hours (24 workers × 40 min with libFuzzer's `-fork`), 468 M executions. Coverage rose from the old plateau of 3,755 edges to 4,177.
+   - The nightly runs still start from the seeds, because the corpus is not kept between runs. Keeping it remains an option until OSS-Fuzz (P7) takes over.
 4. **P5 Authorization**: the next phase on the critical path.
    - Resource server: done 2026-12-07. `mcp/auth.h`, set through `mcp_http_options.auth`.
      - It serves the PRM document at the path-inserted well-known URI, through `mcp_http_endpoint_metadata()` or the built-in server's route.
@@ -698,9 +707,7 @@ Related prior art to study (not depend on) in P0: Espressif's ESP32 C SDK, for e
    - §10 item 9 (ending a subscription): [modelcontextprotocol#3348](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/3348), open. libmcp matches its proposed fix. Optional: a short comment there adding libmcp as another implementation that follows `subscriptions.mdx`.
    - TS SDK ordering of notifications against responses: [typescript-sdk#3018](https://github.com/modelcontextprotocol/typescript-sdk/issues/3018), open, fix PRs #3023 and #2967. Nothing to add.
 6. **SDK Working Group**: decided 2026-12-08, contact now (§11). The owner sends the message.
-7. **P6 remainder**: a user guide, a hosted API reference, and the ABI baseline at the first release. Still deferred from P4:
-   - a file-descriptor export so that external event loops can drive the client (`mcp_loop`);
-   - server-side replay of SSE streams on `Last-Event-ID`.
+7. **P6 remainder**: a user guide, a hosted API reference, and the ABI baseline at the first release. The two items deferred from P4 are done: the fd export for external event loops (#36) and server-side replay of SSE response streams on `Last-Event-ID` (#37). Replay for the session's own `GET` stream is optional.
 8. **P7 (1.0)**:
    - API freeze.
    - OSS-Fuzz onboarding.
