@@ -139,6 +139,10 @@ Migration notes for code written against earlier snapshots of `main`:
 
 ### Added
 
+- `KAMAK_USE_SYSTEM_YYJSON` (default `OFF`), for distributions: builds the JSON backend against an
+  installed yyjson 0.10.0 or later, found through its CMake package or pkg-config, instead of the
+  bundled copy. A static library built this way names yyjson in `kamakConfig.cmake` and in
+  `Requires.private` of `kamak.pc`. CI tests it with yyjson 0.10.0 and 0.13.0.
 - A user guide, `docs/guide/`: getting started, servers, input requests, clients, transports,
   subscriptions, tasks, authorization, JSON, and operating libkamak. The test build compiles every C
   block of the guide with the project's warnings (`cmake/KamakGuideSnippets.cmake`).

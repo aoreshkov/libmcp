@@ -13,7 +13,7 @@
 #
 #   cmake -DBUILD_DIR=... -DWORK_DIR=... -DCONFIG=... -DLIBDIR=... -DINCLUDEDIR=...
 #         -DBINDIR=... -DSHARED=ON|OFF -DGENERATOR=... -DC_COMPILER=... -DGNU_LIKE=ON|OFF
-#         -DCONSUMER_DIR=...
+#         -DCONSUMER_DIR=... [-DPREFIX_PATH=...]
 #         -P check_install.cmake
 cmake_minimum_required(VERSION 3.25)
 
@@ -78,11 +78,26 @@ if(PKG_CONFIG)
   if(NOT EXISTS "${INCLUDEDIR_FULL}/kamak/kamak.h")
     message(FATAL_ERROR "check_install: kamak/kamak.h is not in ${INCLUDEDIR_FULL}")
   endif()
+  # Back to the caller's search path: a find_package consumer of a static install
+  # may need it for a dependency found through pkg-config (an installed yyjson).
+  if(saved_libdir)
+    set(ENV{PKG_CONFIG_LIBDIR} "${saved_libdir}")
+  else()
+    unset(ENV{PKG_CONFIG_LIBDIR})
+  endif()
+  if(saved_path)
+    set(ENV{PKG_CONFIG_PATH} "${saved_path}")
+  else()
+    unset(ENV{PKG_CONFIG_PATH})
+  endif()
 endif()
 
 # ---- Exported targets of a static install ----------------------------------------
 if(NOT SHARED)
-  file(GLOB targets "${LIBDIR_FULL}/cmake/mcp/kamakTargets*.cmake")
+  file(GLOB targets "${LIBDIR_FULL}/cmake/kamak/kamakTargets*.cmake")
+  if(NOT targets)
+    message(FATAL_ERROR "check_install: no kamakTargets*.cmake in ${LIBDIR_FULL}/cmake/kamak")
+  endif()
   foreach(f IN LISTS targets)
     file(STRINGS "${f}" lines REGEX "INTERFACE_LINK_LIBRARIES \"")
     foreach(line IN LISTS lines)
@@ -101,6 +116,14 @@ endif()
 
 # ---- A find_package consumer -----------------------------------------------------
 set(cbuild "${WORK_DIR}/consumer")
+# The build's own CMAKE_PREFIX_PATH (separated by '|' here) is searched after the
+# install, for the dependencies of a static library found there, such as an
+# installed yyjson.
+if(PREFIX_PATH)
+  string(REPLACE "|" ";" paths "${PREFIX_PATH}")
+  cmake_path(CONVERT "${paths}" TO_NATIVE_PATH_LIST paths)
+  set(ENV{CMAKE_PREFIX_PATH} "${paths}")
+endif()
 run("${CMAKE_COMMAND}" -S "${CONSUMER_DIR}" -B "${cbuild}" -G "${GENERATOR}"
   "-DCMAKE_C_COMPILER=${C_COMPILER}" "-DCMAKE_BUILD_TYPE=${CONFIG}" "-DCMAKE_PREFIX_PATH=${prefix}")
 run("${CMAKE_COMMAND}" --build "${cbuild}" ${config_args})
@@ -130,14 +153,12 @@ function(pkg_config out)
 endfunction()
 
 if(PKG_CONFIG AND GNU_LIKE)
-  if(saved_libdir)
-    set(ENV{PKG_CONFIG_LIBDIR} "${saved_libdir}")
-  else()
-    unset(ENV{PKG_CONFIG_LIBDIR})
-  endif()
   if(saved_path)
     cmake_path(CONVERT "${saved_path}" TO_CMAKE_PATH_LIST paths)
     cmake_path(CONVERT "${LIBDIR_FULL}/pkgconfig;${paths}" TO_NATIVE_PATH_LIST paths)
+    set(ENV{PKG_CONFIG_PATH} "${paths}")
+  else()
+    cmake_path(CONVERT "${LIBDIR_FULL}/pkgconfig" TO_NATIVE_PATH_LIST paths)
     set(ENV{PKG_CONFIG_PATH} "${paths}")
   endif()
 

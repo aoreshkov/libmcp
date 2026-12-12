@@ -23,6 +23,12 @@ if(KAMAK_HAS_HTTP_CLIENT AND NOT BUILD_SHARED_LIBS)
 else()
   set(KAMAK_CONFIG_NEEDS_CURL 0)
 endif()
+if(KAMAK_USE_SYSTEM_YYJSON AND NOT BUILD_SHARED_LIBS)
+  set(KAMAK_CONFIG_NEEDS_YYJSON 1)
+  install(FILES "${PROJECT_SOURCE_DIR}/cmake/KamakFindYyjson.cmake" DESTINATION ${KAMAK_CMAKE_DIR})
+else()
+  set(KAMAK_CONFIG_NEEDS_YYJSON 0)
+endif()
 configure_package_config_file(
   "${PROJECT_SOURCE_DIR}/cmake/kamakConfig.cmake.in"
   "${PROJECT_BINARY_DIR}/kamakConfig.cmake"
@@ -45,11 +51,14 @@ if(WIN32)
 else()
   set(KAMAK_PC_LIBS_PRIVATE "-lm -pthread")
 endif()
+set(_kamak_pc_requires "")
 if(KAMAK_HAS_HTTP_CLIENT)
-  set(KAMAK_PC_REQUIRES_PRIVATE "libcurl")
-else()
-  set(KAMAK_PC_REQUIRES_PRIVATE "")
+  list(APPEND _kamak_pc_requires "libcurl")
 endif()
+if(KAMAK_USE_SYSTEM_YYJSON)
+  list(APPEND _kamak_pc_requires "yyjson >= ${KAMAK_YYJSON_MIN_VERSION}") # yyjson.pc: 0.9.0 and later
+endif()
+list(JOIN _kamak_pc_requires ", " KAMAK_PC_REQUIRES_PRIVATE)
 # The .pc file finds the prefix from its own directory, so the install can be
 # moved. Climb as many levels as CMAKE_INSTALL_LIBDIR/pkgconfig has (lib/pkgconfig
 # is two, the multiarch lib/x86_64-linux-gnu/pkgconfig three). An absolute libdir

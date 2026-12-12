@@ -161,9 +161,16 @@ endif()
 # ---- Schema validator (test-only) -------------------------------------------------
 # A second yyjson build with external linkage, for test tools only: libkamak keeps
 # its own copy internal, so the validator shares no code with what it checks.
-add_library(kamak_test_yyjson STATIC "${PROJECT_SOURCE_DIR}/third_party/yyjson/yyjson.c")
-target_include_directories(kamak_test_yyjson SYSTEM PUBLIC "${PROJECT_SOURCE_DIR}/third_party/yyjson")
-target_compile_definitions(kamak_test_yyjson PUBLIC YYJSON_DISABLE_NON_STANDARD=1)
+# With an installed yyjson, the test tools use it too: a second copy with external
+# linkage in the same test program would replace the one libkamak was built for.
+if(KAMAK_USE_SYSTEM_YYJSON)
+  add_library(kamak_test_yyjson INTERFACE)
+  target_link_libraries(kamak_test_yyjson INTERFACE yyjson::yyjson)
+else()
+  add_library(kamak_test_yyjson STATIC "${PROJECT_SOURCE_DIR}/third_party/yyjson/yyjson.c")
+  target_include_directories(kamak_test_yyjson SYSTEM PUBLIC "${PROJECT_SOURCE_DIR}/third_party/yyjson")
+  target_compile_definitions(kamak_test_yyjson PUBLIC YYJSON_DISABLE_NON_STANDARD=1)
+endif()
 
 add_library(kamak_test_schema STATIC support/schema_check.c)
 target_include_directories(kamak_test_schema PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/support")
@@ -245,6 +252,7 @@ if(KAMAK_INSTALL AND NOT _kamak_sanitizing AND NOT KAMAK_ENABLE_COVERAGE AND NOT
   if(KAMAK_IS_GNU_LIKE AND NOT MSVC)
     set(_kamak_gnu_like ON)
   endif()
+  string(REPLACE ";" "|" _kamak_prefix_path "${CMAKE_PREFIX_PATH}")
   add_test(NAME install_consumer
     COMMAND "${CMAKE_COMMAND}"
       "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
@@ -258,6 +266,7 @@ if(KAMAK_INSTALL AND NOT _kamak_sanitizing AND NOT KAMAK_ENABLE_COVERAGE AND NOT
       "-DC_COMPILER=${CMAKE_C_COMPILER}"
       "-DGNU_LIKE=${_kamak_gnu_like}"
       "-DCONSUMER_DIR=${CMAKE_CURRENT_SOURCE_DIR}/install/consumer"
+      "-DPREFIX_PATH=${_kamak_prefix_path}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/install/check_install.cmake")
   set_tests_properties(install_consumer PROPERTIES TIMEOUT 300)
 endif()

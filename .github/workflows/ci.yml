@@ -58,6 +58,49 @@ jobs:
       - run: cmake --build --preset dev
       - run: ctest --preset dev
 
+  # KAMAK_USE_SYSTEM_YYJSON, against the oldest supported yyjson and the bundled
+  # release, each built from a pinned upstream commit: the static library (dev,
+  # with the install check of kamakConfig.cmake and kamak.pc) and the shared one.
+  linux-system-yyjson:
+    name: linux system yyjson ${{ matrix.yyjson.version }} ${{ matrix.preset }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        yyjson:
+          - { version: "0.10.0", commit: 9ddba001a4ea88e93b46932e5c5b87b222e19a5f }
+          - { version: "0.13.0", commit: 6447536015f3d600f3d65323b10976103b337ca7 }
+        preset: [dev, shared]
+    env:
+      YYJSON_COMMIT: ${{ matrix.yyjson.commit }}
+      PRESET: ${{ matrix.preset }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev
+      - name: Build yyjson from source
+        run: |
+          src="$RUNNER_TEMP/yyjson-src"
+          prefix="$RUNNER_TEMP/yyjson"
+          git init -q "$src"
+          git -C "$src" fetch -q --depth 1 https://github.com/ibireme/yyjson.git "$YYJSON_COMMIT"
+          git -C "$src" checkout -q FETCH_HEAD
+          cmake -S "$src" -B "$RUNNER_TEMP/yyjson-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON -DYYJSON_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$prefix" \
+            -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_POLICY_VERSION_MINIMUM=3.10
+          cmake --build "$RUNNER_TEMP/yyjson-build"
+          cmake --install "$RUNNER_TEMP/yyjson-build"
+          {
+            echo "YYJSON_PREFIX=$prefix"
+            echo "LD_LIBRARY_PATH=$prefix/lib"
+            echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig"
+          } >> "$GITHUB_ENV"
+      - run: cmake --preset "$PRESET" -DKAMAK_USE_SYSTEM_YYJSON=ON "-DCMAKE_PREFIX_PATH=$YYJSON_PREFIX"
+      - run: cmake --build --preset "$PRESET"
+      - run: ctest --preset "$PRESET"
+
   sanitizers:
     name: ${{ matrix.preset }} (${{ matrix.cc }})
     runs-on: ubuntu-24.04
